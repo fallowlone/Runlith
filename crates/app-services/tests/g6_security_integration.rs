@@ -104,6 +104,55 @@ fn launch_caps(workspace: &str) -> Vec<Capability> {
 }
 
 #[test]
+fn invocation_result_survives_a_failed_outcome_audit() {
+    let db = TestDb::new("outcome-audit");
+    let capabilities = launch_caps("ws-1");
+    let request = request("op-outcome-audit", capabilities.clone());
+    let mut security = G6SecurityService::open(&db.0, FixedClock(10)).unwrap();
+    let parent = EffectiveCapabilities::new(capabilities.clone());
+    let allowed = security
+        .authorize(
+            &request,
+            &parent,
+            &policy(PolicyOutcome::Allow, &capabilities),
+            100,
+        )
+        .unwrap();
+    let observer = rusqlite::Connection::open(&db.0).unwrap();
+    observer
+        .execute_batch(
+            "CREATE TRIGGER refuse_provider_outcome BEFORE INSERT ON security_audit
+         WHEN NEW.event_type = 'provider.invoked' AND NEW.outcome = 'succeeded'
+         BEGIN SELECT RAISE(ABORT, 'audit write failed'); END;",
+        )
+        .unwrap();
+    let outcome = security
+        .enforce_process_operation(
+            &PrivilegedOperation::from_policy_request(&request),
+            &runner_native::NativeRunner,
+            allowed.effective().unwrap(),
+            &ProcessSecuritySpec::new(
+                "ws-1",
+                ScopeId::new("claude").unwrap(),
+                IsolationRequirements::trusted_host(),
+                child_environment(),
+                "fixture",
+            ),
+            || Ok::<_, ()>("actual result"),
+        )
+        .unwrap();
+    assert_eq!(outcome.result, Ok("actual result"));
+    assert!(matches!(
+        outcome.audit_error,
+        Some(G6SecurityError::Storage(_))
+    ));
+    assert!(security.list_audit_ordered().unwrap().iter().any(|record| {
+        record.fact.event == SecurityAuditEvent::ProviderInvocation
+            && record.fact.outcome == Some(SecurityAuditOutcome::Requested)
+    }));
+}
+
+#[test]
 fn policy_runner_and_audit_form_one_trusted_launch_boundary() {
     let db = TestDb::new("launch");
     let capabilities = launch_caps("ws-1");
@@ -122,7 +171,7 @@ fn policy_runner_and_audit_form_one_trusted_launch_boundary() {
     let invoked = Arc::new(Mutex::new(false));
     let observed = invoked.clone();
 
-    security
+    let outcome = security
         .enforce_process_operation(
             &operation,
             &runner_native::NativeRunner,
@@ -139,8 +188,9 @@ fn policy_runner_and_audit_form_one_trusted_launch_boundary() {
                 Ok::<_, ()>(())
             },
         )
-        .unwrap()
         .unwrap();
+    assert!(outcome.audit_error.is_none());
+    outcome.result.unwrap();
     assert!(*invoked.lock().unwrap());
 
     let audit = security.list_audit_ordered().unwrap();
@@ -340,24 +390,34 @@ fn approval_survives_restart_consumes_once_and_replay_is_refused() {
 
     let request_id = {
         let mut security = G6SecurityService::open(&db.0, FixedClock(10)).unwrap();
-        match security.authorize(&request, &parent, &policy, 100).unwrap() {
+        match security
+            .authorize(&request, &parent, &policy, u64::MAX)
+            .unwrap()
+        {
             G6Authorization::ApprovalRequired { request_id, .. } => request_id,
             other => panic!("expected approval requirement, got {other:?}"),
         }
     };
-    ApprovalService::open(&db.0, FixedClock(20))
-        .unwrap()
+    let mut approval = ApprovalService::open(&db.0, FixedClock(20)).unwrap();
+    assert_eq!(
+        approval.get(&request_id).unwrap().unwrap().expires_at_ms,
+        i64::MAX as u64
+    );
+    approval
         .decide(&request_id, HumanDecision::Approve, "local-user")
         .unwrap();
+    drop(approval);
 
     let mut security = G6SecurityService::open(&db.0, FixedClock(30)).unwrap();
-    let authorized = security.authorize(&request, &parent, &policy, 100).unwrap();
+    let authorized = security
+        .authorize(&request, &parent, &policy, u64::MAX)
+        .unwrap();
     assert!(authorized.effective().unwrap().permits(&capability));
     drop(security);
 
     let mut security = G6SecurityService::open(&db.0, FixedClock(40)).unwrap();
     let replay = security
-        .authorize(&request, &parent, &policy, 100)
+        .authorize(&request, &parent, &policy, u64::MAX)
         .unwrap_err();
     assert!(matches!(
         replay,

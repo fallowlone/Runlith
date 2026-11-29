@@ -90,6 +90,60 @@ impl Drop for Env {
 
 type RaceResult = Result<ExecutionEntry, ServiceError>;
 
+#[test]
+fn admission_rechecks_dependencies_after_planning() {
+    let env = Env::named("dependency-recheck");
+    env.seed_ready("P-DEP", "T-DEP");
+    let task = TaskId::new("T-DEP").unwrap();
+    let waiting_on = TaskId::new("T-PENDING").unwrap();
+    let mut tasks = TaskService::open(&env.db, SystemClock).unwrap();
+    tasks
+        .create_task(
+            &Task::draft(
+                waiting_on.clone(),
+                ProjectId::new("P-DEP").unwrap(),
+                "prerequisite",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let claim = tasks.plan_claim(&task).unwrap();
+    let start = tasks.plan_start(&claim.task).unwrap();
+    let execution = app_services::RuntimeService::open(&env.db, SystemClock)
+        .unwrap()
+        .plan_execution(ExecutionId::new("E-DEP").unwrap(), task.clone())
+        .unwrap();
+    tasks.add_dependency(&task, &waiting_on).unwrap();
+
+    let attempt = AttemptId::new("A-DEP").unwrap();
+    let mut store = env.store();
+    let refusal = store.admit_execution_entry(&storage_sqlite::ExecutionEntryAdmission {
+        plan_head: None,
+        task_id: &task,
+        claimed_task: &claim.task,
+        claimed_event: &claim.event,
+        started_task: &start.task,
+        started_event: &start.event,
+        execution: &execution.execution,
+        execution_event: &execution.event,
+        attempt_id: &attempt,
+        reserved_at: execution.reserved_at,
+        managed_branch: "refs/heads/agent/e2-dep",
+    });
+    assert!(
+        matches!(refusal, Err(storage_sqlite::StorageError::ConstraintViolation(ref reason))
+        if reason.contains("incomplete dependency T-PENDING"))
+    );
+    assert_eq!(
+        store.get_task(&task).unwrap().unwrap().state(),
+        TaskState::Ready
+    );
+    assert!(store
+        .get_execution(execution.execution.id())
+        .unwrap()
+        .is_none());
+}
+
 /// One racer's entry attempt through a private service handle (its own
 /// SQLite connection), released by the shared barrier together with its
 /// rival — the same shape as two concurrent `run` IPCs.

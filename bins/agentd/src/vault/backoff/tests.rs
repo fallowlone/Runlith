@@ -36,6 +36,7 @@ fn invalid_missing_and_unsafe_state_never_reset_the_counter() {
     for fault in 0..5 {
         let dir = private_dir();
         let vault = dir.path().join("vault");
+        fs::write(&vault, b"vault exists").unwrap();
         let guard = Guard::open(&vault).unwrap();
         guard
             .save(State {
@@ -79,4 +80,19 @@ fn unsafe_lock_and_parent_are_refused() {
     fs::remove_file(sidecar(&vault, ".unlock.lock")).unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(Guard::open(&vault).is_err());
+}
+
+#[test]
+fn empty_lock_from_an_interrupted_first_creation_allows_initialization() {
+    let dir = private_dir();
+    let vault = dir.path().join("vault");
+    private_options()
+        .unwrap()
+        .write(true)
+        .create_new(true)
+        .open(sidecar(&vault, ".unlock.lock"))
+        .unwrap();
+    let state = Guard::open(&vault).unwrap().load().unwrap();
+    assert_eq!(state.failures, 0);
+    assert_eq!(state.retry_at_ms, 0);
 }

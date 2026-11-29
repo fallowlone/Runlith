@@ -12,12 +12,23 @@ use ipc_contracts::proto::{
     FinderErrorResponse, FinderHit, FinderPageResponse, FinderQueryRequest, FinderShowRequest,
     FinderSkipped, FinderSpanResponse,
 };
+use prost::Message;
 use repo_finder::{
     ContinuationToken, EvidenceId, FinderError, FinderQuery, MatchField, RepoRoot, SkipReason,
 };
 
 /// Server default page size when the client sends limit 0.
 pub const DEFAULT_QUERY_LIMIT: u32 = 20;
+
+/// Largest finder reply payload: one frame minus the tag and length
+/// prefix the outer `ControlResponse` adds.
+const FRAME_PAYLOAD_LIMIT: usize = ipc_transport::MAX_FRAME_BYTES - 16;
+/// Most bytes the skipped list may take on one page, so a repository
+/// full of binaries, symlinks and oversize files cannot crowd the hits
+/// out of the frame.
+const SKIPPED_BYTE_BUDGET: usize = 256 * 1024;
+/// Proto field number of `FinderPageResponse.skipped`.
+const SKIPPED_FIELD_TAG: u32 = 8;
 
 /// Dispatches one finder request against the composed service.
 pub fn dispatch(service: &FinderService, request: FinderCoreRequest) -> FinderCoreResponse {
@@ -125,8 +136,9 @@ fn dispatch_show(service: &FinderService, show: FinderShowRequest) -> FinderCore
 }
 
 fn page_response(page: FinderPage) -> FinderCoreResponse {
-    FinderCoreResponse {
-        payload: Some(finder_core_response::Payload::Page(FinderPageResponse {
+    let skipped = page.skipped.iter().map(map_skipped).collect();
+    bound_page(
+        FinderPageResponse {
             query_text: page.query_text,
             revision: page.provenance.revision.as_str().to_owned(),
             dirty: page.provenance.dirty,
@@ -134,17 +146,55 @@ fn page_response(page: FinderPage) -> FinderCoreResponse {
             backend_version: page.backend.version,
             hits: page.hits.iter().map(map_hit).collect(),
             total_hits: page.total_hits as u64,
-            skipped: page.skipped.iter().map(map_skipped).collect(),
+            skipped: Vec::new(),
             continuation: page
                 .continuation
                 .map(|token| token.as_str().to_owned())
                 .unwrap_or_default(),
-        })),
+            skipped_omitted: 0,
+        },
+        skipped,
+    )
+}
+
+/// Attaches as many `skipped` entries as the reply budget allows and
+/// counts the rest in `skipped_omitted`. Hits are bounded by the query
+/// limit and the skipped list only by repository content, so the list
+/// gives way first; a page whose hits alone exceed one frame becomes a
+/// typed error rather than an unsendable reply (which would drop the
+/// connection and make every retry fail the same way).
+fn bound_page(mut page: FinderPageResponse, skipped: Vec<FinderSkipped>) -> FinderCoreResponse {
+    let base = page.encoded_len();
+    if base > FRAME_PAYLOAD_LIMIT {
+        return error_response(
+            "page_too_large",
+            "finder page exceeds one IPC frame; retry with a smaller limit",
+            "",
+            "",
+        );
+    }
+    let budget = SKIPPED_BYTE_BUDGET.min(FRAME_PAYLOAD_LIMIT - base);
+    let mut used = 0usize;
+    let mut kept = Vec::new();
+    let mut omitted = 0u64;
+    for entry in skipped {
+        let cost = prost::encoding::message::encoded_len(SKIPPED_FIELD_TAG, &entry);
+        if omitted == 0 && used + cost <= budget {
+            used += cost;
+            kept.push(entry);
+        } else {
+            omitted += 1;
+        }
+    }
+    page.skipped = kept;
+    page.skipped_omitted = omitted;
+    FinderCoreResponse {
+        payload: Some(finder_core_response::Payload::Page(page)),
     }
 }
 
 fn span_response(span: FinderSpan) -> FinderCoreResponse {
-    FinderCoreResponse {
+    let response = FinderCoreResponse {
         payload: Some(finder_core_response::Payload::Span(FinderSpanResponse {
             path: span.parts.path.to_string_lossy().to_string(),
             start_line: span.parts.span.start_line,
@@ -156,7 +206,17 @@ fn span_response(span: FinderSpan) -> FinderCoreResponse {
             window_start_line: span.window_start,
             window_end_line: span.window_end,
         })),
+    };
+    // Reserve the field tag and length prefix for the outer ControlResponse.
+    if response.encoded_len() > ipc_transport::MAX_FRAME_BYTES - 16 {
+        return error_response(
+            "span_too_large",
+            "evidence span exceeds one IPC frame",
+            "",
+            "",
+        );
     }
+    response
 }
 
 fn map_hit(hit: &repo_finder::Hit) -> FinderHit {
@@ -403,6 +463,97 @@ mod tests {
         assert!(!page.hits.is_empty(), "limit 0 means server default");
     }
 
+    /// Audit R084 / chunk:17#1: a repository with many skipped sources
+    /// (binary files here) must not make the page reply exceed one IPC
+    /// frame; the skipped list is bounded and reports how much it omitted.
+    #[test]
+    fn query_reply_with_many_skipped_files_fits_one_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // 6000 binary files with 200-byte names (under the 255-byte name
+        // limit): about 1.3 MB of skip entries, all reachable from repo
+        // content alone.
+        for index in 0..6000u32 {
+            let name = format!("b{index:05}{}.bin", "x".repeat(190));
+            std::fs::write(root.join(name), b"\0binary").unwrap();
+        }
+        std::fs::write(root.join("notes.txt"), "needle line\n").unwrap();
+        let request = FinderCoreRequest {
+            payload: Some(finder_core_request::Payload::Query(FinderQueryRequest {
+                repository_path: root.to_string_lossy().to_string(),
+                text: "needle".to_owned(),
+                scope: String::new(),
+                limit: 20,
+                continuation: String::new(),
+            })),
+        };
+
+        let response = dispatch(&service(), request);
+
+        let page = page_of(&response);
+        assert_eq!(page.hits.len(), 1, "fixture has one real hit");
+        let encoded = response.encoded_len();
+        assert!(
+            encoded <= ipc_transport::MAX_FRAME_BYTES,
+            "finder reply is {encoded} bytes, above MAX_FRAME_BYTES ({})",
+            ipc_transport::MAX_FRAME_BYTES
+        );
+        assert!(!page.skipped.is_empty(), "some skipped sources stay listed");
+        assert!(
+            page.skipped_omitted > 0 && page.skipped.len() as u64 + page.skipped_omitted >= 6000,
+            "the page must say how many skipped sources it left out: listed {}, omitted {}",
+            page.skipped.len(),
+            page.skipped_omitted
+        );
+    }
+
+    #[test]
+    fn query_reply_lists_every_skipped_source_when_it_fits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for index in 0..5u32 {
+            std::fs::write(root.join(format!("b{index}.bin")), b"\0binary").unwrap();
+        }
+        std::fs::write(root.join("notes.txt"), "needle line\n").unwrap();
+        let request = FinderCoreRequest {
+            payload: Some(finder_core_request::Payload::Query(FinderQueryRequest {
+                repository_path: root.to_string_lossy().to_string(),
+                text: "needle".to_owned(),
+                scope: String::new(),
+                limit: 20,
+                continuation: String::new(),
+            })),
+        };
+
+        let response = dispatch(&service(), request);
+
+        let page = page_of(&response);
+        assert_eq!(page.skipped.len(), 5);
+        assert_eq!(page.skipped_omitted, 0);
+    }
+
+    /// Hits are bounded by the query limit but each excerpt carries up to
+    /// four bytes per character: when the hits alone exceed one frame the
+    /// caller gets a typed error instead of a dropped connection.
+    #[test]
+    fn page_whose_hits_exceed_one_frame_is_a_typed_error() {
+        let hit = FinderHit {
+            excerpt: "\u{10348}".repeat(1000),
+            path: "p".repeat(4000),
+            evidence_id: "e".repeat(2048),
+            ..FinderHit::default()
+        };
+        let page = FinderPageResponse {
+            hits: vec![hit; 200],
+            ..FinderPageResponse::default()
+        };
+
+        let response = bound_page(page, Vec::new());
+
+        assert_eq!(error_of(&response).code, "page_too_large");
+        assert!(response.encoded_len() <= ipc_transport::MAX_FRAME_BYTES);
+    }
+
     #[test]
     fn show_reopens_span() {
         let repo = ContractRepo::build();
@@ -426,6 +577,34 @@ mod tests {
             }
             other => panic!("expected span payload, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn show_reports_a_line_that_cannot_fit_the_wire_envelope() {
+        let repo = ContractRepo::build();
+        let path = "long-line.txt";
+        let word = "example ";
+        let line = word.repeat(ipc_transport::MAX_FRAME_BYTES / word.len());
+        std::fs::write(repo.root().as_path().join(path), &line).unwrap();
+        let parts = EvidenceParts::new(
+            Revision::new("testrev").unwrap(),
+            path.into(),
+            HitSpan::new(1, 1).unwrap(),
+        )
+        .unwrap();
+        let id = EvidenceId::mint(&parts, &content_hash(&[line])).unwrap();
+        let response = dispatch(
+            &service(),
+            FinderCoreRequest {
+                payload: Some(finder_core_request::Payload::Show(FinderShowRequest {
+                    repository_path: repo.root().as_path().to_string_lossy().to_string(),
+                    evidence_id: id.as_str().to_owned(),
+                    context_before: 0,
+                    context_after: 0,
+                })),
+            },
+        );
+        assert_eq!(error_of(&response).code, "span_too_large");
     }
 
     #[test]

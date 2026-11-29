@@ -482,27 +482,12 @@ impl SqliteStore {
         task_id: &TaskId,
         depends_on_id: &TaskId,
     ) -> StorageResult<()> {
-        let (task, target) = self.validated_dependency_pair(task_id, depends_on_id)?;
-        // Cycle check on the in-memory project graph before touching SQL.
-        let mut graph = self.load_project_graph(task.project_id())?;
-        let position = graph
-            .iter()
-            .position(|candidate| candidate.id() == task_id)
-            .ok_or_else(|| {
-                StorageError::Corrupt(format!("task {task_id} missing from its project graph"))
-            })?;
-        let mut candidate = graph[position].clone();
-        candidate
-            .add_dependency(&target)
-            .map_err(|error| StorageError::InvalidGraph(error.to_string()))?;
-        graph[position] = candidate;
-        validate_acyclic(&graph).map_err(|error| StorageError::InvalidGraph(error.to_string()))?;
-        self.connection
-            .execute(
-                "INSERT INTO task_dependencies (task_id, depends_on_id) VALUES (?1, ?2)",
-                params![task_id.as_str(), depends_on_id.as_str()],
-            )
-            .map_err(|error| map_constraint(error, "add dependency"))?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (task, target) = Self::validated_dependency_pair(&transaction, task_id, depends_on_id)?;
+        Self::insert_acyclic_dependency(&transaction, &task, &target)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -516,41 +501,48 @@ impl SqliteStore {
         depends_on_id: &TaskId,
         event: &NewJournalEvent,
     ) -> StorageResult<JournalEvent> {
-        let (task, target) = self.validated_dependency_pair(task_id, depends_on_id)?;
-        require_dependency_envelope(&task, event)?;
-        // Cycle check on the in-memory project graph before touching SQL.
-        let mut graph = self.load_project_graph(task.project_id())?;
-        let position = graph
-            .iter()
-            .position(|candidate| candidate.id() == task_id)
-            .ok_or_else(|| {
-                StorageError::Corrupt(format!("task {task_id} missing from its project graph"))
-            })?;
-        let mut candidate = graph[position].clone();
-        candidate
-            .add_dependency(&target)
-            .map_err(|error| StorageError::InvalidGraph(error.to_string()))?;
-        graph[position] = candidate;
-        validate_acyclic(&graph).map_err(|error| StorageError::InvalidGraph(error.to_string()))?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction
-            .execute(
-                "INSERT INTO task_dependencies (task_id, depends_on_id) VALUES (?1, ?2)",
-                params![task_id.as_str(), depends_on_id.as_str()],
-            )
-            .map_err(|error| map_constraint(error, "add dependency"))?;
+        let (task, target) = Self::validated_dependency_pair(&transaction, task_id, depends_on_id)?;
+        require_dependency_envelope(&task, event)?;
+        Self::insert_acyclic_dependency(&transaction, &task, &target)?;
         let committed = insert_journal_event(&transaction, event)?;
         transaction.commit()?;
         Ok(committed)
+    }
+
+    fn insert_acyclic_dependency(
+        transaction: &rusqlite::Transaction<'_>,
+        task: &Task,
+        target: &Task,
+    ) -> StorageResult<()> {
+        // Serialize graph validation with all other writers until the edge commits.
+        let mut graph = list_project_tasks(transaction, task.project_id())?;
+        let candidate = graph
+            .iter_mut()
+            .find(|candidate| candidate.id() == task.id())
+            .ok_or_else(|| {
+                StorageError::Corrupt(format!("task {} missing from its project graph", task.id()))
+            })?;
+        candidate
+            .add_dependency(target)
+            .map_err(|error| StorageError::InvalidGraph(error.to_string()))?;
+        validate_acyclic(&graph).map_err(|error| StorageError::InvalidGraph(error.to_string()))?;
+        transaction
+            .execute(
+                "INSERT INTO task_dependencies (task_id, depends_on_id) VALUES (?1, ?2)",
+                params![task.id().as_str(), target.id().as_str()],
+            )
+            .map_err(|error| map_constraint(error, "add dependency"))?;
+        Ok(())
     }
 
     /// Shared domain validation for both dependency write paths: both
     /// tasks must exist, share a project, and not already be linked. No
     /// self-edge, no duplicate, no cross-project edge.
     fn validated_dependency_pair(
-        &self,
+        connection: &Connection,
         task_id: &TaskId,
         depends_on_id: &TaskId,
     ) -> StorageResult<(Task, Task)> {
@@ -559,10 +551,9 @@ impl SqliteStore {
                 "task {task_id} cannot depend on itself"
             )));
         }
-        let task = self
-            .get_task(task_id)?
+        let task = load_task(connection, task_id)?
             .ok_or_else(|| StorageError::NotFound(format!("task {task_id} does not exist")))?;
-        let target = self.get_task(depends_on_id)?.ok_or_else(|| {
+        let target = load_task(connection, depends_on_id)?.ok_or_else(|| {
             StorageError::NotFound(format!("task {depends_on_id} does not exist"))
         })?;
         if task.project_id() != target.project_id() {
@@ -668,6 +659,27 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Takeover fence (ADR-0027 TASK-0169 amendment): an ACTIVE takeover
+        // record holds its task BLOCKED until `complete_takeover_return` or
+        // `abandon_takeover` moves it, and those paths write the state
+        // themselves. A generic transition out of BLOCKED must not
+        // bypass that, so it is refused inside the same write transaction.
+        if expected == TaskState::Blocked {
+            let active: Option<String> = transaction
+                .query_row(
+                    "SELECT record_id FROM takeover_admissions
+                     WHERE task_id = ?1 AND status = 'ACTIVE' ORDER BY seq LIMIT 1",
+                    params![task_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(record_id) = active {
+                return Err(StorageError::TakeoverActive {
+                    task: task_id.to_string(),
+                    record_id,
+                });
+            }
+        }
         let updated = transaction.execute(
             "UPDATE tasks SET state = ?1 WHERE id = ?2 AND state = ?3",
             params![next.state().as_str(), task_id.as_str(), expected.as_str()],
@@ -955,7 +967,7 @@ fn load_task_prerequisites(
         let kind = PrerequisiteKind::parse(&kind).map_err(|error| {
             StorageError::Corrupt(format!("stored prerequisite kind {kind:?}: {error}"))
         })?;
-        prerequisites.push(Prerequisite::new(kind, value).map_err(|error| {
+        prerequisites.push(Prerequisite::restore(kind, value).map_err(|error| {
             StorageError::DomainReconstruction(format!("stored prerequisite: {error}"))
         })?);
     }
@@ -1057,7 +1069,7 @@ fn load_evidence_requirements(
                 )));
             }
             parameters.push(
-                RequirementParam::new(key, value).map_err(|error| {
+                RequirementParam::restore(key, value).map_err(|error| {
                     StorageError::Corrupt(format!(
                         "task {task_id} criterion {criterion_id:?} stores an invalid parameter: {error}"
                     ))

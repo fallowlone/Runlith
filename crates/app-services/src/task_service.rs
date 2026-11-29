@@ -11,9 +11,12 @@
 
 use std::path::Path;
 
-use agent_runtime::{AttemptId, ExecutionId};
+use agent_runtime::{AttemptId, AttemptOutcome, ExecutionId};
 use plan_domain::{PlanDomainError, TaskPlanningAuthority};
-use storage_sqlite::{EventType, JournalEvent, NewJournalEvent, SqliteStore, StorageError};
+use storage_sqlite::{
+    EventType, InterruptedAttempt, JournalEvent, NewJournalEvent, OpenAttempt, SqliteStore,
+    StorageError,
+};
 use task_domain::{DomainError, Project, ProjectId, Task, TaskId, TaskState, TransitionCommand};
 use workspace::{LeaseLifecycle, WorkspaceStore};
 
@@ -23,6 +26,20 @@ use crate::error::{ServiceError, ServiceResult};
 /// Provenance marker for every fact this service commits. Fixed string —
 /// never model narrative, never provider identity.
 const PROVENANCE_SERVICE: &str = "task-application-service";
+
+/// Reason recorded on an attempt that startup reconciliation found open.
+/// Static and bounded: it states only what is known (the daemon stopped
+/// while the attempt was open and no result was recorded), never what the
+/// provider did.
+const INTERRUPTED_ATTEMPT_DETAIL: &str = "interrupted: the daemon stopped while this attempt was \
+     open; no provider result was recorded (concluded by startup reconciliation; the state of any \
+     provider process is unknown)";
+
+/// `BLOCKED` reason journaled when startup reconciliation parks a task whose
+/// attempt was interrupted.
+const INTERRUPTED_ATTEMPT_BLOCK_REASON: &str =
+    "attempt interrupted by daemon restart; operator decision required \
+     before the task continues";
 
 /// One committed mutation: the resulting current state plus its
 /// authoritative journal record. Exactly one event per mutation — the two
@@ -52,7 +69,6 @@ pub struct PlannedTransition {
 pub struct TaskService<C: Clock = SystemClock> {
     store: SqliteStore,
     clock: C,
-    op_counter: u64,
 }
 
 impl<C: Clock> TaskService<C> {
@@ -65,11 +81,7 @@ impl<C: Clock> TaskService<C> {
     /// tests). The store must be migrated, which [`SqliteStore::open`]
     /// guarantees.
     pub fn attach(store: SqliteStore, clock: C) -> Self {
-        Self {
-            store,
-            clock,
-            op_counter: 0,
-        }
+        Self { store, clock }
     }
 
     /// Read access to the underlying store (current-state and journal
@@ -99,6 +111,7 @@ impl<C: Clock> TaskService<C> {
     /// `project.created` journal evidence in one commit. Creation is
     /// service-owned so durable writes never bypass the trusted layer.
     pub fn create_project(&mut self, project: &Project) -> ServiceResult<JournalEvent> {
+        project.ensure_admissible_size()?;
         let event = self.creation_event(
             EventType::ProjectCreated,
             None,
@@ -114,6 +127,7 @@ impl<C: Clock> TaskService<C> {
     /// Persists a new task in its validated initial state together with
     /// its authoritative `task.created` journal evidence in one commit.
     pub fn create_task(&mut self, task: &Task) -> ServiceResult<JournalEvent> {
+        task.ensure_admissible_size()?;
         let state = task.state();
         let event = self.creation_event(
             EventType::TaskCreated,
@@ -709,14 +723,32 @@ impl<C: Clock> TaskService<C> {
     }
 
     /// F1 startup sweep for tasks stranded by a crash between lifecycle
-    /// steps. Only `SUBMITTED → AWAITING_REVIEW` is routed: it is pure
-    /// bookkeeping through the validated transition and decides nothing.
+    /// steps. Two things are decided here, both bookkeeping that invents no
+    /// verdict:
+    ///
+    /// - `SUBMITTED → AWAITING_REVIEW` is routed through the validated
+    ///   transition.
+    /// - A `RUNNING` task whose execution still holds an OPEN attempt was
+    ///   stranded by a daemon death mid-run (audit R085/R077/R129). At
+    ///   startup the single-instance guarantee means no live owner exists
+    ///   (the cancel registry is process-local and empty), so each open
+    ///   attempt is concluded `Failed` with a recorded "interrupted"
+    ///   reason and the task is parked `BLOCKED` (`RUNNING → BLOCKED` is an
+    ///   accepted Reconciler transition) in one transaction. Nothing is
+    ///   re-executed and nothing is claimed about the provider's work: the
+    ///   operator resumes the task (`BLOCKED → RUNNING`), takes it over, or
+    ///   inspects the preserved workspace. A task with no attempt rows is
+    ///   the pre-attempt strand and stays with explicit `execution resume`
+    ///   (ADR-0025).
+    ///
     /// `AWAITING_REVIEW`, `VERIFYING` and `RETRY_READY` are reported for
     /// the operator: leaving them needs a trusted verdict or a new
     /// execution, which a sweep must never invent. Idempotent; run once
-    /// at startup, when the single-instance daemon has no live runs.
+    /// at startup, when the single-instance daemon has no live runs. Any
+    /// storage failure aborts the sweep (and daemon startup) fail-closed.
     pub fn reconcile_stranded(&mut self) -> ServiceResult<ReconcileReport> {
         let mut report = ReconcileReport::default();
+        let mut open_attempts = self.store.list_open_attempts()?;
         for project in self.store.list_projects()? {
             for task in self.store.list_tasks_for_project(project.id())? {
                 match task.state() {
@@ -737,11 +769,75 @@ impl<C: Clock> TaskService<C> {
                     | TaskState::RetryReady) => {
                         report.needs_operator.push((task.id().clone(), state));
                     }
+                    TaskState::Running => {
+                        let (mine, rest): (Vec<_>, Vec<_>) = open_attempts
+                            .into_iter()
+                            .partition(|open| open.task_id == *task.id());
+                        open_attempts = rest;
+                        if !mine.is_empty() {
+                            self.interrupt_open_attempts(&task, &mine, &mut report)?;
+                        }
+                    }
                     _ => {}
                 }
             }
         }
         Ok(report)
+    }
+
+    /// Concludes the open attempts of one `RUNNING` task as interrupted and
+    /// parks the task `BLOCKED`, atomically. Called only from the startup
+    /// sweep, which owns the "no live owner" premise.
+    fn interrupt_open_attempts(
+        &mut self,
+        task: &Task,
+        open: &[OpenAttempt],
+        report: &mut ReconcileReport,
+    ) -> ServiceResult<()> {
+        let mut planned = self.plan_on(
+            task,
+            TransitionCommand::Block {
+                reason: INTERRUPTED_ATTEMPT_BLOCK_REASON.to_owned(),
+            },
+        )?;
+        planned.event.provenance =
+            format!("{PROVENANCE_SERVICE}/reconcile/block_interrupted_attempt");
+        let now = self.clock.now_millis();
+        let attempts: Vec<InterruptedAttempt> = open
+            .iter()
+            .map(|attempt| InterruptedAttempt {
+                attempt_id: attempt.attempt_id.clone(),
+                outcome: AttemptOutcome::Failed,
+                detail: INTERRUPTED_ATTEMPT_DETAIL.to_owned(),
+                event: crate::runtime_service::runtime_event_at(
+                    now,
+                    EventType::AttemptConcluded,
+                    task.id().clone(),
+                    task.project_id().clone(),
+                    Some(attempt.execution_id.clone()),
+                    Some(attempt.attempt_id.clone()),
+                    Some(AttemptOutcome::Failed),
+                    "reconcile/interrupt_attempt",
+                ),
+            })
+            .collect();
+        self.store.conclude_interrupted_attempts_and_block_task(
+            task.id(),
+            &planned.task,
+            &planned.event,
+            &attempts,
+        )?;
+        for attempt in open {
+            report.interrupted.push(InterruptedAttemptReport {
+                task_id: attempt.task_id.clone(),
+                execution_id: attempt.execution_id.clone(),
+                attempt_id: attempt.attempt_id.clone(),
+            });
+        }
+        report
+            .needs_operator
+            .push((task.id().clone(), TaskState::Blocked));
+        Ok(())
     }
 
     /// Single choke point: load → validate via the canonical domain op →
@@ -785,7 +881,7 @@ impl<C: Clock> TaskService<C> {
         let to = next.state();
         let (event_type, reason) = classify(&command)?;
         let now = self.clock.now_millis();
-        self.op_counter += 1;
+        let (correlation_id, causation_id) = crate::op_id::journal_ids(now);
         let event = NewJournalEvent {
             event_type,
             task_id: Some(next.id().clone()),
@@ -797,8 +893,8 @@ impl<C: Clock> TaskService<C> {
             // (correlation) and the request itself as the direct cause
             // (causation). Distinct values, real references — never derived
             // from adjacency, never fabricated from nothing.
-            correlation_id: crate::op_id::correlation_id(now, self.op_counter),
-            causation_id: crate::op_id::causation_id(now, self.op_counter),
+            correlation_id,
+            causation_id,
             occurred_at: format_rfc3339(now),
             provenance: format!("{PROVENANCE_SERVICE}/{op}", op = op_name(&command)),
             // Task lifecycle facts never carry runtime scope.
@@ -830,7 +926,7 @@ impl<C: Clock> TaskService<C> {
         op: &str,
     ) -> NewJournalEvent {
         let now = self.clock.now_millis();
-        self.op_counter += 1;
+        let (correlation_id, causation_id) = crate::op_id::journal_ids(now);
         NewJournalEvent {
             event_type,
             task_id,
@@ -838,8 +934,8 @@ impl<C: Clock> TaskService<C> {
             from_state,
             to_state,
             reason,
-            correlation_id: crate::op_id::correlation_id(now, self.op_counter),
-            causation_id: crate::op_id::causation_id(now, self.op_counter),
+            correlation_id,
+            causation_id,
             occurred_at: format_rfc3339(now),
             provenance: format!("{PROVENANCE_SERVICE}/{op}"),
             // Creation/dependency facts never carry runtime scope.
@@ -867,8 +963,22 @@ fn missing_task(task_id: &TaskId) -> ServiceError {
 pub struct ReconcileReport {
     /// `SUBMITTED` tasks the sweep routed to `AWAITING_REVIEW`.
     pub routed: Vec<TaskId>,
+    /// Attempts a dead daemon left open, now concluded `Failed` with an
+    /// "interrupted" reason; their tasks were parked `BLOCKED`.
+    pub interrupted: Vec<InterruptedAttemptReport>,
     /// Tasks left in a state only an operator or evaluator can advance.
     pub needs_operator: Vec<(TaskId, TaskState)>,
+}
+
+/// One attempt concluded by the startup sweep because its daemon died.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InterruptedAttemptReport {
+    /// Task now parked `BLOCKED`.
+    pub task_id: TaskId,
+    /// Execution that held the attempt.
+    pub execution_id: ExecutionId,
+    /// The attempt that was open.
+    pub attempt_id: AttemptId,
 }
 
 /// Maps a validated command to its canonical journal type plus the bounded

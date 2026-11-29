@@ -553,9 +553,15 @@ fn human_gate<C: Clock>(
     else {
         return Ok(None);
     };
+    let validation_time = match (record.status, record.selected, record.consumed_at_ms) {
+        (HumanDecisionStatus::Consumed, Some(HumanContinuation::Abort), Some(consumed_at)) => {
+            consumed_at
+        }
+        _ => planning.now_millis(),
+    };
     let current = planning
         .store()
-        .validate_human_decision_current(&record.id, planning.now_millis())
+        .validate_human_decision_current(&record.id, validation_time)
         .map_err(|error| PlannedOrchestrationError::Planning(error.into()))?;
     Ok(Some(current))
 }

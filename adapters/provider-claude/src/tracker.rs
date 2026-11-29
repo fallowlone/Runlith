@@ -26,11 +26,30 @@ pub struct LiveProcessTracker {
     live: std::sync::Arc<Mutex<HashMap<String, usize>>>,
 }
 
+pub(crate) struct LiveRegistration<'a> {
+    tracker: &'a LiveProcessTracker,
+    owner: &'a ExecutionId,
+}
+
+impl Drop for LiveRegistration<'_> {
+    fn drop(&mut self) {
+        self.tracker.mark_finished(self.owner);
+    }
+}
+
 impl LiveProcessTracker {
     /// Empty registry.
     #[must_use]
     pub fn fresh() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn register<'a>(&'a self, owner: &'a ExecutionId) -> LiveRegistration<'a> {
+        self.mark_live(owner);
+        LiveRegistration {
+            tracker: self,
+            owner,
+        }
     }
 
     /// Records one live child for `owner`. Balances exactly one
@@ -87,6 +106,21 @@ mod tests {
         tracker.mark_live(&owner);
         assert!(tracker.is_live_execution(&owner));
         tracker.mark_finished(&owner);
+        assert!(!tracker.is_live_execution(&owner));
+    }
+
+    #[test]
+    fn unwinding_releases_only_the_current_registration() {
+        let tracker = LiveProcessTracker::fresh();
+        let owner = execution("E-1");
+        let outer = tracker.register(&owner);
+        let interrupted = std::panic::catch_unwind(|| {
+            let _inner = tracker.register(&owner);
+            panic!("worker failure");
+        });
+        assert!(interrupted.is_err());
+        assert!(tracker.is_live_execution(&owner));
+        drop(outer);
         assert!(!tracker.is_live_execution(&owner));
     }
 

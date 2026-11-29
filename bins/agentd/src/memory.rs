@@ -3,7 +3,7 @@
 //! [`MemoryService`]; lifecycle and authority stay in the domain and
 //! service layers.
 
-use app_services::{CaptureRequest, MemoryService};
+use app_services::{CaptureRequest, Clock, MemoryService, SystemClock};
 use ipc_contracts::proto::{
     memory_core_request, memory_core_response, MemoryAnchor, MemoryCoreRequest, MemoryCoreResponse,
     MemoryErrorResponse, MemoryListResponse, MemoryRecordResponse, MemorySourceRef,
@@ -172,7 +172,7 @@ pub fn dispatch<S: memory::port::MemoryStorePort>(
                 Ok(id) => id,
                 Err(e) => return map_error(&e),
             };
-            match service.validate(&id, &validate.validator_ref, validate.now_millis) {
+            match service.validate(&id, &validate.validator_ref, SystemClock.now_millis()) {
                 Ok(record) => MemoryCoreResponse {
                     payload: Some(memory_core_response::Payload::Record(record_response(
                         &record, false,
@@ -375,18 +375,24 @@ mod tests {
             refused.payload,
             Some(memory_core_response::Payload::Error(e)) if e.code == "untrusted_promotion"
         ));
-        dispatch(
+        let before = SystemClock.now_millis();
+        let validated = dispatch(
             &mut service,
             MemoryCoreRequest {
                 payload: Some(memory_core_request::Payload::Validate(
                     MemoryValidateRequest {
                         memory_id: id.clone(),
                         validator_ref: "reviewer".to_owned(),
-                        now_millis: 2_000,
+                        now_millis: u64::MAX,
                     },
                 )),
             },
         );
+        assert!(matches!(
+            validated.payload,
+            Some(memory_core_response::Payload::Record(r))
+                if (before..=SystemClock.now_millis()).contains(&r.last_verified_at)
+        ));
         let listed = dispatch(
             &mut service,
             MemoryCoreRequest {

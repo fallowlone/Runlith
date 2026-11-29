@@ -115,8 +115,7 @@ fn occurrences(haystack: &str, needle: &str) -> usize {
         return 0;
     }
     let haystack = haystack.to_lowercase();
-    let needle = needle.to_lowercase();
-    haystack.match_indices(&needle).count()
+    haystack.match_indices(needle).count()
 }
 
 /// Ranks candidates by disclosed signals: recency decays per hour
@@ -128,46 +127,70 @@ pub fn rank_hits(
     query: &str,
     now_millis: u64,
 ) -> Vec<HistoryHit> {
+    let query = query.to_lowercase();
     let mut scored: Vec<(f64, HistoryHit)> = candidates
         .into_iter()
-        .map(|candidate| {
-            let age_hours = now_millis.saturating_sub(candidate.created_at) as f64 / 3_600_000.0;
-            let recency = 1.0 / (1.0 + age_hours);
-            let title_hits = occurrences(&candidate.title, query);
-            let body_hits = occurrences(&candidate.body, query);
-            let text = ((title_hits * 2 + body_hits) as f64 / 4.0).min(1.0);
-            let (matched, snippet) = if title_hits > 0 {
-                (MatchField::Title, SnippetMethod::TitleMatch)
-            } else if body_hits > 0 {
-                (MatchField::Body, SnippetMethod::BodyExcerpt)
-            } else {
-                (MatchField::Metadata, SnippetMethod::MetadataOnly)
-            };
-            let score = RECENCY_WEIGHT * recency + TEXT_WEIGHT * text;
-            (
-                score,
-                HistoryHit {
-                    history_ref: candidate.history_ref,
-                    epoch_id: candidate.epoch_id,
-                    kind: candidate.kind,
-                    rank: RankSignals {
-                        recency,
-                        text,
-                        matched,
-                    },
-                    snippet,
-                },
-            )
-        })
+        .map(|candidate| score_candidate(candidate, &query, now_millis))
         .collect();
-    scored.sort_by(|left, right| {
-        right
-            .0
-            .partial_cmp(&left.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.1.history_ref.cmp(&right.1.history_ref))
-    });
+    scored.sort_by(compare_scores);
     scored.into_iter().map(|(_, hit)| hit).collect()
+}
+
+pub fn rank_top_hits<E>(
+    candidates: impl IntoIterator<Item = Result<HistoryCandidate, E>>,
+    query: &str,
+    now_millis: u64,
+) -> Result<Vec<HistoryHit>, E> {
+    let query = query.to_lowercase();
+    let mut ranked = Vec::with_capacity(HISTORY_SEARCH_LIMIT);
+    for candidate in candidates {
+        let scored = score_candidate(candidate?, &query, now_millis);
+        let position = ranked.partition_point(|hit| compare_scores(hit, &scored).is_lt());
+        if position < HISTORY_SEARCH_LIMIT {
+            if ranked.len() == HISTORY_SEARCH_LIMIT {
+                ranked.pop();
+            }
+            ranked.insert(position, scored);
+        }
+    }
+    Ok(ranked.into_iter().map(|(_, hit)| hit).collect())
+}
+
+fn score_candidate(candidate: HistoryCandidate, query: &str, now_millis: u64) -> (f64, HistoryHit) {
+    let age_hours = now_millis.saturating_sub(candidate.created_at) as f64 / 3_600_000.0;
+    let recency = 1.0 / (1.0 + age_hours);
+    let title_hits = occurrences(&candidate.title, query);
+    let body_hits = occurrences(&candidate.body, query);
+    let text = ((title_hits * 2 + body_hits) as f64 / 4.0).min(1.0);
+    let (matched, snippet) = if title_hits > 0 {
+        (MatchField::Title, SnippetMethod::TitleMatch)
+    } else if body_hits > 0 {
+        (MatchField::Body, SnippetMethod::BodyExcerpt)
+    } else {
+        (MatchField::Metadata, SnippetMethod::MetadataOnly)
+    };
+    let score = RECENCY_WEIGHT * recency + TEXT_WEIGHT * text;
+    (
+        score,
+        HistoryHit {
+            history_ref: candidate.history_ref,
+            epoch_id: candidate.epoch_id,
+            kind: candidate.kind,
+            rank: RankSignals {
+                recency,
+                text,
+                matched,
+            },
+            snippet,
+        },
+    )
+}
+
+fn compare_scores(left: &(f64, HistoryHit), right: &(f64, HistoryHit)) -> std::cmp::Ordering {
+    right
+        .0
+        .total_cmp(&left.0)
+        .then_with(|| left.1.history_ref.cmp(&right.1.history_ref))
 }
 
 #[cfg(test)]

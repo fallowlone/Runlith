@@ -155,7 +155,6 @@ impl<S: OrgStorePort> OrgService<S> {
     ) -> Result<(OrganizationRecord, MembershipRecord), OrgError> {
         self.get_account(creator_account_id)?;
         let org = OrganizationRecord::create(mint_organization_id(now, self.seq()), name, now)?;
-        self.store.put_organization(&org)?;
         let owner = MembershipRecord::grant(
             mint_membership_id(now, self.seq()),
             org.id.clone(),
@@ -164,8 +163,27 @@ impl<S: OrgStorePort> OrgService<S> {
             Role::Owner,
             now,
         )?;
-        self.store.put_membership(&owner)?;
+        self.store.put_organization_with_owner(&org, &owner)?;
         Ok((org, owner))
+    }
+
+    pub fn archive_organization(
+        &mut self,
+        actor_id: &MembershipId,
+        org_id: &OrganizationId,
+    ) -> Result<OrganizationRecord, OrgError> {
+        let actor = self.actor_admin(actor_id, org_id)?;
+        if actor.role != Role::Owner {
+            return Err(OrgError::ForbiddenRole(
+                "only OWNER may archive the organization".to_owned(),
+            ));
+        }
+        let mut org = self.get_organization(org_id)?;
+        if org.state != OrganizationState::Archived {
+            org.archive()?;
+            self.store.update_organization(&org)?;
+        }
+        Ok(org)
     }
 
     pub fn create_team(
@@ -259,6 +277,7 @@ impl<S: OrgStorePort> OrgService<S> {
         let actor = self.get_membership(actor_id)?;
         let mut target = self.get_membership(target_id)?;
         target.change_role(&actor, new_role)?;
+        self.ensure_org_mutable(&self.get_organization(&target.org_id)?)?;
         self.store.update_membership(&target)?;
         Ok(target)
     }
@@ -271,6 +290,7 @@ impl<S: OrgStorePort> OrgService<S> {
         let actor = self.get_membership(actor_id)?;
         let mut target = self.get_membership(target_id)?;
         target.revoke(&actor)?;
+        self.ensure_org_mutable(&self.get_organization(&target.org_id)?)?;
         self.store.update_membership(&target)?;
         Ok(target)
     }
@@ -404,6 +424,7 @@ impl<S: OrgStorePort> OrgService<S> {
         actor.ensure_can_author_envelope()?;
         let org = self.get_organization(&actor.org_id)?;
         self.ensure_org_mutable(&org)?;
+        self.check_sync_ceiling(&org.id, max_sensitivity)?;
         let author = self.get_account(&actor.account_id)?;
         let head = self.store.sync_head(&actor.org_id)?;
         let envelope = SyncEnvelope::seal(SealRequest {
@@ -436,15 +457,7 @@ impl<S: OrgStorePort> OrgService<S> {
     ) -> Result<Vec<u8>, OrgError> {
         let org = self.get_organization(&envelope.org_id)?;
         self.ensure_org_mutable(&org)?;
-        if let Some(policy) = self.store.current_policy(&envelope.org_id)? {
-            if envelope.max_sensitivity > policy.sync_max_sensitivity {
-                return Err(OrgError::SensitivityRefusal(format!(
-                    "envelope sensitivity {} exceeds org sync ceiling {}",
-                    envelope.max_sensitivity.as_str(),
-                    policy.sync_max_sensitivity.as_str()
-                )));
-            }
-        }
+        self.check_sync_ceiling(&org.id, envelope.max_sensitivity)?;
         let author_account = self
             .store
             .load_account(&envelope.author_account_id)?
@@ -462,5 +475,22 @@ impl<S: OrgStorePort> OrgService<S> {
         })?;
         self.store.append_envelope(envelope)?;
         Ok(plaintext)
+    }
+
+    fn check_sync_ceiling(
+        &self,
+        org: &OrganizationId,
+        sensitivity: Sensitivity,
+    ) -> Result<(), OrgError> {
+        if let Some(policy) = self.store.current_policy(org)? {
+            if sensitivity > policy.sync_max_sensitivity {
+                return Err(OrgError::SensitivityRefusal(format!(
+                    "envelope sensitivity {} exceeds org sync ceiling {}",
+                    sensitivity.as_str(),
+                    policy.sync_max_sensitivity.as_str()
+                )));
+            }
+        }
+        Ok(())
     }
 }

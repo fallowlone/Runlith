@@ -12,8 +12,8 @@ use std::str::FromStr;
 use plan_domain::{
     decomposition_fingerprint, CriterionDecl, CriterionId, EvidenceRef, GateRef,
     HumanDecisionRequestId, PlanBranchId, PlanChangeSet, PlanGraph, PlanNode, PlanNodeId,
-    PlanRevision, PlannerAdapterId, PlannerIdentity, PlanningCostReceiptRef, RevisionProposedBy,
-    RiskClass, ValidatedBy, VerificationMethod,
+    PlanRevision, PlannerAdapterId, PlannerIdentity, PlanningCostReceipt, PlanningCostReceiptRef,
+    RevisionProposedBy, RiskClass, ValidatedBy, VerificationMethod,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use task_domain::{Task, TaskId, TaskState};
@@ -31,7 +31,7 @@ use crate::plan_guardrail_store::{require_evidence_key, reset_rejections};
 use crate::planning_control_store::{enforce_publication_fence, mark_publication_succeeded};
 use crate::task_store::{
     insert_task_acceptance_statements, insert_task_edges, insert_task_evidence_requirements,
-    insert_task_row, insert_task_strings, load_task,
+    insert_task_prerequisites, insert_task_row, insert_task_strings, load_task,
 };
 
 /// Trusted application-service envelope for the Event Journal metadata that
@@ -70,6 +70,13 @@ pub struct PlanRevisionLineageRecord {
     pub planning_input_fingerprint: String,
     pub planning_run_id: plan_domain::PlanningRunId,
     pub planning_run_generation: u64,
+}
+
+pub struct CurrentPlanSnapshot {
+    pub revision: PlanRevision,
+    pub graph: PlanGraph,
+    pub planning_cost_receipt: PlanningCostReceipt,
+    pub lineage: PlanRevisionLineageRecord,
 }
 
 /// Tasks created as part of accepting a plan revision. The storage boundary
@@ -113,6 +120,51 @@ impl crate::task_store::SqliteStore {
     /// disagreement is corruption rather than an implicit repair.
     pub fn get_plan_head(&self, branch: &PlanBranchId) -> StorageResult<Option<u64>> {
         load_validated_head(self.connection(), branch)
+    }
+
+    pub fn read_current_plan(
+        &self,
+        branch: &PlanBranchId,
+    ) -> StorageResult<Option<CurrentPlanSnapshot>> {
+        let transaction = self.connection().unchecked_transaction()?;
+        let Some(head) = load_validated_head(&transaction, branch)?.filter(|head| *head > 0) else {
+            return Ok(None);
+        };
+        let missing = |what: &str| {
+            StorageError::Corrupt(format!(
+                "plan branch {} head {head} has no {what}",
+                branch.as_str()
+            ))
+        };
+        let revision =
+            load_revision(&transaction, branch, head)?.ok_or_else(|| missing("revision"))?;
+        let graph = load_graph(&transaction, branch, head)?;
+        let planning_cost_receipt = load_plan_cost_receipt(
+            &transaction,
+            &revision.proposed_by.planning_cost_receipt_ref,
+        )?
+        .ok_or_else(|| missing("resolvable planning cost receipt"))?;
+        let lineage = self
+            .get_plan_lineage(branch)?
+            .pop()
+            .ok_or_else(|| missing("planning input/run lineage"))?;
+        if !self.current_planning_input_matches(
+            branch,
+            &lineage.planning_input_snapshot_id,
+            &lineage.planning_input_fingerprint,
+        )? {
+            return Err(StorageError::PlanningInputStale {
+                branch: branch.as_str().to_owned(),
+                expected_fingerprint: lineage.planning_input_fingerprint,
+            });
+        }
+        transaction.commit()?;
+        Ok(Some(CurrentPlanSnapshot {
+            revision,
+            graph,
+            planning_cost_receipt,
+            lineage,
+        }))
     }
 
     /// Reads one immutable revision and reconstructs all provenance through
@@ -388,6 +440,7 @@ impl crate::task_store::SqliteStore {
             insert_task_strings(&transaction, &snapshot)?;
             insert_task_evidence_requirements(&transaction, &snapshot)?;
             insert_task_acceptance_statements(&transaction, &snapshot)?;
+            insert_task_prerequisites(&transaction, &snapshot)?;
             insert_task_edges(&transaction, &snapshot)?;
             insert_journal_event(&transaction, &child.created_event)?;
             insert_journal_event(&transaction, &child.ready_event)?;

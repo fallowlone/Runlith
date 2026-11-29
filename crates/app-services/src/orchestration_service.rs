@@ -53,6 +53,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::error::{ServiceError, ServiceResult};
 use crate::runtime_service::RuntimeService;
 use crate::task_service::TaskService;
+use crate::verification_execution::CancelCheck;
 
 /// Caller-supplied deterministic identities for the one Execution/Attempt
 /// this cycle may create. The domain validates them; the orchestrator
@@ -592,9 +593,19 @@ impl<C: Clock> OrchestrationService<C> {
                     // the advisory trigger never fired.
                     _ => return Ok(outcome),
                 };
-                let AdvisoryVerificationRequest { runner, policy } = request;
-                let advisory =
-                    self.advisory_stage(workspace, &ensured.lease, runner, &policy, &submit_work);
+                let AdvisoryVerificationRequest {
+                    runner,
+                    policy,
+                    cancel,
+                } = request;
+                let advisory = self.advisory_stage(
+                    workspace,
+                    &ensured.lease,
+                    runner,
+                    &policy,
+                    cancel.as_ref(),
+                    &submit_work,
+                );
                 Ok(attach_advisory(outcome, advisory))
             }
             Err(error) => {
@@ -622,12 +633,17 @@ impl<C: Clock> OrchestrationService<C> {
                         )
                     });
                 if submitted {
-                    let AdvisoryVerificationRequest { runner, policy } = request;
+                    let AdvisoryVerificationRequest {
+                        runner,
+                        policy,
+                        cancel,
+                    } = request;
                     let _advisory = self.advisory_stage(
                         workspace,
                         &ensured.lease,
                         runner,
                         &policy,
+                        cancel.as_ref(),
                         &error_path_work,
                     );
                 }
@@ -649,6 +665,7 @@ impl<C: Clock> OrchestrationService<C> {
         lease: &WorkspaceLease,
         runner: AdvisoryRunner<'_, C>,
         policy: &AdvisoryVerificationPolicy,
+        cancel: Option<&CancelCheck>,
         work: &WorkItem,
     ) -> AdvisoryVerification
     where
@@ -696,6 +713,7 @@ impl<C: Clock> OrchestrationService<C> {
             changed_paths: &changed_paths,
             attempt_effects: &effects,
             captured_at: &captured_at,
+            cancel,
         };
         run_advisory_verification(runner, &inputs)
     }

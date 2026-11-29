@@ -71,6 +71,13 @@ pub fn decide_review_admission(input: ReviewAdmissionInput) -> ReviewAdmissionDe
     let Some(record) = input.record.as_ref() else {
         return ReviewAdmissionDecision::BlockedOnReview;
     };
+    if !record.changed_inputs().contains(&input.path)
+        || !record.affected_checks().contains(&input.check)
+    {
+        return ReviewAdmissionDecision::Deny {
+            reason: "review does not cover the requested path/check",
+        };
+    }
     let expected = evaluation::ReviewExpectation {
         task_id: input.task_id,
         requirement_revision: input.requirement_revision,
@@ -109,8 +116,14 @@ mod tests {
 
     fn scoped_policy() -> policy::TestMutationPolicyRevision {
         let policy = policy::TestMutationPolicy::scoped_reviewed(
-            vec!["tests/unit.rs".to_owned()],
-            vec!["cargo-test-unit".to_owned()],
+            vec![
+                "tests/unit.rs".to_owned(),
+                "tests/integration.rs".to_owned(),
+            ],
+            vec![
+                "cargo-test-unit".to_owned(),
+                "cargo-test-integration".to_owned(),
+            ],
         )
         .unwrap();
         policy::TestMutationPolicyRevision::new(7, policy).unwrap()
@@ -210,6 +223,29 @@ mod tests {
             decide_review_admission(args),
             ReviewAdmissionDecision::Admit
         ));
+    }
+
+    #[test]
+    fn an_allowed_path_or_check_must_also_be_covered_by_the_review() {
+        let args = input(
+            scoped_policy(),
+            setting(policy::ReviewPath::B1),
+            Some(record_with(evaluation::ReviewVerdictName::Approved, 3)),
+        );
+        for (path, check) in [
+            ("tests/integration.rs", "cargo-test-unit"),
+            ("tests/unit.rs", "cargo-test-integration"),
+        ] {
+            let mut args = args.clone();
+            args.path = path.to_owned();
+            args.check = check.to_owned();
+            assert_eq!(
+                decide_review_admission(args),
+                ReviewAdmissionDecision::Deny {
+                    reason: "review does not cover the requested path/check"
+                },
+            );
+        }
     }
 
     #[test]

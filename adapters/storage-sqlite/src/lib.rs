@@ -71,11 +71,13 @@ pub use human_decision_store::{ApprovedPlanProposal, NewHumanDecisionRequest};
 pub use migration::SUPPORTED_SCHEMA_VERSION;
 pub use plan_guardrail_store::{PlanGuardrailEvent, PlannerCallSettlement};
 pub use plan_store::{
-    ChildTaskMaterialization, CommitPlanRevisionRequest, PlanCommitJournalEvidence,
-    PlanRevisionLineage, PlanRevisionLineageRecord, CHILD_TASK_MATERIALIZATION_PROVENANCE,
+    ChildTaskMaterialization, CommitPlanRevisionRequest, CurrentPlanSnapshot,
+    PlanCommitJournalEvidence, PlanRevisionLineage, PlanRevisionLineageRecord,
+    CHILD_TASK_MATERIALIZATION_PROVENANCE,
 };
 pub use planning_control_store::{PlanningRunRecord, PlanningRunState};
 pub use review_authority_store::ReviewRecordState;
+pub use runtime_store::{InterruptedAttempt, OpenAttempt};
 pub use security_audit::{
     AuditCapability, NewSecurityAuditRecord, SecurityAuditAuthor, SecurityAuditEvent,
     SecurityAuditId, SecurityAuditOutcome, SecurityAuditRecord, SecurityAuditSubject,

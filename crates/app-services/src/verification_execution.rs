@@ -10,6 +10,7 @@
 //! database, the journal, or a typed error, so a secret-shaped output
 //! cannot leak through this path by construction.
 
+use crate::preflight_service::is_executable_file;
 use crate::verification_levels::{derive_commands, VerificationCommand, VerificationPlan};
 use crate::{G6Authorization, G6SecurityService};
 
@@ -50,7 +51,30 @@ pub const DEFAULT_VERIFICATION_TIMEOUT_SECS: u64 = 600;
 /// retained bytes; excess output is drained and dropped, never stored.
 pub const DEFAULT_STREAM_CAP_BYTES: u64 = 65536;
 /// Provenance identity stamped on verification-runner effects.
-pub const VERIFICATION_RUNNER_REF: &str = "runlith.verification-runner.v1";
+pub use evaluation::VERIFICATION_RUNNER_REF;
+
+/// Caller-supplied cancellation probe for a plan execution: polled while a
+/// command runs and before each command starts. Cloneable and cheap; the
+/// closure must be non-blocking.
+#[derive(Clone)]
+pub struct CancelCheck(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl CancelCheck {
+    pub fn new(probe: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(probe))
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for CancelCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CancelCheck")
+    }
+}
 
 /// Owned inputs to one plan execution.
 #[derive(Debug)]
@@ -63,6 +87,10 @@ pub struct VerificationExecutionRequest {
     pub captured_at: String,
     pub timeout: std::time::Duration,
     pub per_stream_cap: u64,
+    /// Stops the execution when it reports cancelled (operator cancel or
+    /// daemon shutdown): the running command's process tree is killed and
+    /// no further command starts. `None` means uncancellable.
+    pub cancel: Option<CancelCheck>,
 }
 
 /// One executed command plus its recorded `ProcessExit` effect.
@@ -84,7 +112,12 @@ pub enum VerificationExecutionError {
     LaunchRefused,
     SpawnFailed,
     Timeout,
-    NonZeroExit { code: Option<i32> },
+    /// Cancelled by the caller; a command that was already running was
+    /// killed and recorded like a timed-out one.
+    Cancelled,
+    NonZeroExit {
+        code: Option<i32>,
+    },
     StoreFailed,
 }
 
@@ -100,6 +133,7 @@ impl std::fmt::Display for VerificationExecutionError {
             Self::LaunchRefused => write!(f, "runner refused verification launch"),
             Self::SpawnFailed => write!(f, "verification spawn failed"),
             Self::Timeout => write!(f, "verification command timed out"),
+            Self::Cancelled => write!(f, "verification cancelled"),
             Self::NonZeroExit { code } => {
                 write!(f, "verification command failed with exit {code:?}")
             }
@@ -160,6 +194,13 @@ impl<C: crate::Clock + Clone> VerificationRunner<C> {
         let workspace = canonical_workspace(&request.workspace)?;
         let mut verified = Vec::with_capacity(request.plan.commands.len());
         for (position, command) in request.plan.commands.iter().enumerate() {
+            if request
+                .cancel
+                .as_ref()
+                .is_some_and(CancelCheck::is_cancelled)
+            {
+                return Err(VerificationExecutionError::Cancelled);
+            }
             let effect_id = self.execute_command(&request, &workspace, position, command)?;
             verified.push(VerifiedCommand {
                 position,
@@ -181,7 +222,7 @@ impl<C: crate::Clock + Clone> VerificationRunner<C> {
         let executable = executable
             .canonicalize()
             .map_err(|_| VerificationExecutionError::ExecutableUnresolved)?;
-        if !executable.is_file() {
+        if !is_executable_file(&executable) {
             return Err(VerificationExecutionError::ExecutableUnresolved);
         }
         let executable = executable
@@ -215,11 +256,17 @@ impl<C: crate::Clock + Clone> VerificationRunner<C> {
                 wire.process_group(0);
             })
             .map_err(|_| VerificationExecutionError::SpawnFailed)?;
-        let outcome = wait_bounded(&mut child, request.timeout, request.per_stream_cap);
+        let outcome = wait_bounded(
+            &mut child,
+            request.timeout,
+            request.per_stream_cap,
+            request.cancel.as_ref(),
+        );
         let timed_out = matches!(outcome.status, ChildStatus::TimedOut);
+        let cancelled = matches!(outcome.status, ChildStatus::Cancelled);
         let exit_code = match outcome.status {
             ChildStatus::Exited(status) => status.code(),
-            ChildStatus::TimedOut => None,
+            ChildStatus::TimedOut | ChildStatus::Cancelled => None,
         };
         let subject = format!(
             "verification:{}:{position}:{}",
@@ -229,6 +276,9 @@ impl<C: crate::Clock + Clone> VerificationRunner<C> {
         let effect = self.record_effect(request, &subject, command, exit_code, &outcome)?;
         if timed_out {
             return Err(VerificationExecutionError::Timeout);
+        }
+        if cancelled {
+            return Err(VerificationExecutionError::Cancelled);
         }
         match exit_code {
             Some(0) => Ok(effect),
@@ -374,15 +424,17 @@ pub fn default_resolve_verification_program(program: &str) -> Result<std::path::
         return Err("verification program name is invalid".to_owned());
     }
     let path_var = std::env::var_os("PATH").ok_or_else(|| "PATH is unavailable".to_owned())?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(program);
-        if let Ok(canonical) = candidate.canonicalize() {
-            if canonical.is_file() {
-                return Ok(canonical);
-            }
-        }
-    }
-    Err("verification program not found on PATH".to_owned())
+    resolve_program_on_path(program, std::env::split_paths(&path_var))
+        .ok_or_else(|| "verification program not found on PATH".to_owned())
+}
+
+fn resolve_program_on_path(
+    program: &str,
+    paths: impl Iterator<Item = std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    paths
+        .filter_map(|dir| dir.join(program).canonicalize().ok())
+        .find(|canonical| is_executable_file(canonical))
 }
 
 fn canonical_workspace(workspace: &std::path::Path) -> Result<String, VerificationExecutionError> {
@@ -402,6 +454,7 @@ fn canonical_workspace(workspace: &std::path::Path) -> Result<String, Verificati
 enum ChildStatus {
     Exited(std::process::ExitStatus),
     TimedOut,
+    Cancelled,
 }
 
 struct ChildOutcome {
@@ -410,10 +463,63 @@ struct ChildOutcome {
     stderr: Vec<u8>,
 }
 
-/// Waits for the child up to `timeout`, draining both pipes on
+impl ChildOutcome {
+    fn with_capture(status: ChildStatus, stdout: StreamCapture, stderr: StreamCapture) -> Self {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        Self {
+            status,
+            stdout: stdout.finish(deadline),
+            stderr: stderr.finish(deadline),
+        }
+    }
+}
+
+struct StreamCapture {
+    prefix: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    finished: std::sync::mpsc::Receiver<()>,
+}
+
+impl StreamCapture {
+    fn start(mut pipe: Option<impl std::io::Read + Send + 'static>, cap: u64) -> Self {
+        let (done, finished) = std::sync::mpsc::channel();
+        let prefix = std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        let output = prefix.clone();
+        std::thread::spawn(move || {
+            if let Some(pipe) = pipe.as_mut() {
+                let mut chunk = [0u8; 8192];
+                while let Ok(read @ 1..) = pipe.read(&mut chunk) {
+                    let mut locked = output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(retained) = locked.as_mut() else {
+                        break;
+                    };
+                    let room = cap.saturating_sub(retained.len() as u64) as usize;
+                    retained.extend_from_slice(&chunk[..read.min(room)]);
+                }
+            }
+            let _ = done.send(());
+        });
+        Self { prefix, finished }
+    }
+
+    fn finish(self, deadline: std::time::Instant) -> Vec<u8> {
+        let _ = self
+            .finished
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+        self.prefix
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_default()
+    }
+}
+
+/// Waits for the child up to `timeout` or until `cancel` reports
+/// cancelled, draining both pipes on
 /// detached threads (sequential reads could deadlock once a pipe
 /// fills) while retaining only the first `cap` bytes per stream. On
-/// timeout the child is killed and reaped; the drain threads are NOT
+/// timeout or cancel the child tree is killed and reaped; the drain threads are NOT
 /// joined because orphaned grandchildren may hold the pipes open —
 /// output collected within a short grace still lands in the
 /// signal-exit evidence record, the rest is dropped.
@@ -421,22 +527,19 @@ fn wait_bounded(
     child: &mut std::process::Child,
     timeout: std::time::Duration,
     cap: u64,
+    cancel: Option<&CancelCheck>,
 ) -> ChildOutcome {
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
-    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = stdout_tx.send(drain_capped(&mut stdout, cap));
-    });
-    std::thread::spawn(move || {
-        let _ = stderr_tx.send(drain_capped(&mut stderr, cap));
-    });
+    let stdout = StreamCapture::start(child.stdout.take(), cap);
+    let stderr = StreamCapture::start(child.stderr.take(), cap);
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match runner::try_wait_process_tree(child) {
             Ok(Some(status)) => break ChildStatus::Exited(status),
             Ok(None) => {
+                if cancel.is_some_and(CancelCheck::is_cancelled) {
+                    runner::kill_process_tree(child);
+                    break ChildStatus::Cancelled;
+                }
                 if std::time::Instant::now() >= deadline {
                     runner::kill_process_tree(child);
                     break ChildStatus::TimedOut;
@@ -450,40 +553,7 @@ fn wait_bounded(
         }
     };
     runner::kill_process_tree(child);
-    let grace = std::time::Duration::from_millis(500);
-    let capture_deadline = std::time::Instant::now() + grace;
-    let stdout = stdout_rx.recv_timeout(grace);
-    let stderr = stderr_rx
-        .recv_timeout(capture_deadline.saturating_duration_since(std::time::Instant::now()));
-    let status = if stdout.is_err() || stderr.is_err() {
-        ChildStatus::TimedOut
-    } else {
-        status
-    };
-    ChildOutcome {
-        status,
-        stdout: stdout.unwrap_or_default(),
-        stderr: stderr.unwrap_or_default(),
-    }
-}
-
-fn drain_capped<T: std::io::Read>(pipe: &mut Option<T>, cap: u64) -> Vec<u8> {
-    let Some(reader) = pipe else {
-        return Vec::new();
-    };
-    let mut retained = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                let room = cap.saturating_sub(retained.len() as u64) as usize;
-                retained.extend_from_slice(&chunk[..read.min(room)]);
-            }
-            Err(_) => break,
-        }
-    }
-    retained
+    ChildOutcome::with_capture(status, stdout, stderr)
 }
 
 fn digest_bytes(bytes: &[u8]) -> String {
@@ -502,6 +572,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn capture_at_the_deadline_preserves_success_and_observed_bytes_without_eof() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(0);
+        let (not_finished_yet, finished) = std::sync::mpsc::channel();
+        let stdout = StreamCapture {
+            prefix: std::sync::Arc::new(std::sync::Mutex::new(Some(b"observed".to_vec()))),
+            finished,
+        };
+        let stderr = StreamCapture::start(None::<std::io::Empty>, 1024);
+        let outcome = ChildOutcome::with_capture(ChildStatus::Exited(status), stdout, stderr);
+        drop(not_finished_yet);
+        assert!(matches!(outcome.status, ChildStatus::Exited(status) if status.success()));
+        assert_eq!(outcome.stdout, b"observed");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn wrapper_exit_does_not_wait_for_pipe_holding_descendants() {
         use std::os::unix::process::CommandExt;
         let mut child = std::process::Command::new("/bin/sh")
@@ -512,7 +599,7 @@ mod tests {
             .spawn()
             .unwrap();
         let started = std::time::Instant::now();
-        let outcome = wait_bounded(&mut child, std::time::Duration::from_secs(5), 1024);
+        let outcome = wait_bounded(&mut child, std::time::Duration::from_secs(5), 1024, None);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(matches!(outcome.status, ChildStatus::Exited(status) if status.success()));
     }
@@ -537,7 +624,7 @@ mod tests {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let outcome = wait_bounded(&mut child, std::time::Duration::from_millis(50), 1024);
+        let outcome = wait_bounded(&mut child, std::time::Duration::from_millis(50), 1024, None);
         assert!(matches!(outcome.status, ChildStatus::TimedOut));
         std::thread::sleep(std::time::Duration::from_millis(400));
         let leaked = marker.exists();
@@ -623,4 +710,23 @@ mod tests {
         ))
         .is_err());
     }
+}
+#[cfg(unix)]
+#[test]
+fn path_lookup_skips_a_non_executable_before_a_valid_tool() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("runlith-verifier-path-{}", std::process::id()));
+    let first = dir.join("first");
+    let second = dir.join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    for (path, mode) in [(&first, 0o644), (&second, 0o755)] {
+        let candidate = path.join("tool");
+        std::fs::write(&candidate, b"fixture").unwrap();
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let expected = second.join("tool").canonicalize().unwrap();
+    let resolved = resolve_program_on_path("tool", [first, second].into_iter());
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(resolved, Some(expected));
 }

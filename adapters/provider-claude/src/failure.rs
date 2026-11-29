@@ -240,13 +240,11 @@ const TRANSIENT_MARKERS: &[&str] = &[
     "ratelimit",
     "quota exceeded",
     "quota exhausted",
-    "429",
-    "529",
-    "500",
-    "502",
-    "503",
+    "429 Too Many Requests",
+    "500 Internal Server Error",
+    "502 Bad Gateway",
+    "503 Service Unavailable",
     "temporarily unavailable",
-    "try again",
 ];
 
 /// Checks bounded stderr text against the transient-marker table.
@@ -256,6 +254,23 @@ pub fn looks_like_transient_failure(stderr_excerpt: &str) -> bool {
     TRANSIENT_MARKERS
         .iter()
         .any(|marker| stderr_excerpt.contains(marker))
+        || ["HTTP ", "HTTP status ", "API Error: "]
+            .iter()
+            .any(|prefix| {
+                stderr_excerpt
+                    .match_indices(prefix)
+                    .any(|(start, matched)| {
+                        let status = &stderr_excerpt[start + matched.len()..];
+                        let Some((code, rest)) = status.split_at_checked(3) else {
+                            return false;
+                        };
+                        matches!(code, "429" | "500" | "502" | "503" | "529")
+                            && rest
+                                .bytes()
+                                .next()
+                                .is_none_or(|b| b.is_ascii_whitespace() || b == b':')
+                    })
+            })
 }
 
 #[cfg(test)]
@@ -310,11 +325,24 @@ mod tests {
             "claude exited with code Some(1): 529 overloaded"
         ));
         assert!(looks_like_transient_failure("503 Service Unavailable"));
+        assert!(looks_like_transient_failure("API Error: 529"));
+        assert!(looks_like_transient_failure("HTTP status 429: retry later"));
         assert!(!looks_like_transient_failure(
             "Error: Invalid API key · Fix: run /login"
         ));
         assert!(!looks_like_transient_failure(""));
         assert!(!looks_like_transient_failure("exit code 1"));
+        for hard_failure in [
+            "Error: ENOENT /tmp/work-15003/x",
+            "TypeError at cli.js:500:12",
+            "Invalid configuration; fix the file and try again",
+            "Unknown HTTP 5000",
+        ] {
+            assert!(
+                !looks_like_transient_failure(hard_failure),
+                "{hard_failure}"
+            );
+        }
         let transient = ClaudeFailure::transient("upstream overloaded");
         assert_eq!(transient.kind(), "transient");
     }

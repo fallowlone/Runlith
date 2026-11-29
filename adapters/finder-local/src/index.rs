@@ -19,7 +19,9 @@ use repo_finder::{
     RepoSearchPort, SearchOutcome, SkippedSource,
 };
 
-use crate::{collect_candidates, reject_unrepresentable, IngestedFile, LocalFinder};
+use crate::{
+    collect_candidates, reject_unrepresentable, resolve_repository, IngestedFile, LocalFinder,
+};
 
 /// Default cap for one cached snapshot (ingested file bytes, not
 /// index overhead). Past it the engine serves the scan path: same
@@ -166,11 +168,13 @@ impl IndexedFinder {
     /// use its snapshot), so it carries the indexed backend id.
     fn fallback_search(
         &self,
+        canonical: &RepoRoot,
         root: &RepoRoot,
         query: &FinderQuery,
     ) -> Result<SearchOutcome, FinderError> {
-        let mut outcome = self.scan.search(root, query)?;
+        let mut outcome = self.scan.search(canonical, query)?;
         outcome.backend = Self::backend_id();
+        outcome.provenance.root = root.clone();
         Ok(outcome)
     }
 
@@ -212,17 +216,12 @@ impl RepoSearchPort for IndexedFinder {
     }
 
     fn search(&self, root: &RepoRoot, query: &FinderQuery) -> Result<SearchOutcome, FinderError> {
-        let provenance = self.revision.resolve(root)?;
-        let root_path = root.as_path();
-        if root_path.symlink_metadata().is_err() {
-            return Err(FinderError::NotARepository {
-                root: root_path.to_path_buf(),
-            });
-        }
+        let (canonical, provenance) = resolve_repository(root, self.revision.as_ref())?;
+        let root_path = canonical.as_path();
         // Dirty worktrees bypass the cache: the snapshot is only
         // valid for the exact committed state it was built from.
         if provenance.dirty {
-            return self.fallback_search(root, query);
+            return self.fallback_search(&canonical, root, query);
         }
         let key = (
             root_path.to_path_buf(),
@@ -241,10 +240,10 @@ impl RepoSearchPort for IndexedFinder {
         // fail the query.
         let snapshot = match self.build_snapshot(root_path) {
             Ok(snapshot) => snapshot,
-            Err(_) => return self.fallback_search(root, query),
+            Err(_) => return self.fallback_search(&canonical, root, query),
         };
         if snapshot.bytes > self.max_snapshot_bytes {
-            return self.fallback_search(root, query);
+            return self.fallback_search(&canonical, root, query);
         }
         let outcome = self.query_snapshot(provenance, &snapshot, query)?;
         if let Ok(mut guard) = self.cache.write() {

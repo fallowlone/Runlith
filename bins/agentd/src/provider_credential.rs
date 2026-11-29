@@ -8,6 +8,7 @@
 //! into the late-bound child secret slot after authorization.
 
 use std::ffi::OsStr;
+use std::sync::{Mutex, PoisonError};
 
 use app_services::{G6SecurityService, PrivilegedOperation, SystemClock};
 use policy::{Capability, EffectiveCapabilities};
@@ -43,6 +44,19 @@ pub(crate) struct ProviderCredential {
     version_note: Option<String>,
 }
 
+pub(crate) struct CredentialRejection {
+    vault: VaultHandle,
+    generation: u64,
+}
+
+impl CredentialRejection {
+    pub(crate) fn observe_failure(&self, rendered: &str) {
+        if provider_claude::is_credential_rejected(rendered) {
+            vault::mark_provider_credential_rejected(&self.vault, self.generation);
+        }
+    }
+}
+
 impl ProviderCredential {
     /// Decides the mode for `executable`. A real CLI under a confinement
     /// measured unsupported refuses here, before any provider work.
@@ -52,7 +66,15 @@ impl ProviderCredential {
         vault: Option<VaultHandle>,
         now_s: fn() -> u64,
     ) -> Result<Self, String> {
-        let detection = provider_claude::detect(executable);
+        Self::from_detection(provider_claude::detect(executable), verdict, vault, now_s)
+    }
+
+    pub(crate) fn from_detection(
+        detection: provider_claude::Detection,
+        verdict: ConfinementAuthVerdict,
+        vault: Option<VaultHandle>,
+        now_s: fn() -> u64,
+    ) -> Result<Self, String> {
         let mode = if detection.status != provider_claude::ProviderAvailability::Available {
             ProviderCredentialMode::NotRequired
         } else {
@@ -87,13 +109,18 @@ impl ProviderCredential {
 
     /// Pre-launch precondition: the host login for [`ProviderCredentialMode::HostLogin`],
     /// the vault credential for [`ProviderCredentialMode::Brokered`].
-    pub(crate) fn preflight(&self, executable: &OsStr) -> Result<(), String> {
+    pub(crate) fn preflight(
+        &self,
+        executable: &OsStr,
+        cancel: Option<&provider_claude::CancelFlag>,
+    ) -> Result<(), String> {
         match self.mode {
             ProviderCredentialMode::NotRequired => Ok(()),
             ProviderCredentialMode::HostLogin => {
                 // Scope limit: this observes the operator's state on the
                 // host, not a confined child's ability to reach it.
-                let authentication = provider_claude::probe_authentication(executable);
+                let authentication =
+                    provider_claude::probe_authentication_with_cancel(executable, cancel);
                 if authentication.state.permits_launch() {
                     Ok(())
                 } else {
@@ -117,7 +144,7 @@ impl ProviderCredential {
         security: &mut G6SecurityService<SystemClock>,
         operation: &PrivilegedOperation,
         effective: &EffectiveCapabilities,
-    ) -> Result<Option<ChildSecretEnvironment>, String> {
+    ) -> Result<Option<(ChildSecretEnvironment, CredentialRejection)>, String> {
         if self.mode != ProviderCredentialMode::Brokered {
             return Ok(None);
         }
@@ -126,16 +153,6 @@ impl ProviderCredential {
             .as_ref()
             .ok_or_else(|| vault::CredentialRefusal::VaultAbsent.message().to_owned())?;
         release_from_vault(handle, security, operation, effective).map(Some)
-    }
-
-    /// Records a provider refusal of the released brokered credential, read
-    /// from the adapter-rendered failure (ADR-0039 decision 7).
-    pub(crate) fn observe_failure(&self, rendered: &str) {
-        if self.mode == ProviderCredentialMode::Brokered
-            && provider_claude::is_credential_rejected(rendered)
-        {
-            vault::mark_provider_credential_rejected(self.vault.as_ref());
-        }
     }
 }
 
@@ -146,7 +163,7 @@ fn release_from_vault(
     security: &mut G6SecurityService<SystemClock>,
     operation: &PrivilegedOperation,
     effective: &EffectiveCapabilities,
-) -> Result<ChildSecretEnvironment, String> {
+) -> Result<(ChildSecretEnvironment, CredentialRejection), String> {
     let refused =
         |error: &dyn std::fmt::Display| format!("provider credential release refused: {error}");
     let secret = SecretRef::new(PROVIDER_CREDENTIAL_ENTRY).map_err(|error| refused(&error))?;
@@ -155,9 +172,13 @@ fn release_from_vault(
     let binding_id =
         SecretBindingId::new(format!("provider-credential:{}", operation.operation_id))
             .map_err(|error| refused(&error))?;
+    let generation = Mutex::new(None);
     let mut broker = SecretsBroker::new(
         vault::LaunchSecretMetadata::default(),
-        vault::VaultCredentialBackend(handle.clone()),
+        vault::VaultCredentialBackend {
+            handle,
+            generation: &generation,
+        },
     );
     broker
         .register_ref(&secret)
@@ -180,7 +201,17 @@ fn release_from_vault(
             &mut delivery,
         )
         .map_err(|error| refused(&error))?;
-    Ok(delivery.0)
+    let generation = generation
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ok_or_else(|| "provider credential generation was not captured".to_owned())?;
+    Ok((
+        delivery.0,
+        CredentialRejection {
+            vault: handle.clone(),
+            generation,
+        },
+    ))
 }
 
 /// Warning for a brokered launch on a Claude Code version other than the

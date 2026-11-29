@@ -58,6 +58,12 @@ export const api = {
   projects: (): Promise<Loaded<ProjectDto[]>> => call("list_projects", undefined, () => demo.projects),
   tasks: (projectId: string): Promise<Loaded<TaskDto[]>> =>
     call("list_tasks", { projectId }, () => demo.tasks.filter((task) => task.projectId === projectId)),
+  task: (taskId: string): Promise<Loaded<TaskDto>> =>
+    call("get_task", { taskId }, () => {
+      const task = demo.tasks.find((item) => item.id === taskId);
+      if (!task) throw { kind: "business", message: "Задача не найдена." } satisfies UiError;
+      return task;
+    }),
   dependencies: (taskId: string): Promise<Loaded<string[]>> =>
     call("list_dependencies", { taskId }, () => demo.dependencies[taskId] ?? []),
   decisions: (): Promise<Loaded<DecisionDto[]>> =>

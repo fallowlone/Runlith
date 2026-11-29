@@ -190,6 +190,10 @@ fn working_changes(
             OsStr::new("--porcelain=v1"),
             OsStr::new("-z"),
             OsStr::new("--untracked-files=normal"),
+            // Never descend into gitlink directories: an embedded
+            // repository's own config was not admission-scanned (see
+            // `observe::worktree_status`).
+            OsStr::new("--ignore-submodules=all"),
             OsStr::new("--"),
         ],
     )?;
@@ -268,6 +272,12 @@ fn parse_diff_name_status_z(bytes: &[u8]) -> Result<Vec<DiffEntry>, WorkspaceFai
                 path: new.to_owned(),
                 kind,
             });
+            if first == 'R' {
+                out.push(DiffEntry {
+                    path: old.to_owned(),
+                    kind: DiffChangeKind::Deleted,
+                });
+            }
             i += 3;
         } else {
             let path = tokens.get(i + 1).copied().unwrap_or("");
@@ -324,8 +334,8 @@ fn parse_status_porcelain_z(bytes: &[u8]) -> Result<Vec<DiffEntry>, WorkspaceFai
             return Err(backend_failure("git-cli: empty path in status output"));
         }
         if x == 'R' || x == 'C' {
-            let _old = tokens.get(i + 1).copied().unwrap_or("");
-            if _old.is_empty() {
+            let old = tokens.get(i + 1).copied().unwrap_or("");
+            if old.is_empty() {
                 return Err(backend_failure(
                     "git-cli: unexpected rename record in status output",
                 ));
@@ -339,7 +349,16 @@ fn parse_status_porcelain_z(bytes: &[u8]) -> Result<Vec<DiffEntry>, WorkspaceFai
                 path: path.to_owned(),
                 kind,
             });
+            if x == 'R' {
+                out.push(DiffEntry {
+                    path: old.to_owned(),
+                    kind: DiffChangeKind::Deleted,
+                });
+            }
             i += 2;
+            if out.len() > MAX_DIFF_ENTRIES * 2 {
+                break;
+            }
             continue;
         }
         if x == '?' && y == '?' {
@@ -383,13 +402,15 @@ mod tests {
         // M path, then R-score old new (old first, new second).
         let raw = b"M\0file.txt\0R071\0old.txt\0new.txt\0A\0added.txt\0D\0gone.txt\0";
         let entries = parse_diff_name_status_z(raw).unwrap();
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 5);
         assert_eq!(entries[0].path, "file.txt");
         assert_eq!(entries[0].kind, DiffChangeKind::Modified);
         assert_eq!(entries[1].path, "new.txt");
         assert_eq!(entries[1].kind, DiffChangeKind::Renamed);
-        assert_eq!(entries[2].kind, DiffChangeKind::Added);
-        assert_eq!(entries[3].kind, DiffChangeKind::Deleted);
+        assert_eq!(entries[2].path, "old.txt");
+        assert_eq!(entries[2].kind, DiffChangeKind::Deleted);
+        assert_eq!(entries[3].kind, DiffChangeKind::Added);
+        assert_eq!(entries[4].kind, DiffChangeKind::Deleted);
     }
 
     #[test]
@@ -397,12 +418,14 @@ mod tests {
         // XY SP path records; rename is new-then-old across two NUL fields.
         let raw = b" M file.txt\0?? new.txt\0R  renamed2.txt\0file.txt\0";
         let entries = parse_status_porcelain_z(raw).unwrap();
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
         assert_eq!(entries[0].kind, DiffChangeKind::Modified);
         assert_eq!(entries[1].kind, DiffChangeKind::Untracked);
         assert_eq!(entries[1].path, "new.txt");
         assert_eq!(entries[2].kind, DiffChangeKind::Renamed);
         assert_eq!(entries[2].path, "renamed2.txt");
+        assert_eq!(entries[3].path, "file.txt");
+        assert_eq!(entries[3].kind, DiffChangeKind::Deleted);
     }
 
     #[test]

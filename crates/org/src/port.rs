@@ -10,6 +10,12 @@ pub trait OrgStorePort {
     fn put_account(&mut self, account: &AccountRecord) -> Result<(), OrgError>;
     fn load_account(&self, id: &AccountId) -> Result<Option<AccountRecord>, OrgError>;
     fn put_organization(&mut self, org: &OrganizationRecord) -> Result<(), OrgError>;
+    /// Creates an organization and its first owner as one durable operation.
+    fn put_organization_with_owner(
+        &mut self,
+        org: &OrganizationRecord,
+        owner: &MembershipRecord,
+    ) -> Result<(), OrgError>;
     fn load_organization(
         &self,
         id: &OrganizationId,

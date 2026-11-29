@@ -236,7 +236,7 @@ pub(crate) fn spawn_and_supervise(
     if cancel.is_cancelled() {
         return Ok(ChildOutcome::Cancelled);
     }
-    let mut child: Child = match launch {
+    let child = match launch {
         ProviderLaunch::Sandboxed { launch, secrets } => {
             wire_sandboxed_child(launch, secrets, executable, argv, workdir)?
         }
@@ -276,6 +276,24 @@ pub(crate) fn spawn_and_supervise(
                 .map_err(|error| spawn_failure(error, executable))?
         }
     };
+    // The deadline and the cancel flag live only in this process. If it dies
+    // without cleanup (SIGKILL, crash) the provider group would run on
+    // unsupervised, so an out-of-process sentinel kills it. No sentinel means
+    // no supervision guarantee: fail closed rather than run unguarded.
+    let mut child = child;
+    let orphan_guard = match runner::OrphanGuard::arm(&child) {
+        Ok(guard) => guard,
+        Err(error) => {
+            kill_tree_and_reap(&mut child);
+            return Err(ClaudeFailure::SpawnFailed {
+                detail: bounded_detail(format!("claude orphan guard could not start: {error}")),
+            });
+        }
+    };
+    // Declared after `orphan_guard`, so it drops first: the group is already
+    // dead when the sentinel stands down.
+    let mut supervised = KillOnUnwind(child);
+    let child = &mut supervised.0;
 
     // Drain threads: bounded shared buffers so a chatty child can
     // neither deadlock on a full pipe nor exceed the capture bound. The
@@ -286,14 +304,14 @@ pub(crate) fn spawn_and_supervise(
     let start = Instant::now();
     let outcome = loop {
         if cancel.is_cancelled() {
-            kill_tree_and_reap(&mut child);
+            kill_tree_and_reap(child);
             // Drain threads joined (not detached): the tree kill closed
             // every pipe end the child tree held, so joining is prompt.
             join_drain(stdout_buf, stdout_handle);
             join_drain(stderr_buf, stderr_handle);
             break ChildOutcome::Cancelled;
         }
-        match runner::try_wait_process_tree(&mut child) {
+        match runner::try_wait_process_tree(child) {
             Ok(Some(status)) => {
                 // Natural exit: the child is reaped, but a double-forked
                 // daemon grandchild may still hold an inherited pipe end.
@@ -313,7 +331,7 @@ pub(crate) fn spawn_and_supervise(
             }
             Ok(None) => {
                 if start.elapsed() > deadline {
-                    kill_tree_and_reap(&mut child);
+                    kill_tree_and_reap(child);
                     // Drain threads still joined to avoid leaking them;
                     // their bytes are discarded on timeout.
                     join_drain(stdout_buf, stdout_handle);
@@ -323,7 +341,7 @@ pub(crate) fn spawn_and_supervise(
                 std::thread::sleep(WAIT_POLL_QUANTUM);
             }
             Err(error) => {
-                kill_tree_and_reap(&mut child);
+                kill_tree_and_reap(child);
                 join_drain(stdout_buf, stdout_handle);
                 join_drain(stderr_buf, stderr_handle);
                 return Err(ClaudeFailure::SpawnFailed {
@@ -332,7 +350,18 @@ pub(crate) fn spawn_and_supervise(
             }
         }
     };
+    orphan_guard.disarm();
     Ok(outcome)
+}
+
+struct KillOnUnwind(Child);
+
+impl Drop for KillOnUnwind {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            runner::kill_process_tree(&mut self.0);
+        }
+    }
 }
 
 fn kill_tree_and_reap(child: &mut Child) {
@@ -350,14 +379,13 @@ fn drain_thread(
     bound: usize,
 ) -> (SharedCapture, Option<std::thread::JoinHandle<()>>) {
     let shared: SharedCapture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let Some(pipe) = pipe else {
+    let Some(mut pipe) = pipe else {
         return (shared, None);
     };
     let target = std::sync::Arc::clone(&shared);
     let handle = std::thread::spawn(move || {
         // Chunked reads into the shared buffer: bounded overall, and
         // every chunk is visible to the supervisor before EOF.
-        let mut pipe = pipe.take((bound as u64).saturating_add(1));
         let mut chunk = [0u8; 8192];
         loop {
             match pipe.read(&mut chunk) {
@@ -366,9 +394,6 @@ fn drain_thread(
                     if let Ok(mut buf) = target.lock() {
                         let room = bound.saturating_add(1).saturating_sub(buf.len());
                         buf.extend_from_slice(&chunk[..n.min(room)]);
-                        if buf.len() > bound {
-                            break;
-                        }
                     }
                 }
                 Err(_) => break,
@@ -462,6 +487,36 @@ mod tests {
         flag.cancel();
         assert!(flag.is_cancelled());
         assert!(flag.clone().is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_can_finish_writing_past_the_capture_limit() {
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let argv = [
+            "-c".into(),
+            "exec /bin/dd if=/dev/zero bs=1024 count=512".into(),
+        ];
+        let outcome = spawn_and_supervise(
+            ProcessInvocation {
+                executable: OsStr::new("/bin/sh"),
+                argv: &argv,
+                workdir: &dir,
+                environment: &test_environment(),
+                launch: &ProviderLaunch::TrustedHost,
+            },
+            &CancelFlag::fresh(),
+            Duration::from_secs(5),
+            64,
+            crate::config::DEFAULT_CAPTURE_GRACE,
+        )
+        .unwrap();
+
+        let ChildOutcome::Exited { code, stdout, .. } = outcome else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(code, Some(0));
+        assert_eq!(stdout, vec![0; 65]);
     }
 
     /// F7 (unix): a child that traps SIGTERM and exits promptly must be

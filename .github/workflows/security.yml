@@ -22,6 +22,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal
       - name: Install audit tools
         run: |
           cargo install cargo-audit --version 0.22.2 --locked

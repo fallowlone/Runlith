@@ -175,6 +175,49 @@ fn observed_effect_survives_close_and_reopen() {
 }
 
 #[test]
+fn advisory_command_exit_does_not_replace_the_latest_subject() {
+    let db = TestDb::new("advisory-subject");
+    let mut store = db.open();
+    let (execution, attempt) = seed_runtime(&mut store);
+    let task_id = TaskId::new("T-EFFECT").unwrap();
+    let applicable = append_sample(&mut store, &execution, &attempt, "artifact:applicable");
+    let subject = EffectSubjectRef::new("verification:example").unwrap();
+    let digest = Sha256Digest::of(&[]);
+    let fingerprint = subject_fingerprint(
+        EffectKind::ProcessExit,
+        subject.as_str(),
+        &[("stdout", digest.as_str())],
+    )
+    .unwrap();
+    let advisory = store
+        .append_observed_effect(
+            subject,
+            fingerprint,
+            EffectPayload::ProcessExit {
+                exit_code: Some(0),
+                stdout_bytes: 0,
+                stdout_sha256: digest.clone(),
+                stderr_bytes: 0,
+                stderr_sha256: digest,
+            },
+            "2026-09-23T12:00:00Z",
+            EffectProvenance::new(execution, attempt, evaluation::VERIFICATION_RUNNER_REF).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        store.get_observed_effect(advisory.effect_id()).unwrap(),
+        Some(advisory)
+    );
+    assert_eq!(
+        store
+            .latest_observed_subject_fingerprint_for_task(&task_id)
+            .unwrap()
+            .as_ref(),
+        Some(applicable.subject_fingerprint()),
+    );
+}
+
+#[test]
 fn candidate_result_and_typed_assessment_survive_restart_as_one_commit() {
     let db = TestDb::new("candidate-assessment-restart");
     let (execution, attempt, effect_id) = {
@@ -439,18 +482,41 @@ fn candidate_result_and_typed_assessment_survive_restart_as_one_commit() {
             },
         )
         .is_err());
+    let checkpoint = CandidateFreshnessCheckpoint {
+        phase: CandidateCheckpointPhase::RestartReuse,
+        observed_at_ms: 22,
+        git_metadata_fingerprint: format!("sha256:{}", "7".repeat(64)),
+        live_worktree_manifest_sha256: format!("sha256:{}", "8".repeat(64)),
+        matched: true,
+    };
+    let faults = rusqlite::Connection::open(&db.path).unwrap();
+    faults
+        .busy_timeout(std::time::Duration::from_millis(100))
+        .unwrap();
+    faults.execute_batch(
+        "CREATE TABLE deferred_fault (
+            task_id TEXT REFERENCES tasks(id) DEFERRABLE INITIALLY DEFERRED
+         );
+         CREATE TRIGGER checkpoint_commit_fault AFTER UPDATE OF checkpoints ON candidate_input_assessments
+         BEGIN
+             INSERT INTO deferred_fault VALUES ('TASK-MISSING');
+         END;",
+    ).unwrap();
+    let failed =
+        store.append_candidate_checkpoint(execution.as_str(), attempt.as_str(), &checkpoint);
+    assert!(
+        matches!(
+            failed,
+            Err(StorageError::Sqlite(ref error))
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+        ),
+        "{failed:?}"
+    );
+    faults
+        .execute_batch("DROP TRIGGER checkpoint_commit_fault; DROP TABLE deferred_fault;")
+        .unwrap();
     store
-        .append_candidate_checkpoint(
-            execution.as_str(),
-            attempt.as_str(),
-            &CandidateFreshnessCheckpoint {
-                phase: CandidateCheckpointPhase::RestartReuse,
-                observed_at_ms: 22,
-                git_metadata_fingerprint: format!("sha256:{}", "7".repeat(64)),
-                live_worktree_manifest_sha256: format!("sha256:{}", "8".repeat(64)),
-                matched: true,
-            },
-        )
+        .append_candidate_checkpoint(execution.as_str(), attempt.as_str(), &checkpoint)
         .unwrap();
     assert_eq!(
         store
@@ -494,7 +560,7 @@ fn candidate_mismatch_and_blocked_operation_statuses_survive_restart() {
                 attempt.as_str(),
                 status,
                 detail,
-                11,
+                9,
             )
             .unwrap();
         drop(store);
@@ -512,6 +578,24 @@ fn candidate_mismatch_and_blocked_operation_statuses_survive_restart() {
             .unwrap();
         assert!(history.starts_with("PENDING\n"));
         assert!(history.contains(detail));
+        if status == "MISMATCH" {
+            let mut store = store;
+            assert!(store
+                .invalidate_candidate_operation(
+                    execution.as_str(),
+                    attempt.as_str(),
+                    status,
+                    detail,
+                    8,
+                )
+                .unwrap());
+            assert_eq!(
+                store
+                    .candidate_operation_invalidation(execution.as_str(), attempt.as_str())
+                    .unwrap(),
+                Some((10, format!("{status}:{detail}"))),
+            );
+        }
     }
 }
 

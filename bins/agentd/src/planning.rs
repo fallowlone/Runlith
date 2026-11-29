@@ -9,8 +9,9 @@
 //! anchor; provider support paths stay adapter/backend-owned.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use app_services::{HumanDecisionService, PlanningProposalOutcome};
 use ipc_contracts::proto::{
@@ -33,7 +34,40 @@ use crate::execution::{
 use crate::provider_credential::ProviderCredential;
 
 const PLANNER_LAUNCH_REQUESTER: &str = "planning-service";
-static PLANNER_OPERATION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Plan branches with a planner call in flight in this daemon. Planner calls
+/// run without any shared service mutex (they last up to minutes), so this
+/// keeps at most one call per branch instead of relying on a lock that would
+/// stall every other request class.
+static BRANCHES_IN_FLIGHT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Single-flight claim on one plan branch; released on drop.
+struct BranchFlight(String);
+
+impl BranchFlight {
+    fn claim(branch: &PlanBranchId) -> Result<Self, PlanningCoreResponse> {
+        let mut active = BRANCHES_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if active.insert(branch.as_str().to_owned()) {
+            Ok(Self(branch.as_str().to_owned()))
+        } else {
+            Err(error(
+                BusinessErrorCode::Conflict,
+                "planning for this plan branch is already in progress",
+            ))
+        }
+    }
+}
+
+impl Drop for BranchFlight {
+    fn drop(&mut self) {
+        BRANCHES_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
 
 /// Production Claude planner wrapper. The inner provider adapter remains
 /// proposal-only; this wrapper owns only the G6/Runner launch boundary.
@@ -57,12 +91,15 @@ impl SecuredClaudePlanner {
             ));
         }
 
-        let call_id = PLANNER_OPERATION_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let mut entropy = [0; 16];
+        getrandom::fill(&mut entropy)
+            .map_err(|error| not_started(format!("cannot mint planner operation id: {error}")))?;
+        let call_id = u128::from_be_bytes(entropy);
         let launch = build_provider_launch_security_for_context(ProviderLaunchContext {
             task_id: &self.authority_task_ref,
             execution_id: None,
             attempt_id: None,
-            operation_id: format!("planner.launch:{kind}:{call_id}"),
+            operation_id: format!("planner.launch:{kind}:{call_id:032x}"),
             requester: PLANNER_LAUNCH_REQUESTER,
             workspace: self.inner.workdir(),
             executable: self.inner.executable(),
@@ -79,7 +116,7 @@ impl SecuredClaudePlanner {
             .isolation_support_write_roots()
             .map_err(not_started)?;
         let environment = self.inner.child_environment().map_err(not_started)?;
-        let prepared = prepare_provider_launch(
+        let mut prepared = prepare_provider_launch(
             &self.db_path,
             &launch,
             support_read,
@@ -87,6 +124,7 @@ impl SecuredClaudePlanner {
             environment,
         )
         .map_err(not_started)?;
+        let rejection = prepared.credential_rejection.take();
 
         // Inside the G6 boundary the inner adapter reports its own spend. A
         // boundary error before the adapter ran (isolation enforcement) is
@@ -110,10 +148,10 @@ impl SecuredClaudePlanner {
                     PlannerCallSpend::NotStarted
                 },
             })?;
-        if let (Ok(credential), Err(PlannerFault::ProviderFailure { typed_cause, .. })) =
-            (&self.credential, &result)
+        if let (Some(rejection), Err(PlannerFault::ProviderFailure { typed_cause, .. })) =
+            (rejection, &result)
         {
-            credential.observe_failure(typed_cause);
+            rejection.observe_failure(typed_cause);
         }
         result
     }
@@ -258,9 +296,16 @@ fn not_started(detail: impl Into<String>) -> PlannerFault {
 /// Version-5 control-plane mapping. It reconstructs bounded domain input and
 /// invokes trusted services; it never accepts a graph or PlanRevision from a
 /// client.
+///
+/// This runs without the daemon's shared service mutexes: a planner call can
+/// last minutes and the policy fingerprint probes the provider CLI, so
+/// holding the human-decision mutex (or the business mutex behind it) here
+/// would stall every unrelated request. Like `planning_service()`, the
+/// human-decision service is opened per request over the same database;
+/// every state change it makes is a status-conditioned transaction in
+/// storage, and the planning service fences concurrent generations.
 pub fn dispatch_control(
     composition: &ExecutionComposition,
-    decisions: &mut HumanDecisionService,
     request: PlanningCoreRequest,
 ) -> PlanningCoreResponse {
     match request.payload {
@@ -272,6 +317,10 @@ pub fn dispatch_control(
             let (task, branch, evidence) = match planning_intent(context) {
                 Ok(value) => value,
                 Err(message) => return invalid(&message),
+            };
+            let _flight = match BranchFlight::claim(&branch) {
+                Ok(value) => value,
+                Err(response) => return response,
             };
             let mut planning = match composition.planning_service() {
                 Ok(value) => value,
@@ -311,7 +360,11 @@ pub fn dispatch_control(
             }
         }
         Some(planning_core_request::Payload::ApplyHumanContinuation(request)) => {
-            apply_continuation(composition, decisions, request)
+            let mut decisions = match HumanDecisionService::open(composition.db_path()) {
+                Ok(value) => value,
+                Err(error) => return internal(error.to_string()),
+            };
+            apply_continuation(composition, &mut decisions, request)
         }
         None => invalid("empty planning request"),
     }
@@ -358,6 +411,10 @@ fn apply_continuation(
         };
     }
     if record.selected == Some(HumanContinuation::Replan) {
+        let _flight = match BranchFlight::claim(&record.plan_branch_id) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
         let mut planning = match composition.planning_service() {
             Ok(value) => value,
             Err(error) => return internal(error.to_string()),

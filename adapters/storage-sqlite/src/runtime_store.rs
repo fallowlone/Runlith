@@ -16,6 +16,7 @@ use agent_runtime::{
     Attempt, AttemptId, AttemptSnapshot, Execution, ExecutionId, ExecutionSnapshot, ProviderRef,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use task_domain::{Task, TaskId, TaskState};
 
 use crate::error::{map_constraint, StorageError, StorageResult};
 use crate::event::{AttemptOutcome, EventType, JournalEvent, NewJournalEvent};
@@ -67,6 +68,47 @@ impl crate::task_store::SqliteStore {
             )));
         }
         self.restore_attempt(row).map(Some)
+    }
+
+    /// Lists every attempt that has no recorded outcome, with its owning
+    /// execution and task, in stable (task, execution, position) order.
+    /// Read-only. Strict decode: stored content that cannot form valid
+    /// domain ids fails instead of being skipped. Used by the daemon
+    /// startup sweep, which runs under the single-instance guarantee, so an
+    /// open attempt then has no live owner.
+    pub fn list_open_attempts(&self) -> StorageResult<Vec<OpenAttempt>> {
+        let mut statement = self.connection().prepare(
+            "SELECT e.task_id, a.execution_id, a.attempt_id
+             FROM execution_attempts a
+             JOIN executions e ON e.id = a.execution_id
+             WHERE a.outcome IS NULL
+             ORDER BY e.task_id, a.execution_id, a.position",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut open = Vec::new();
+        for row in rows {
+            let (task_id, execution_id, attempt_id) = row?;
+            open.push(OpenAttempt {
+                task_id: TaskId::new(task_id).map_err(|error| {
+                    StorageError::DomainReconstruction(format!("stored open-attempt task: {error}"))
+                })?,
+                execution_id: ExecutionId::new(execution_id).map_err(|error| {
+                    StorageError::DomainReconstruction(format!(
+                        "stored open-attempt execution id: {error}"
+                    ))
+                })?,
+                attempt_id: AttemptId::new(attempt_id).map_err(|error| {
+                    StorageError::DomainReconstruction(format!("stored open-attempt id: {error}"))
+                })?,
+            });
+        }
+        Ok(open)
     }
 
     // -- atomic commits ---------------------------------------------------
@@ -258,6 +300,146 @@ impl crate::task_store::SqliteStore {
             });
         }
         let committed = insert_journal_event(&transaction, event)?;
+        transaction.commit()?;
+        Ok(committed)
+    }
+
+    /// Startup reconciliation of a task stranded by a dead daemon: records
+    /// the conclusion of every listed open attempt AND moves the task
+    /// `RUNNING -> BLOCKED` in one transaction, each with its journal
+    /// evidence. Either everything commits or nothing does, so a crash in
+    /// the middle can never leave the attempt concluded with the task
+    /// still looking live.
+    ///
+    /// Guards, all inside the write transaction: every attempt must still
+    /// be open and belong to an execution of `task_id` (a conclusion
+    /// recorded by someone else first, or an attempt of another task,
+    /// rolls the whole write back), and the task must still be `RUNNING`
+    /// (a concurrent writer that moved it first yields
+    /// [`StorageError::Stale`]). The caller owns the claim that no live
+    /// owner exists; this write cannot know it.
+    pub fn conclude_interrupted_attempts_and_block_task(
+        &mut self,
+        task_id: &TaskId,
+        blocked: &Task,
+        block_event: &NewJournalEvent,
+        attempts: &[InterruptedAttempt],
+    ) -> StorageResult<Vec<JournalEvent>> {
+        if attempts.is_empty() {
+            return Err(StorageError::ConstraintViolation(
+                "interrupted-attempt reconciliation requires at least one attempt".to_owned(),
+            ));
+        }
+        if blocked.id() != task_id || blocked.state() != TaskState::Blocked {
+            return Err(StorageError::ConstraintViolation(format!(
+                "interrupted-attempt reconciliation must carry task {task_id} in BLOCKED"
+            )));
+        }
+        if block_event.event_type.is_project_scoped()
+            || block_event.event_type.is_runtime_scoped()
+            || block_event.task_id.as_ref() != Some(task_id)
+            || block_event.project_id.as_ref() != Some(blocked.project_id())
+            || block_event.from_state != Some(TaskState::Running)
+            || block_event.to_state != Some(TaskState::Blocked)
+        {
+            return Err(StorageError::ConstraintViolation(
+                "interrupted-attempt block event does not describe RUNNING -> BLOCKED \
+                 for the reconciled task"
+                    .to_owned(),
+            ));
+        }
+        require_envelope(block_event)?;
+        for attempt in attempts {
+            if attempt.detail.trim().is_empty() {
+                return Err(StorageError::ConstraintViolation(
+                    "attempt conclusion requires a non-blank detail".to_owned(),
+                ));
+            }
+            require_attempt_concluded_envelope(
+                &attempt.attempt_id,
+                attempt.outcome,
+                &attempt.event,
+            )?;
+            if attempt.event.task_id.as_ref() != Some(task_id) {
+                return Err(StorageError::ConstraintViolation(
+                    "attempt.concluded event references a different task than the \
+                     reconciled task"
+                        .to_owned(),
+                ));
+            }
+        }
+        let transaction = self
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut committed = Vec::with_capacity(attempts.len() + 1);
+        for attempt in attempts {
+            let owner: Option<String> = transaction
+                .query_row(
+                    "SELECT e.task_id FROM execution_attempts a
+                     JOIN executions e ON e.id = a.execution_id
+                     WHERE a.attempt_id = ?1",
+                    params![attempt.attempt_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match owner {
+                None => {
+                    return Err(StorageError::NotFound(format!(
+                        "attempt {} does not exist",
+                        attempt.attempt_id
+                    )));
+                }
+                Some(owner) if owner != task_id.as_str() => {
+                    return Err(StorageError::ConstraintViolation(format!(
+                        "attempt {} belongs to task {owner}, not {task_id}",
+                        attempt.attempt_id
+                    )));
+                }
+                Some(_) => {}
+            }
+            let updated = transaction.execute(
+                "UPDATE execution_attempts SET outcome = ?1, detail = ?2
+                 WHERE attempt_id = ?3 AND outcome IS NULL",
+                params![
+                    AttemptOutcome::from(attempt.outcome).as_str(),
+                    attempt.detail.trim(),
+                    attempt.attempt_id.as_str(),
+                ],
+            )?;
+            if updated == 0 {
+                return Err(StorageError::ConstraintViolation(format!(
+                    "attempt {} is already concluded; history is immutable",
+                    attempt.attempt_id
+                )));
+            }
+            committed.push(insert_journal_event(&transaction, &attempt.event)?);
+        }
+        let blocked_rows = transaction.execute(
+            "UPDATE tasks SET state = ?1 WHERE id = ?2 AND state = ?3",
+            params![
+                TaskState::Blocked.as_str(),
+                task_id.as_str(),
+                TaskState::Running.as_str(),
+            ],
+        )?;
+        if blocked_rows == 0 {
+            let current: Option<String> = transaction
+                .query_row(
+                    "SELECT state FROM tasks WHERE id = ?1",
+                    params![task_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            return Err(match current {
+                None => StorageError::NotFound(format!("task {task_id} does not exist")),
+                Some(found) => StorageError::Stale {
+                    task: task_id.to_string(),
+                    expected: TaskState::Running.as_str().to_owned(),
+                    found,
+                },
+            });
+        }
+        committed.push(insert_journal_event(&transaction, block_event)?);
         transaction.commit()?;
         Ok(committed)
     }
@@ -463,4 +645,31 @@ fn require_attempt_concluded_envelope(
         ));
     }
     require_envelope(event)
+}
+
+/// One attempt with no recorded outcome, with its owning execution and
+/// task: the durable shape a daemon death mid-run leaves behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAttempt {
+    /// Task owning the execution.
+    pub task_id: TaskId,
+    /// Execution holding the open attempt.
+    pub execution_id: ExecutionId,
+    /// The attempt with `outcome IS NULL`.
+    pub attempt_id: AttemptId,
+}
+
+/// One open attempt to conclude during startup reconciliation, with the
+/// reason recorded as its detail and the `attempt.concluded` evidence the
+/// trusted service minted for it.
+#[derive(Debug, Clone)]
+pub struct InterruptedAttempt {
+    /// The attempt to conclude.
+    pub attempt_id: AttemptId,
+    /// Outcome the reconciler records.
+    pub outcome: agent_runtime::AttemptOutcome,
+    /// Recorded reason (non-blank).
+    pub detail: String,
+    /// `attempt.concluded` journal evidence committed with the write.
+    pub event: NewJournalEvent,
 }

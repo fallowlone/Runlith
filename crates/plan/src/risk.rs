@@ -162,11 +162,31 @@ impl CriterionDecl {
 
     /// Attaches an acceptance statement; blank, oversized or control-character
     /// text is refused.
-    pub fn with_statement(mut self, statement: impl Into<String>) -> Result<Self, PlanDomainError> {
-        let statement = statement.into();
+    pub fn with_statement(self, statement: impl Into<String>) -> Result<Self, PlanDomainError> {
+        self.set_statement(statement.into(), false)
+    }
+
+    /// Restores a persisted statement under the original format rules to preserve its hash.
+    pub fn with_stored_statement(self, statement: String) -> Result<Self, PlanDomainError> {
+        self.set_statement(statement, true)
+    }
+
+    fn set_statement(
+        mut self,
+        statement: String,
+        allow_legacy_direction_marks: bool,
+    ) -> Result<Self, PlanDomainError> {
         if statement.trim().is_empty()
             || statement.len() > MAX_CRITERION_STATEMENT_BYTES
-            || statement.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+            || statement.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    )
+                    || (!allow_legacy_direction_marks
+                        && matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}'))
+            })
         {
             return Err(PlanDomainError::input(format!(
                 "criterion {} statement must be nonblank, at most {MAX_CRITERION_STATEMENT_BYTES} bytes, single-line, without control or text-direction characters",

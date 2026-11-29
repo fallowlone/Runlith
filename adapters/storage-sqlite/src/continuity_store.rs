@@ -420,8 +420,13 @@ impl ContinuityStorePort for SqliteStore {
                 )));
             }
         }
+        let hash = staged_hash(checkpoint)?;
+        let transaction = self
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         let epoch =
-            load_epoch_row(self.connection(), checkpoint.epoch_ref.as_str())?.ok_or_else(|| {
+            load_epoch_row(&transaction, checkpoint.epoch_ref.as_str())?.ok_or_else(|| {
                 ContinuityError::InvalidInput("checkpoint references an unknown epoch".to_owned())
             })?;
         if epoch.state != EpochState::Active {
@@ -435,14 +440,13 @@ impl ContinuityStorePort for SqliteStore {
                 "checkpoint chain differs from its epoch chain".to_owned(),
             ));
         }
-        if decode_checkpoint(self.connection(), checkpoint.id.as_str(), false)?.is_some() {
+        if decode_checkpoint(&transaction, checkpoint.id.as_str(), false)?.is_some() {
             return Err(ContinuityError::InvalidInput(
                 "checkpoint id is already staged or committed".to_owned(),
             ));
         }
         for note in notes {
-            let exists: bool = self
-                .connection()
+            let exists: bool = transaction
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM continuity_notes WHERE note_id = ?1)",
                     params![note.id.as_str()],
@@ -461,26 +465,20 @@ impl ContinuityStorePort for SqliteStore {
             if staged_now {
                 continue;
             }
-            let exists: bool = self
-                .connection()
+            let exists: bool = transaction
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM continuity_notes WHERE note_id = ?1)",
-                    params![note_id.as_str()],
+                    "SELECT EXISTS(SELECT 1 FROM continuity_notes WHERE note_id = ?1 AND epoch_ref = ?2)",
+                    params![note_id.as_str(), checkpoint.epoch_ref.as_str()],
                     |row| row.get(0),
                 )
                 .map_err(backend)?;
             if !exists {
                 return Err(ContinuityError::InvalidInput(format!(
-                    "working state references unknown note {}",
+                    "working state references a missing note or note from another epoch: {}",
                     note_id.as_str()
                 )));
             }
         }
-        let hash = staged_hash(checkpoint)?;
-        let transaction = self
-            .connection_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(backend)?;
         transaction
             .execute(
                 "INSERT INTO continuity_checkpoints
@@ -574,8 +572,12 @@ impl ContinuityStorePort for SqliteStore {
         id: &CheckpointId,
         committed_at: u64,
     ) -> Result<CheckpointReceipt, ContinuityError> {
+        let transaction = self
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         let Some((checkpoint, state, stored_at, stored_revision)) =
-            decode_checkpoint(self.connection(), id.as_str(), false)?
+            decode_checkpoint(&transaction, id.as_str(), false)?
         else {
             return Err(ContinuityError::MissingCheckpoint(format!(
                 "checkpoint {} is unknown",
@@ -604,24 +606,28 @@ impl ContinuityStorePort for SqliteStore {
         }
         checkpoint.validate()?;
         if let Some(parent) = &checkpoint.parent_checkpoint {
-            let parent_committed: bool = self
-                .connection()
+            let parent_committed: bool = transaction
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM continuity_checkpoints
-                     WHERE checkpoint_id = ?1 AND state = 'COMMITTED')",
-                    params![parent.as_str()],
+                    "SELECT EXISTS(
+                         SELECT 1 FROM continuity_checkpoints p
+                         JOIN continuity_epochs pe ON pe.epoch_id = p.epoch_ref
+                         JOIN continuity_epochs ce ON ce.epoch_id = ?2
+                         WHERE p.checkpoint_id = ?1 AND p.state = 'COMMITTED'
+                           AND p.task_ref = ce.task_ref AND p.execution_ref = ce.execution_ref
+                           AND pe.epoch_seq < ce.epoch_seq
+                     )",
+                    params![parent.as_str(), checkpoint.epoch_ref.as_str()],
                     |row| row.get(0),
                 )
                 .map_err(backend)?;
             if !parent_committed {
                 return Err(ContinuityError::MissingCheckpoint(format!(
-                    "parent checkpoint {} is not committed",
+                    "parent checkpoint {} is not committed in an earlier epoch of this chain",
                     parent.as_str()
                 )));
             }
         }
-        let stored_hash: String = self
-            .connection()
+        let stored_hash: String = transaction
             .query_row(
                 "SELECT staged_hash FROM continuity_checkpoints WHERE checkpoint_id = ?1",
                 params![id.as_str()],
@@ -633,10 +639,6 @@ impl ContinuityStorePort for SqliteStore {
                 detail: "staged checkpoint bytes changed before commit".to_owned(),
             });
         }
-        let transaction = self
-            .connection_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(backend)?;
         let revision: i64 = transaction
             .query_row(
                 "UPDATE continuity_meta SET value = value + 1 WHERE key = 'checkpoint_seq'
@@ -703,8 +705,8 @@ impl ContinuityStorePort for SqliteStore {
         for (position, note_id) in checkpoint.working_state.iter().enumerate() {
             let (body, author): (String, String) = transaction
                 .query_row(
-                    "SELECT body, author FROM continuity_notes WHERE note_id = ?1",
-                    params![note_id.as_str()],
+                    "SELECT body, author FROM continuity_notes WHERE note_id = ?1 AND epoch_ref = ?2",
+                    params![note_id.as_str(), checkpoint.epoch_ref.as_str()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .map_err(backend)?;
@@ -1033,7 +1035,7 @@ impl ContinuityStorePort for SqliteStore {
         filters: &SearchFilters,
         now_millis: u64,
     ) -> Result<Vec<HistoryHit>, ContinuityError> {
-        use continuity::history::{rank_hits, HistoryCandidate, HistoryKind, HISTORY_SEARCH_LIMIT};
+        use continuity::history::{rank_top_hits, HistoryCandidate, HistoryKind};
         let narrowed = filters.task.is_some()
             || filters.epoch.is_some()
             || filters.event_type.is_some()
@@ -1057,27 +1059,32 @@ impl ContinuityStorePort for SqliteStore {
         if filters.event_type.is_some() {
             sql.push_str(" AND r.kind = ?");
         }
-        for (key, _) in filters.metadata.iter() {
+        let mut metas = Vec::new();
+        for (key, value) in &filters.metadata {
             match key.as_str() {
                 "kind" => sql.push_str(" AND r.kind = ?"),
                 "author" => sql.push_str(
                     " AND EXISTS(SELECT 1 FROM continuity_notes n
                      WHERE n.note_id = r.target_id AND n.author = ?)",
                 ),
-                "sensitivity" => sql.push_str(
-                    " AND ((r.kind = 'NOTE' AND EXISTS(SELECT 1 FROM continuity_notes n
+                "sensitivity" => {
+                    sql.push_str(
+                        " AND ((r.kind = 'NOTE' AND EXISTS(SELECT 1 FROM continuity_notes n
                        WHERE n.note_id = r.target_id AND n.sensitivity = ?))
                       OR (r.kind = 'CHECKPOINT' AND EXISTS(
                        SELECT 1 FROM continuity_checkpoints c
                        WHERE c.checkpoint_id = r.target_id
                          AND c.sensitivity_ceiling = ?)))",
-                ),
+                    );
+                    metas.push(value.as_str());
+                }
                 _ => {
                     return Err(ContinuityError::InvalidInput(format!(
                         "unknown history metadata key: {key}"
                     )));
                 }
             }
+            metas.push(value.as_str());
         }
         let like = if query.trim().is_empty() {
             None
@@ -1091,12 +1098,10 @@ impl ContinuityStorePort for SqliteStore {
                     .replace('_', "\\_")
             ))
         };
-        sql.push_str(" ORDER BY r.created_at DESC LIMIT 1000");
         let mut statement = self.connection().prepare(&sql).map_err(backend)?;
         let task = filters.task.as_ref().map(|id| id.as_str());
         let epoch = filters.epoch.as_ref().map(|id| id.as_str());
         let event = filters.event_type.as_deref();
-        let metas: Vec<&str> = filters.metadata.iter().map(|(_, v)| v.as_str()).collect();
         let likes: Vec<&str> = like
             .as_deref()
             .map(|pattern| vec![pattern, pattern])
@@ -1121,15 +1126,13 @@ impl ContinuityStorePort for SqliteStore {
                     ))
                 },
             )
-            .map_err(backend)?
-            .collect::<Result<Vec<_>, _>>()
             .map_err(backend)?;
         // Anonymous placeholders bind in push order: task, epoch,
         // event, metadata values, then the LIKE pattern twice (title
         // and body). The iterator above follows that order exactly.
-        let mut candidates = Vec::with_capacity(rows.len());
-        for (reference, epoch_id, kind, created_at, title, body) in rows {
-            candidates.push(HistoryCandidate {
+        let candidates = rows.map(|row| {
+            let (reference, epoch_id, kind, created_at, title, body) = row.map_err(backend)?;
+            Ok(HistoryCandidate {
                 history_ref: reconstruct(
                     continuity::model::HistoryRef::new(reference),
                     "history ref",
@@ -1139,11 +1142,9 @@ impl ContinuityStorePort for SqliteStore {
                 created_at: i64_to_u64("history created at", created_at).map_err(context_err)?,
                 title,
                 body,
-            });
-        }
-        let mut ranked = rank_hits(candidates, query, now_millis);
-        ranked.truncate(HISTORY_SEARCH_LIMIT);
-        Ok(ranked)
+            })
+        });
+        rank_top_hits(candidates, query, now_millis)
     }
 
     fn read_history(&self, exact: &HistoryRef) -> Result<Option<HistoryContent>, ContinuityError> {

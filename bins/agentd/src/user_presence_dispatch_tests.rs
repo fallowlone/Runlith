@@ -99,6 +99,27 @@ async fn denied_os_confirmation_never_stops_daemon_or_enters_execution() {
     for authenticate in checks {
         for shutdown_request in [true, false] {
             let (dir, services) = services(authenticate);
+            if !shutdown_request {
+                let mut tasks = services.business.as_ref().unwrap().lock().await;
+                let project = task_domain::ProjectId::new("P-CONFIRM").unwrap();
+                tasks
+                    .create_project(&task_domain::Project::new(project.clone(), "p").unwrap())
+                    .unwrap();
+                tasks
+                    .create_planning_task(
+                        task_domain::TaskId::new("TASK-CONFIRM").unwrap(),
+                        project,
+                        "check confirmation",
+                        vec!["repo:src".to_owned()],
+                        vec!["c1".to_owned()],
+                        "low",
+                        true,
+                    )
+                    .unwrap();
+            }
+            let store =
+                storage_sqlite::SqliteStore::open(dir.path().join("data/state.sqlite3")).unwrap();
+            let before = store.list_events_ordered().unwrap();
             let (shutdown, receiver) = tokio::sync::watch::channel(false);
             let (mut client, server) = connect(services, shutdown).await;
             if shutdown_request {
@@ -107,10 +128,10 @@ async fn denied_os_confirmation_never_stops_daemon_or_enters_execution() {
                     control_request::Payload::Shutdown(ShutdownRequest {}),
                 )
                 .await;
-                let Some(control_response::Payload::Shutdown(reply)) = reply.payload else {
+                let Some(control_response::Payload::ShutdownDenied(reply)) = reply.payload else {
                     panic!("unexpected shutdown reply");
                 };
-                assert!(reply.denial_reason.is_some());
+                assert!(reply.reason.starts_with("user_presence_"));
             } else {
                 let reply = exchange(
                     &mut client,
@@ -132,9 +153,7 @@ async fn denied_os_confirmation_never_stops_daemon_or_enters_execution() {
                 assert!(error.message.starts_with("user_presence_"));
             }
             assert!(!*receiver.borrow(), "refused request signalled shutdown");
-            let store =
-                storage_sqlite::SqliteStore::open(dir.path().join("data/state.sqlite3")).unwrap();
-            assert!(store.list_events_ordered().unwrap().is_empty());
+            assert_eq!(store.list_events_ordered().unwrap(), before);
             assert!(matches!(
                 exchange(&mut client, control_request::Payload::Ping(PingRequest {}))
                     .await
@@ -225,8 +244,33 @@ async fn resume_requires_confirmation_while_status_remains_available() {
 }
 
 #[tokio::test]
+async fn missing_run_task_is_refused_before_confirmation() {
+    let (_dir, services) = services(|_| panic!("missing task must not prompt for approval"));
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let (mut client, _server) = connect(services, shutdown).await;
+    let reply = exchange(
+        &mut client,
+        control_request::Payload::ExecutionCore(ExecutionCoreRequest {
+            payload: Some(execution_core_request::Payload::Run(RunExecutionRequest {
+                task_id: "T-NOT-FOUND".into(),
+                ..Default::default()
+            })),
+        }),
+    )
+    .await;
+    let Some(control_response::Payload::ExecutionCore(reply)) = reply.payload else {
+        panic!("unexpected run reply");
+    };
+    let Some(execution_core_response::Payload::Error(error)) = reply.payload else {
+        panic!("missing task unexpectedly admitted");
+    };
+    assert_eq!(error.code(), BusinessErrorCode::NotFound);
+}
+
+#[tokio::test]
 async fn routine_authorization_and_run_require_confirmation_and_ticks_stay_blocked() {
     use app_services::background_service::DefineRequest;
+    use app_services::{Clock, SystemClock};
     use ipc_contracts::proto::{
         routine_core_request as request, routine_core_response as response,
         RoutineAuthorizeRequest, RoutineCoreRequest, RoutineRunRequest, RoutineTickRequest,
@@ -306,11 +350,12 @@ async fn routine_authorization_and_run_require_confirmation_and_ticks_stay_block
         .list_runs(&definition.id)
         .unwrap()
         .is_empty());
+    let before_tick = SystemClock.now_millis();
     let reply = exchange(
         &mut client,
         control_request::Payload::RoutineCore(RoutineCoreRequest {
             payload: Some(request::Payload::Tick(RoutineTickRequest {
-                now_millis: 2_000,
+                now_millis: u64::MAX,
                 evidence_ref: "client-claimed-approval".into(),
             })),
         }),
@@ -325,6 +370,7 @@ async fn routine_authorization_and_run_require_confirmation_and_ticks_stay_block
     assert_eq!(runs.runs.len(), 1);
     assert_eq!(runs.runs[0].status, "BLOCKED");
     assert_eq!(runs.runs[0].evidence_ref, user_presence::REQUIRED_CAUSE);
+    assert!((before_tick..=SystemClock.now_millis()).contains(&runs.runs[0].started_at));
     assert_eq!(
         routine
             .lock()
@@ -396,7 +442,7 @@ async fn pending_os_confirmation_keeps_other_control_connections_responsive() {
         .unwrap();
     let reply = ControlResponse::decode(&reply[..]).unwrap();
     assert!(
-        matches!(reply.payload, Some(control_response::Payload::Shutdown(reply)) if reply.denial_reason.is_some())
+        matches!(reply.payload, Some(control_response::Payload::ShutdownDenied(reply)) if !reply.reason.is_empty())
     );
     drop(first);
     drop(second);

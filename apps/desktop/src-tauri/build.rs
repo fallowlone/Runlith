@@ -6,6 +6,7 @@ fn main() {
             "connection_status",
             "list_projects",
             "list_tasks",
+            "get_task",
             "list_dependencies",
             "list_human_decisions",
             "widget_draft_start",

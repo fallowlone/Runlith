@@ -694,6 +694,11 @@ fn production_claude_planner_composition_crosses_g6_runner_before_provider_call(
                 && record.fact.task_id.as_deref() == Some("TASK-0078")
         })
         .expect("planner policy decision");
+    let operation_id = planner_policy.fact.operation_id.as_deref().unwrap();
+    let (_, launch_id) = operation_id.rsplit_once(':').unwrap();
+    assert!(operation_id.starts_with("planner.launch:"));
+    assert_eq!(launch_id.len(), 32);
+    assert!(launch_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert!(
         planner_policy
             .fact
@@ -711,6 +716,7 @@ fn production_claude_planner_composition_crosses_g6_runner_before_provider_call(
             audit.iter().any(|record| {
                 record.fact.event == event
                     && record.fact.task_id.as_deref() == Some("TASK-0078")
+                    && record.fact.operation_id.as_deref() == Some(operation_id)
                     && record.fact.execution_id.is_none()
                     && record.fact.attempt_id.is_none()
             }),

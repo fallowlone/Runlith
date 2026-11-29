@@ -1,18 +1,11 @@
 //! Boot-unique operation identity for journal correlation/causation ids
 //! (audit finding F4).
 //!
-//! Correlation/causation ids were `op-{wall_ms}-{per-service counter}`.
-//! The counter resets with every restart, so a clock regression (or two
-//! daemons starting in the same millisecond) could mint duplicate ids and
-//! merge unrelated causal chains. Every id minted here carries a third
-//! segment: a per-process instance tag derived once at first use from the
-//! process id, wall-clock time, and address entropy (ASLR slide of a
-//! process-local static), hashed to 12 hex characters. A duplicate now
-//! requires the same tag, the same millisecond, and the same counter
-//! value — instead of just the latter two. No new dependencies: the hash
-//! reuses the crate's existing `sha2`, and all entropy sources are
-//! `std`-only and cross-platform (Windows included).
+//! A process-wide counter prevents services using the same clock from merging
+//! unrelated causal chains. The per-process instance tag distinguishes
+//! process lifetimes when the wall clock repeats a timestamp.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
@@ -21,8 +14,7 @@ use sha2::{Digest, Sha256};
 const INSTANCE_TAG_HEX_LEN: usize = 12;
 
 /// Per-process instance tag, computed once and shared by every service in
-/// this process. Distinct services still mint distinct ids through their
-/// own counters and timestamps; the tag only separates process lifetimes.
+/// this process.
 fn instance_tag() -> &'static str {
     static TAG: OnceLock<String> = OnceLock::new();
     TAG.get_or_init(|| {
@@ -52,16 +44,15 @@ fn instance_tag() -> &'static str {
     })
 }
 
-/// Mints a journal correlation id: chain the committed fact belongs to.
 #[must_use]
-pub(crate) fn correlation_id(now_ms: u64, counter: u64) -> String {
-    format!("op-{now_ms}-{counter}-{}", instance_tag())
-}
-
-/// Mints a journal causation id: the direct request that caused the fact.
-#[must_use]
-pub(crate) fn causation_id(now_ms: u64, counter: u64) -> String {
-    format!("req-{now_ms}-{counter}-{}", instance_tag())
+pub(crate) fn journal_ids(now_ms: u64) -> (String, String) {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tag = instance_tag();
+    (
+        format!("op-{now_ms}-{counter}-{tag}"),
+        format!("req-{now_ms}-{counter}-{tag}"),
+    )
 }
 
 #[cfg(test)]
@@ -82,12 +73,11 @@ mod tests {
 
     #[test]
     fn minted_ids_carry_time_counter_and_instance_segments() {
-        let correlation = correlation_id(1_700_000_000_000, 7);
-        let causation = causation_id(1_700_000_000_000, 7);
-        let tag = instance_tag();
-        assert_eq!(correlation, format!("op-1700000000000-7-{tag}"));
-        assert_eq!(causation, format!("req-1700000000000-7-{tag}"));
-        assert_ne!(correlation_id(1, 1), correlation_id(1, 2));
-        assert_ne!(correlation_id(1, 1), correlation_id(2, 1));
+        let (correlation, causation) = journal_ids(1_700_000_000_000);
+        let suffix = correlation.strip_prefix("op-1700000000000-").unwrap();
+        let (counter, tag) = suffix.split_once('-').unwrap();
+        assert!(counter.parse::<u64>().is_ok());
+        assert_eq!(tag, instance_tag());
+        assert_eq!(causation, format!("req-1700000000000-{suffix}"));
     }
 }

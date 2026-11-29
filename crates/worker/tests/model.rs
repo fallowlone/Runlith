@@ -92,6 +92,22 @@ fn job_lifecycle_single_claim_and_revocation() {
 }
 
 #[test]
+fn rejected_job_completion_leaves_the_offer_unchanged() {
+    let mut job = WorkerJob::offer(
+        mint_job_id(1_000, 1),
+        "work",
+        CapabilityScope::ReadOnly,
+        "operator",
+        1_000,
+    )
+    .unwrap();
+    let offered = job.clone();
+
+    assert!(job.complete("evidence:done", 2_000).is_err());
+    assert_eq!(job, offered);
+}
+
+#[test]
 fn unauthorized_job_never_offers_and_wire_roundtrip() {
     assert!(WorkerJob::offer(
         mint_job_id(1_000, 1),

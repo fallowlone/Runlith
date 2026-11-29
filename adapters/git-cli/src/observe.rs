@@ -201,8 +201,8 @@ fn valid_oid(value: &str) -> bool {
 
 /// Resolves the repository default branch from metadata.
 ///
-/// Reads `refs/remotes/origin/HEAD` and returns the full ref it points at
-/// (e.g. `refs/heads/trunk`). When that metadata is absent the default
+/// Maps `refs/remotes/origin/HEAD` to the corresponding local branch ref.
+/// When that metadata is absent the default
 /// branch is reported indeterminate via [`WorkspaceFailure::GitBackendFailure`];
 /// the adapter never falls back to name heuristics.
 pub fn default_branch(
@@ -227,12 +227,14 @@ pub fn default_branch(
              (no refs/remotes/origin/HEAD); refusing to guess",
         ));
     }
-    if !target.starts_with("refs/heads/") || target.len() <= "refs/heads/".len() {
-        return Err(backend_failure(format!(
-            "git-cli: origin HEAD points outside refs/heads: {target}"
-        )));
-    }
-    Ok(target)
+    let branch = target
+        .strip_prefix("refs/remotes/origin/")
+        .or_else(|| target.strip_prefix("refs/heads/"))
+        .filter(|branch| !branch.is_empty())
+        .ok_or_else(|| {
+            backend_failure(format!("git-cli: unsupported origin HEAD target: {target}"))
+        })?;
+    Ok(format!("refs/heads/{branch}"))
 }
 
 /// Whether `branch` exists as a ref in the repository.
@@ -398,7 +400,17 @@ pub fn worktree_status(
     let status = run_git(
         executable,
         &abs,
-        &["status", "--porcelain=v1", "--untracked-files=normal"],
+        // `--ignore-submodules=all` keeps `status` from spawning a child
+        // `git status` inside a gitlink directory: the provider can fill it
+        // with an embedded repository whose own config (clean filters,
+        // `core.*`) was never scanned. The flag also overrides any
+        // repository-selected `submodule.<name>.ignore`.
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+            "--ignore-submodules=all",
+        ],
     )?;
     if !status.status.success() {
         return Ok(WorktreeStatus::Invalid);

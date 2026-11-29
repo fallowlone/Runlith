@@ -311,7 +311,9 @@ pub fn is_canonical_v2_slug(slug: &str) -> bool {
         if body.is_empty() || body.len() > MAX_READABLE_ESCAPED {
             return false;
         }
-        return decode_readable_slug(slug).is_some();
+        return decode_readable_slug(slug)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .is_some_and(|raw| managed_slug(&raw) == slug);
     }
     if let Some(body) = slug.strip_prefix(MANAGED_DIGEST_PREFIX) {
         return body.len() == 64
@@ -541,6 +543,8 @@ mod tests {
         assert!(!is_canonical_v2_slug("e2-%4G"));
         assert!(!is_canonical_v2_slug("e2-%4"));
         assert!(!is_canonical_v2_slug("e2-A"));
+        assert!(!is_canonical_v2_slug("e2-%61"));
+        assert!(!is_canonical_v2_slug("e2-%ff"));
         assert!(!is_canonical_v2_slug("h2-ABCDEF"));
         assert!(!is_canonical_v2_slug("agent/e-1"));
     }

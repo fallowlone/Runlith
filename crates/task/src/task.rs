@@ -307,16 +307,14 @@ impl Task {
         let acceptance =
             bounded_metadata_list("acceptance criterion", acceptance, MAX_TASK_ACCEPTANCE)?;
         let risk = bounded_metadata_item("risk", risk.into())?;
-        self.allowed_paths = allowed_paths;
-        self.acceptance = acceptance;
         // ADR-0030 §6: the TASK-0093 implicit `AutomatedTest` default becomes
         // explicit data at authoring time. Requirements already authored for a
         // surviving criterion are preserved so a repeated metadata write can
         // never weaken an obligation (INV-046, CV-7); new criteria get the
         // explicit default. A caller that needs stronger obligations replaces
         // them through `define_evidence_requirements` (still DRAFT-only).
-        let mut requirements = Vec::with_capacity(self.acceptance.len());
-        for criterion in &self.acceptance {
+        let mut requirements = Vec::with_capacity(acceptance.len());
+        for criterion in &acceptance {
             match self
                 .evidence_requirements
                 .iter()
@@ -328,6 +326,8 @@ impl Task {
                 ),
             }
         }
+        self.allowed_paths = allowed_paths;
+        self.acceptance = acceptance;
         self.evidence_requirements = requirements;
         let acceptance = &self.acceptance;
         self.acceptance_statements
@@ -479,11 +479,18 @@ impl Task {
     /// requirements can never drift apart. A repeated criterion id is a
     /// duplicate obligation, not a silent no-op.
     pub fn add_acceptance(&mut self, criterion: impl Into<String>) -> DomainResult<()> {
-        let criterion = criterion.into();
-        if criterion.trim().is_empty() {
-            return Err(DomainError::input("acceptance criterion must not be blank"));
+        if self.state != TaskState::Draft {
+            return Err(DomainError::transition(format!(
+                "acceptance can only be authored while DRAFT; task {} is {}",
+                self.id, self.state
+            )));
         }
-        let criterion = criterion.trim().to_owned();
+        if self.acceptance.len() >= MAX_TASK_ACCEPTANCE {
+            return Err(DomainError::input(format!(
+                "at most {MAX_TASK_ACCEPTANCE} acceptance criteria are allowed"
+            )));
+        }
+        let criterion = bounded_metadata_item("acceptance criterion", criterion.into())?;
         if self.acceptance.contains(&criterion) {
             return Err(DomainError::input(format!(
                 "acceptance criterion {criterion:?} is already declared"
@@ -511,6 +518,20 @@ impl Task {
     #[must_use]
     pub fn objective(&self) -> &str {
         &self.objective
+    }
+
+    /// Admission check for a Task about to be persisted: the objective must
+    /// stay within [`MAX_TASK_OBJECTIVE_BYTES`] so the stored row can always
+    /// be returned in one IPC frame. Deliberately separate from
+    /// [`Task::draft`], which also rebuilds already stored rows and must
+    /// keep loading them.
+    pub fn ensure_admissible_size(&self) -> DomainResult<()> {
+        if self.objective.len() > MAX_TASK_OBJECTIVE_BYTES {
+            return Err(DomainError::input(format!(
+                "task objective exceeds {MAX_TASK_OBJECTIVE_BYTES} bytes"
+            )));
+        }
+        Ok(())
     }
 
     /// Optional parent/epic reference.
@@ -611,9 +632,20 @@ impl Task {
             }
             seen.push(dep);
         }
-        for list in [
+        validate_restored_metadata_list(
+            "acceptance criterion",
             &snapshot.acceptance,
+            MAX_TASK_ACCEPTANCE,
+        )?;
+        validate_restored_metadata_list(
+            "allowed path",
             &snapshot.allowed_paths,
+            MAX_TASK_ALLOWED_PATHS,
+        )?;
+        if let Some(risk) = &snapshot.risk {
+            validate_metadata_item("risk", risk)?;
+        }
+        for list in [
             &snapshot.forbidden_paths,
             &snapshot.verification,
             &snapshot.required_review,
@@ -747,6 +779,13 @@ pub struct TaskSnapshot {
     pub state: TaskState,
 }
 
+/// Upper bound in bytes on one Task objective at admission. One IPC frame
+/// is 1 MiB and a Task travels in create replies and list rows together
+/// with its identifiers, so an objective that merely fits a create request
+/// could still be stored and then never be sent back, which would stall
+/// paged listing of its whole project. The headroom below one frame covers
+/// identifiers, the planned-step suffix and dependency ids of a list row.
+pub const MAX_TASK_OBJECTIVE_BYTES: usize = 900_000;
 /// Upper bound on authored activation prerequisites per Task.
 pub const MAX_TASK_PREREQUISITES: usize = 32;
 /// Upper bound on authored allowed scope paths per Task.
@@ -807,14 +846,19 @@ fn bounded_metadata_list(
 
 /// Control, line-separator and bidirectional-control characters: never allowed
 /// in text that reaches a provider prompt line.
-fn is_unsafe_text_char(c: char) -> bool {
+pub(crate) fn is_unsafe_text_char(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 fn bounded_metadata_item(field: &str, value: String) -> DomainResult<String> {
     let value = value.trim();
-    if value.is_empty() || value.chars().any(is_unsafe_text_char) {
+    validate_metadata_item(field, value)?;
+    Ok(value.to_owned())
+}
+
+fn validate_metadata_item(field: &str, value: &str) -> DomainResult<()> {
+    if value.trim().is_empty() || value.chars().any(is_unsafe_text_char) {
         return Err(DomainError::input(format!(
             "{field} must be non-blank with no control characters"
         )));
@@ -824,7 +868,27 @@ fn bounded_metadata_item(field: &str, value: String) -> DomainResult<String> {
             "{field} exceeds {MAX_TASK_METADATA_ITEM_LEN} bytes"
         )));
     }
-    Ok(value.to_owned())
+    Ok(())
+}
+
+fn validate_restored_metadata_list(
+    field: &str,
+    values: &[String],
+    max_items: usize,
+) -> DomainResult<()> {
+    if values.len() > max_items {
+        return Err(DomainError::input(format!(
+            "at most {max_items} {field} values are allowed"
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for value in values {
+        validate_metadata_item(field, value)?;
+        if !seen.insert(value.trim()) {
+            return Err(DomainError::input(format!("{field} is already declared")));
+        }
+    }
+    Ok(())
 }
 
 /// Commands carrying a reason/summary/verdict must not be blank: every
@@ -902,6 +966,27 @@ mod tests {
             "   "
         )
         .is_err());
+    }
+
+    #[test]
+    fn admission_limits_the_objective_but_draft_still_restores_larger_stored_rows() {
+        let at_limit = Task::draft(
+            TaskId::new("T-1").unwrap(),
+            ProjectId::new("P-1").unwrap(),
+            "x".repeat(MAX_TASK_OBJECTIVE_BYTES),
+        )
+        .unwrap();
+        assert!(at_limit.ensure_admissible_size().is_ok());
+        let over = Task::draft(
+            TaskId::new("T-2").unwrap(),
+            ProjectId::new("P-1").unwrap(),
+            "x".repeat(MAX_TASK_OBJECTIVE_BYTES + 1),
+        )
+        .unwrap();
+        assert!(matches!(
+            over.ensure_admissible_size(),
+            Err(DomainError::InvalidInput(_))
+        ));
     }
 
     #[test]
@@ -1151,6 +1236,22 @@ mod tests {
     }
 
     #[test]
+    fn appending_acceptance_obeys_the_authoring_rules() {
+        let mut task = draft_task("T-1");
+        assert!(task.add_acceptance("build\u{202e}pass").is_err());
+        for index in 0..MAX_TASK_ACCEPTANCE {
+            task.add_acceptance(format!("criterion-{index}")).unwrap();
+        }
+        assert!(task.add_acceptance("one more").is_err());
+        assert_eq!(task.acceptance().len(), task.evidence_requirements().len());
+
+        let mut ready = draft_task("T-2");
+        ready.mark_ready().unwrap();
+        assert!(ready.add_acceptance("new obligation").is_err());
+        assert!(ready.acceptance().is_empty());
+    }
+
+    #[test]
     fn appended_criteria_carry_explicit_default_requirements() {
         let mut task = draft_task("T-1");
         task.add_acceptance("compiles").unwrap();
@@ -1322,8 +1423,8 @@ mod tests {
     #[test]
     fn snapshot_round_trip_preserves_everything() {
         let mut task = draft_task("T-1");
-        task.mark_ready().unwrap();
         task.add_acceptance("compiles").unwrap();
+        task.mark_ready().unwrap();
         let snapshot = task.snapshot();
         let rebuilt = Task::restore(snapshot).unwrap();
         assert_eq!(rebuilt, task);
@@ -1449,5 +1550,24 @@ mod tests {
         let mut snapshot = draft_task("T-1").snapshot();
         snapshot.acceptance = vec!["  ".into()];
         assert!(Task::restore(snapshot).is_err());
+
+        let mut authored = draft_task("T-1");
+        authored
+            .define_planning_metadata(vec!["src".into()], vec!["passes".into()], "low")
+            .unwrap();
+        let valid = authored.snapshot();
+        for invalid_paths in [
+            vec!["src".to_owned(), "src".to_owned()],
+            vec!["x".repeat(MAX_TASK_METADATA_ITEM_LEN + 1)],
+            vec!["src/a\u{2028}b".to_owned()],
+        ] {
+            let mut snapshot = valid.clone();
+            snapshot.allowed_paths = invalid_paths;
+            assert!(Task::restore(snapshot).is_err());
+        }
+        let mut duplicate = valid.clone();
+        duplicate.acceptance.push("passes".to_owned());
+        assert!(Task::restore(duplicate).is_err());
+        assert!(Task::restore(valid).is_ok());
     }
 }

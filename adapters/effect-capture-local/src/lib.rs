@@ -341,7 +341,7 @@ fn walk(
     deadline: Instant,
 ) -> Result<(), EffectError> {
     check_deadline(deadline)?;
-    if depth > MAX_FS_DEPTH || entries.len() >= MAX_FS_ENTRIES {
+    if depth > MAX_FS_DEPTH {
         return Err(EffectError::CaptureFailed(
             "filesystem state exceeded bound",
         ));
@@ -601,6 +601,68 @@ mod tests {
         let second = filesystem(root.to_str().unwrap(), "fs").unwrap();
         assert_ne!(first.subject_material, second.subject_material);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_empty_directory_can_be_the_last_allowed_entry() {
+        let root =
+            std::env::temp_dir().join(format!("runlith-capture-bound-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::create_dir(root.join("empty")).unwrap();
+        let mut entries = (0..MAX_FS_ENTRIES - 1)
+            .map(|_| FsEntry {
+                path: Vec::new(),
+                kind: b'f',
+                digest: None,
+            })
+            .collect::<Vec<_>>();
+        let mut bytes = 0;
+        let result = walk(
+            &root,
+            &root,
+            &mut entries,
+            0,
+            &mut bytes,
+            Instant::now() + TIMEOUT,
+        );
+        result.unwrap();
+        assert_eq!(entries.len(), MAX_FS_ENTRIES);
+        assert_eq!(entries.last().unwrap().path, b"empty");
+        let excess = walk(
+            &root,
+            &root,
+            &mut entries,
+            0,
+            &mut bytes,
+            Instant::now() + TIMEOUT,
+        );
+        fs::remove_dir_all(&root).unwrap();
+        assert!(matches!(
+            excess,
+            Err(EffectError::CaptureFailed(
+                "filesystem state exceeded bound"
+            ))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn optional_linked_metadata_allows_a_missing_parent_or_file() {
+        let root =
+            std::env::temp_dir().join(format!("runlith-optional-metadata-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut allow = |_: &[u8], _: DescriptorReadOperation| Ok(());
+        let result = read_linked_metadata_file_if_present(&root, b"info/grafts", &mut allow);
+        fs::create_dir(root.join("info")).unwrap();
+        let absent_leaf = read_linked_metadata_file_if_present(&root, b"info/grafts", &mut allow);
+        fs::write(root.join("info/grafts"), b"metadata").unwrap();
+        let found = read_linked_metadata_file_if_present(&root, b"info/grafts", &mut allow);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(absent_leaf.unwrap(), None);
+        assert_eq!(found.unwrap(), Some(b"metadata".to_vec()));
     }
 
     #[test]

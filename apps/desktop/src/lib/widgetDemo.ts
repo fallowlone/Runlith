@@ -120,13 +120,13 @@ export const widgetDemo = {
     const value = demoValues[source.type] ?? 0;
     switch (demoScenario()) {
       case "metric-offline":
-        return { value, fetchedAtMs: now - 720_000, state: "offline", retryAtMs: now + 300_000 };
+        return { value, fetchedAtMs: now - 720_000, state: "offline", retryAtMs: now + 300_000, retryAfterMs: 300_000 };
       case "metric-limited":
-        return { value, fetchedAtMs: now - 720_000, state: "rateLimited", retryAtMs: now + 720_000 };
+        return { value, fetchedAtMs: now - 720_000, state: "rateLimited", retryAtMs: now + 720_000, retryAfterMs: 720_000 };
       case "metric-notfound":
-        return { value: null, fetchedAtMs: null, state: "notFound", retryAtMs: now + 300_000 };
+        return { value: null, fetchedAtMs: null, state: "notFound", retryAtMs: now + 300_000, retryAfterMs: 300_000 };
       default:
-        return { value, fetchedAtMs: now, state: "fresh", retryAtMs: now + 300_000 };
+        return { value, fetchedAtMs: now, state: "fresh", retryAtMs: now + 300_000, retryAfterMs: 300_000 };
     }
   },
 };

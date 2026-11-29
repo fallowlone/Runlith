@@ -1113,6 +1113,18 @@ pub(crate) fn normalize_new(request: &mut NewHumanDecisionRequest) -> StorageRes
             "risk-escalation decision requires canonical proposal_hash".to_owned(),
         ));
     }
+    if request.reason == HumanDecisionReason::RiskEscalation && request.expires_at_ms.is_none() {
+        return Err(StorageError::ConstraintViolation(
+            "risk-escalation decision requires an expiry".to_owned(),
+        ));
+    }
+    if request.approved_proposal.as_ref().is_some_and(|proposal| {
+        request.proposal_hash.as_deref() != Some(proposal.changeset.proposal_hash.as_str())
+    }) {
+        return Err(StorageError::ConstraintViolation(
+            "approved proposal hash must match the human decision".to_owned(),
+        ));
+    }
     if !canonical_sha256(&request.planning_input_fingerprint) {
         return Err(StorageError::ConstraintViolation(
             "human decision requires canonical planning input fingerprint".to_owned(),

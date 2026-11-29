@@ -12,8 +12,10 @@
 //! version compatibility only.
 
 use std::ffi::{OsStr, OsString};
+use std::io::{self, Read};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::config::{bounded_detail, MINIMUM_VERSION, TESTED_MAJOR_VERSION};
@@ -149,6 +151,10 @@ fn is_executable(path: &std::path::Path) -> bool {
 /// [`find_on_path`]) or an explicit path.
 #[must_use]
 pub fn detect(executable: &OsStr) -> Detection {
+    detect_with_cancel(executable, None)
+}
+
+pub fn detect_with_cancel(executable: &OsStr, cancel: Option<&crate::CancelFlag>) -> Detection {
     let resolved = match find_on_path(executable) {
         Some(path) => path.into_os_string(),
         None => {
@@ -162,7 +168,7 @@ pub fn detect(executable: &OsStr) -> Detection {
             };
         }
     };
-    match probe_version(&resolved) {
+    match probe_version(&resolved, cancel) {
         Ok((version, raw)) => {
             if version.is_compatible() {
                 Detection {
@@ -203,6 +209,11 @@ pub(crate) fn probe_command(executable: &OsStr, arg: &str) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
@@ -216,60 +227,105 @@ pub(crate) fn probe_command(executable: &OsStr, arg: &str) -> Command {
     command
 }
 
-/// Runs the version probe with a short timeout and parses the answer.
-fn probe_version(executable: &OsString) -> Result<(CliVersion, String), String> {
-    let mut child = probe_command(executable, "--version")
-        .spawn()
-        .map_err(|error| {
-            bounded_detail(format!("claude version probe failed to spawn: {error}"))
-        })?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(bounded_detail(
-                        "claude version probe exited non-zero; treating as unknown".to_owned(),
-                    ));
-                }
-                let stdout = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| bounded_detail("claude probe has no stdout".to_owned()))?;
-                let mut buf = Vec::new();
-                use std::io::Read;
-                stdout
-                    .take((PROBE_MAX_BYTES + 1) as u64)
-                    .read_to_end(&mut buf)
-                    .map_err(|error| {
-                        bounded_detail(format!("claude probe output unreadable: {error}"))
-                    })?;
-                if buf.len() > PROBE_MAX_BYTES {
-                    return Err(bounded_detail(
-                        "claude version probe output exceeded bound".to_owned(),
-                    ));
-                }
-                let _ = child.wait();
-                let raw = String::from_utf8_lossy(&buf).trim().to_owned();
-                let version = parse_version(&raw)
-                    .ok_or_else(|| bounded_detail(format!("claude version unparseable: {raw}")))?;
-                return Ok((version, raw));
-            }
-            Ok(None) => {
-                if start.elapsed() > PROBE_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(bounded_detail(
-                        "claude version probe timed out; treating as unknown".to_owned(),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => {
-                return Err(bounded_detail(format!("claude probe wait failed: {error}")));
-            }
+pub(crate) fn capture_probe(
+    command: &mut Command,
+    timeout: Duration,
+    bound: usize,
+    cancel: Option<&crate::CancelFlag>,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    let check_cancellation = || {
+        if cancel.is_some_and(crate::CancelFlag::is_cancelled) {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "probe cancelled",
+            ))
+        } else {
+            Ok(())
         }
+    };
+    check_cancellation()?;
+    let deadline = Instant::now() + timeout;
+    let mut child = command.spawn()?;
+    let result = (|| {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("probe stdout is not piped"))?;
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let mut output = Vec::new();
+            let result = stdout
+                .take(bound as u64 + 1)
+                .read_to_end(&mut output)
+                .and_then(|_| {
+                    if output.len() > bound {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "stdout exceeded bound",
+                        ));
+                    }
+                    Ok(output)
+                });
+            let _ = sender.send(result);
+        })?;
+        let status = loop {
+            check_cancellation()?;
+            if let Some(status) = runner::try_wait_process_tree(&mut child)? {
+                break status;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        };
+        // A process outside the owned group can still hold stdout open.
+        let output = loop {
+            check_cancellation()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "stdout timed out"));
+            }
+            let wait = if cancel.is_some() {
+                remaining.min(Duration::from_millis(5))
+            } else {
+                remaining
+            };
+            match receiver.recv_timeout(wait) {
+                Ok(output) => break output?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("stdout reader stopped"))
+                }
+            }
+        };
+        Ok((status, output))
+    })();
+    if result.is_err() {
+        runner::kill_process_tree(&mut child);
     }
+    result
+}
+
+/// Runs the version probe with a short timeout and parses the answer.
+fn probe_version(
+    executable: &OsString,
+    cancel: Option<&crate::CancelFlag>,
+) -> Result<(CliVersion, String), String> {
+    let (status, output) = capture_probe(
+        &mut probe_command(executable, "--version"),
+        PROBE_TIMEOUT,
+        PROBE_MAX_BYTES,
+        cancel,
+    )
+    .map_err(|error| bounded_detail(format!("claude version probe failed: {error}")))?;
+    if !status.success() {
+        return Err("claude version probe exited non-zero; treating as unknown".to_owned());
+    }
+    let raw = String::from_utf8_lossy(&output).trim().to_owned();
+    let version = parse_version(&raw)
+        .ok_or_else(|| bounded_detail(format!("claude version unparseable: {raw}")))?;
+    Ok((version, raw))
 }
 
 /// Parses the first `major.minor.patch` triple in `raw`.
@@ -280,23 +336,19 @@ fn probe_version(executable: &OsString) -> Result<(CliVersion, String), String> 
 #[must_use]
 pub fn parse_version(raw: &str) -> Option<CliVersion> {
     let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let (major, j) = take_number(bytes, i)?;
-            let j = skip_dot(bytes, j)?;
-            let (minor, j) = take_number(bytes, j)?;
-            let j = skip_dot(bytes, j)?;
-            let (patch, _) = take_number(bytes, j)?;
-            return Some(CliVersion {
-                major,
-                minor,
-                patch,
-            });
+    bytes.iter().enumerate().find_map(|(i, byte)| {
+        if !byte.is_ascii_digit() || (i > 0 && bytes[i - 1].is_ascii_digit()) {
+            return None;
         }
-        i += 1;
-    }
-    None
+        let (major, next) = take_number(bytes, i)?;
+        let (minor, next) = take_number(bytes, skip_dot(bytes, next)?)?;
+        let (patch, _) = take_number(bytes, skip_dot(bytes, next)?)?;
+        Some(CliVersion {
+            major,
+            minor,
+            patch,
+        })
+    })
 }
 
 fn take_number(bytes: &[u8], mut i: usize) -> Option<(u64, usize)> {
@@ -325,6 +377,24 @@ fn skip_dot(bytes: &[u8], i: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_interrupts_a_running_probe() {
+        let mut command = probe_command(OsStr::new("/bin/sleep"), "10");
+        let cancel = crate::CancelFlag::fresh();
+        let sender = cancel.clone();
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            sender.cancel();
+        });
+        let started = Instant::now();
+        let error =
+            capture_probe(&mut command, Duration::from_secs(4), 128, Some(&cancel)).unwrap_err();
+        signal.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn version_parsing_tolerates_vendor_suffixes() {
@@ -356,6 +426,22 @@ mod tests {
         assert_eq!(parse_version("2.1"), None);
         assert_eq!(parse_version(""), None);
         assert_eq!(parse_version("v2.x.3"), None);
+    }
+
+    #[test]
+    fn version_parsing_skips_numbers_that_are_not_version_triples() {
+        let expected = Some(CliVersion {
+            major: 2,
+            minor: 1,
+            patch: 300,
+        });
+        for raw in [
+            "build 2025 version 2.1.300 (Claude Code)",
+            "previous 1.9, version 2.1.300; next 2.1.301",
+            "build 12345678901.1.2, version 2.1.300",
+        ] {
+            assert_eq!(parse_version(raw), expected, "{raw}");
+        }
     }
 
     #[test]

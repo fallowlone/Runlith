@@ -152,7 +152,7 @@ const DOC_EXTENSIONS: &[&str] = &["md", "mdx", "rst", "adoc"];
 const DOC_NAMES: &[&str] = &["license", "licence", "notice", "changelog"];
 
 /// Interface/contract extensions implying [`VerificationLevel::V1`].
-const INTERFACE_EXTENSIONS: &[&str] = &["d.ts", "proto", "h", "hpp"];
+const INTERFACE_EXTENSIONS: &[&str] = &[".d.ts", ".proto", ".h", ".hpp"];
 
 /// Basename of a repo-relative path, lowercased by the caller contract.
 fn basename(lower: &str) -> &str {
@@ -447,8 +447,10 @@ mod tests {
 
     #[test]
     fn code_changes_select_v2() {
-        let level = select_verification_level(&["src/main.rs"], &[], RiskTier::Standard);
-        assert_eq!(level, VerificationLevel::V2);
+        for path in ["src/main.rs", "src/command.ts", "scripts/build.sh"] {
+            let level = select_verification_level(&[path], &[], RiskTier::Standard);
+            assert_eq!(level, VerificationLevel::V2, "code {path}");
+        }
     }
 
     #[test]

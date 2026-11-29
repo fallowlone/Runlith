@@ -27,7 +27,7 @@ use app_services::{
     ApprovalService, FinderService, HumanDecisionService, MemoryService, SystemClock, TaskService,
 };
 use bytes::BytesMut;
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use ipc_control::{ClientConfig, ClientSession};
 use ipc_control::{ControlError, ReadyRequest, ServerConfig, ServerSession};
 #[cfg(unix)]
@@ -54,7 +54,13 @@ pub mod planning;
 mod process_security;
 mod provider_credential;
 pub mod routine;
+#[cfg(all(test, unix))]
+mod service_lock_scope_tests;
+#[cfg(all(test, unix))]
+mod shutdown_singleton_tests;
 pub mod startup_log;
+#[cfg(unix)]
+mod termination;
 mod user_presence;
 #[cfg(test)]
 mod user_presence_dispatch_tests;
@@ -86,8 +92,8 @@ pub use process_security::harden as harden_process;
 
 #[cfg(unix)]
 use ipc_transport::platform::unix::{
-    bind_server, connect, current_uid, ensure_runtime_dir, inspect_endpoint,
-    remove_endpoint_if_unchanged, resolve_endpoint, snapshot_endpoint, EndpointState, UnixEndpoint,
+    bind_server, current_uid, ensure_runtime_dir, inspect_endpoint, remove_endpoint_if_unchanged,
+    resolve_endpoint, snapshot_endpoint, EndpointState, UnixEndpoint,
 };
 #[cfg(windows)]
 use ipc_transport::platform::windows::PipeListener;
@@ -117,6 +123,7 @@ pub enum DaemonError {
     /// The daemon fails clearly rather than serving without its database
     /// or silently creating an alternate one elsewhere.
     Storage(storage_sqlite::StorageError),
+    RoutineReconciliation(background::model::BackgroundError),
     /// Canonical data path unusable (missing home, unsafe directory,
     /// relative override, non-directory object). Fail closed, no fallback
     /// to /tmp, the working directory, or an in-memory database.
@@ -140,6 +147,9 @@ impl fmt::Display for DaemonError {
             Self::AlreadyRunning => write!(f, "daemon already running (endpoint owned)"),
             Self::PeerDenied => write!(f, "peer authentication denied (identity mismatch)"),
             Self::Storage(error) => write!(f, "daemon storage failure: {error}"),
+            Self::RoutineReconciliation(error) => {
+                write!(f, "daemon routine reconciliation failed: {error}")
+            }
             Self::DataDir(detail) => write!(f, "daemon data directory failure: {detail}"),
             Self::Io(error) => write!(f, "daemon I/O failure: {error}"),
         }
@@ -152,6 +162,7 @@ impl std::error::Error for DaemonError {
             Self::Transport(error) => Some(error),
             Self::Control(error) => Some(error),
             Self::Storage(error) => Some(error),
+            Self::RoutineReconciliation(error) => Some(error),
             Self::Io(error) => Some(error),
             _ => None,
         }
@@ -198,6 +209,10 @@ pub struct DaemonConfig {
     /// `claude` via `PATH` at `run` time; `Some` pins an explicit binary
     /// (tests inject fixture doubles). Never client-supplied.
     pub provider_executable: Option<PathBuf>,
+    /// Turns SIGTERM, SIGHUP and SIGINT into the orderly stop (unix). Set by
+    /// the canonical [`run`] entry only, so in-process test daemons never
+    /// take over the host process's signal dispositions.
+    handle_termination_signals: bool,
     user_presence: Arc<user_presence::UserPresence>,
 }
 
@@ -208,6 +223,7 @@ impl DaemonConfig {
             server_config: ServerConfig::g1_default(),
             database_path: None,
             provider_executable: None,
+            handle_termination_signals: false,
             user_presence: Arc::new(user_presence::UserPresence::system()),
         }
     }
@@ -220,6 +236,7 @@ impl DaemonConfig {
             server_config: ServerConfig::g2_default(),
             database_path: Some(path.into()),
             provider_executable: None,
+            handle_termination_signals: false,
             user_presence: Arc::new(user_presence::UserPresence::system()),
         }
     }
@@ -234,6 +251,7 @@ impl DaemonConfig {
             server_config: ServerConfig::g17_default(),
             database_path: Some(path.into()),
             provider_executable: None,
+            handle_termination_signals: false,
             user_presence: Arc::new(user_presence::UserPresence::system()),
         }
     }
@@ -243,6 +261,16 @@ impl DaemonConfig {
     #[must_use]
     pub fn with_provider_executable(mut self, executable: impl Into<PathBuf>) -> Self {
         self.provider_executable = Some(executable.into());
+        self
+    }
+
+    /// Enables SIGTERM/SIGHUP/SIGINT handling: each becomes the orderly
+    /// stop that cancels and reaps in-flight provider runs. The canonical
+    /// [`run`] entry applies this itself.
+    #[cfg(unix)]
+    #[must_use]
+    fn with_termination_signals(mut self) -> Self {
+        self.handle_termination_signals = true;
         self
     }
 
@@ -354,6 +382,13 @@ fn open_business_service(config: &DaemonConfig) -> Result<Option<BusinessHandle>
     for id in &report.routed {
         eprintln!("agentd: routed stranded task {id} SUBMITTED -> AWAITING_REVIEW");
     }
+    for interrupted in &report.interrupted {
+        eprintln!(
+            "agentd: attempt {} of execution {} (task {}) was left open by a dead daemon; \
+             concluded FAILED as interrupted and the task parked BLOCKED",
+            interrupted.attempt_id, interrupted.execution_id, interrupted.task_id,
+        );
+    }
     for (id, state) in &report.needs_operator {
         eprintln!("agentd: task {id} is stranded in {state}; operator action required");
     }
@@ -427,7 +462,9 @@ fn open_routine_service(config: &DaemonConfig) -> Result<Option<RoutineHandle>, 
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
-    let _ = service.reconcile(now);
+    service
+        .reconcile(now)
+        .map_err(DaemonError::RoutineReconciliation)?;
     Ok(Some(Arc::new(tokio::sync::Mutex::new(service))))
 }
 
@@ -511,11 +548,20 @@ where
 async fn run_task_snapshot(
     business: &Option<BusinessHandle>,
     task_id: &str,
-) -> Option<(String, String)> {
-    let handle = business.as_ref()?;
-    let id = task_domain::TaskId::new(task_id.to_owned()).ok()?;
+) -> Result<(String, String), (ipc_contracts::proto::BusinessErrorCode, &'static str)> {
+    use ipc_contracts::proto::BusinessErrorCode;
+    let unavailable = (
+        BusinessErrorCode::Internal,
+        "task snapshot is unavailable for confirmation",
+    );
+    let handle = business.as_ref().ok_or(unavailable)?;
+    let id = task_domain::TaskId::new(task_id.to_owned())
+        .map_err(|_| (BusinessErrorCode::InvalidArgument, "invalid task id"))?;
     blocking_service(handle, move |service| {
-        let task = service.get_task(&id).ok()??;
+        let task = service
+            .get_task(&id)
+            .map_err(|_| unavailable)?
+            .ok_or((BusinessErrorCode::NotFound, "task does not exist"))?;
         let facts = task.snapshot();
         let objective: String = facts.objective.chars().take(80).collect();
         let summary = format!(
@@ -532,11 +578,10 @@ async fn run_task_snapshot(
             facts.risk,
             facts.requires_workspace_change
         );
-        Some((summary, digest))
+        Ok((summary, digest))
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|_| unavailable)?
 }
 
 async fn confirm_operation(
@@ -638,9 +683,16 @@ where
                 }
                 let response = match &services.business {
                     Some(handle) => {
-                        let composition = services.execution.clone();
+                        // The policy fingerprint spawns the provider CLI
+                        // (up to 10 s): derive it before the business mutex
+                        // is taken so a slow probe stalls only this request.
+                        let current_policy = dispatch::current_policy_fingerprint(
+                            &request,
+                            services.execution.clone(),
+                        )
+                        .await;
                         let Ok(response) = blocking_service(handle, move |service| {
-                            dispatch::dispatch(service, request, composition.as_deref())
+                            dispatch::dispatch(service, request, current_policy.as_deref())
                         })
                         .await
                         else {
@@ -665,33 +717,33 @@ where
                     };
                     let confirmation = match user_presence::execution_reason(&request) {
                         Ok(Some(mut reason)) => {
-                            let before = match &run_task {
-                                Some(id) => run_task_snapshot(&services.business, id).await,
-                                None => None,
-                            };
-                            if let Some((summary, _)) = &before {
-                                reason = format!("{reason}: {summary}");
-                            }
-                            let confirmed =
+                            async {
+                                let before = match &run_task {
+                                    Some(id) => {
+                                        Some(run_task_snapshot(&services.business, id).await?)
+                                    }
+                                    None => None,
+                                };
+                                if let Some((summary, _)) = &before {
+                                    reason = format!("{reason}: {summary}");
+                                }
                                 confirm_operation(services.user_presence.clone(), reason)
                                     .await
                                     .map_err(|error| {
                                         (BusinessErrorCode::UserPresenceRequired, error.cause())
-                                    });
-                            match (confirmed, before, &run_task) {
-                                (Ok(()), Some((_, digest)), Some(id)) => {
+                                    })?;
+                                if let (Some((_, digest)), Some(id)) = (before, &run_task) {
                                     let after = run_task_snapshot(&services.business, id).await;
-                                    if after.map(|(_, digest)| digest) == Some(digest) {
-                                        Ok(())
-                                    } else {
-                                        Err((
+                                    if !after.is_ok_and(|(_, current)| current == digest) {
+                                        return Err((
                                             BusinessErrorCode::Conflict,
                                             "task changed while awaiting confirmation",
-                                        ))
+                                        ));
                                     }
                                 }
-                                (confirmed, _, _) => confirmed,
+                                Ok(())
                             }
+                            .await
                         }
                         Ok(None) => Ok(()),
                         Err(message) => Err((BusinessErrorCode::InvalidArgument, message)),
@@ -823,11 +875,15 @@ where
                         continue;
                     }
                 }
+                // No shared service mutex is held here: the planner call and
+                // the provider probe behind it last up to minutes, and a held
+                // human-decision or business mutex would stall every other
+                // request class for that long.
                 let response = match (&services.execution, &services.human_decision) {
-                    (Some(composition), Some(handle)) => {
+                    (Some(composition), Some(_)) => {
                         let composition = composition.clone();
-                        let Ok(response) = blocking_service(handle, move |decisions| {
-                            planning::dispatch_control(&composition, decisions, request)
+                        let Ok(response) = tokio::task::spawn_blocking(move || {
+                            planning::dispatch_control(&composition, request)
                         })
                         .await
                         else {
@@ -1099,9 +1155,42 @@ where
         .routine
         .clone()
         .map(|handle| tokio::spawn(routine_tick_loop(handle, shutdown_rx.clone())));
+    #[cfg(target_os = "macos")]
+    let snapshot_reaper = config.database_path.clone().map(|db| {
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_secs(60));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = ticks.tick() => {
+                        let db = db.clone();
+                        if let Err(error) = tokio::task::spawn_blocking(move || execution::reap_candidate_snapshots(&db)).await {
+                            eprintln!("agentd: candidate snapshot maintenance failed: {error}");
+                        }
+                    }
+                }
+            }
+        })
+    });
     let admissions = Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_CLIENTS));
     let mut joins = tokio::task::JoinSet::new();
     let mut connections_served: u64 = 0;
+    // Installed before the first accept so a signal that arrives while the
+    // loop is busy is queued, not lost to the default (immediate) death.
+    #[cfg(unix)]
+    let mut termination = if config.handle_termination_signals {
+        match termination::TerminationSignals::install() {
+            Ok(signals) => Some(signals),
+            Err(error) => {
+                eprintln!("agentd: cannot install termination signal handlers: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     loop {
         while let Some(result) = joins.try_join_next() {
@@ -1117,11 +1206,27 @@ where
             }
         }
         debug_assert!(joins.len() <= MAX_CONTROL_CLIENTS * 2);
+        #[cfg(unix)]
+        let termination_signal = async {
+            match termination.as_mut() {
+                Some(signals) => signals.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let termination_signal = std::future::pending::<&'static str>();
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
+            }
+            name = termination_signal => {
+                eprintln!("agentd: received {name}; winding down");
+                // The background loops stop on the same flag an IPC request
+                // raises; without it the wind-down below waits on them.
+                let _ = shutdown_tx.send(true);
+                break;
             }
             result = joins.join_next(), if !joins.is_empty() => {
                 if let Some(Err(error)) = result {
@@ -1164,6 +1269,10 @@ where
         let _ = task.await;
     }
     if let Some(task) = routine_tick {
+        let _ = task.await;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(task) = snapshot_reaper {
         let _ = task.await;
     }
     if let Some(widget) = services.widget.as_ref() {
@@ -1212,25 +1321,65 @@ mod unix_daemon {
     enum Acquisition {
         /// This process owns the endpoint.
         Owned(UnixListener),
-        /// A live compatible daemon answered the probe.
         LiveDaemon,
     }
 
-    /// Probes for a live compatible daemon using the real G1 protocol:
-    /// connect, handshake as an `agentctl`-compatible control client, ping.
-    /// Any failure means "no live daemon answered" (stale or absent).
-    async fn probe_live_daemon(endpoint: &UnixEndpoint) -> bool {
-        let stream = match connect(endpoint).await {
-            Ok(stream) => stream,
-            Err(_) => return false,
+    async fn endpoint_is_stale(endpoint: &UnixEndpoint) -> Result<bool, DaemonError> {
+        match tokio::time::timeout(
+            Duration::from_secs(1),
+            UnixStream::connect(&endpoint.socket_path),
+        )
+        .await
+        {
+            Ok(Err(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                Ok(true)
+            }
+            Ok(Ok(_)) | Err(_) => Ok(false),
+            Ok(Err(error)) => Err(error.into()),
+        }
+    }
+
+    fn lock_data_directory(config: &DaemonConfig) -> DaemonResult<Option<std::fs::File>> {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::fs::{File, TryLockError};
+        use std::os::unix::fs::MetadataExt;
+
+        let Some(path) = config.database_path.as_ref() else {
+            return Ok(None);
         };
-        let mut session = ClientSession::new(
-            FramedTransport::new(stream),
-            ClientConfig::new(ipc_control::CLIENT_KIND_AGENTCTL),
+        let parent = path.parent().ok_or_else(|| {
+            DaemonError::DataDir("database path has no parent directory".to_owned())
+        })?;
+        data_dir::ensure_data_dir(parent)?;
+        let lock = File::from(
+            open(
+                parent.join("agentd.lock"),
+                OFlags::RDWR
+                    | OFlags::CREATE
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(std::io::Error::from)?,
         );
-        match session.perform_handshake().await {
-            Ok(_) => session.ping().await.is_ok(),
-            Err(_) => false,
+        let metadata = lock.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != current_uid()
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o7777 != 0o600
+        {
+            return Err(DaemonError::DataDir("invalid daemon lock file".to_owned()));
+        }
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) => Err(DaemonError::AlreadyRunning),
+            Err(TryLockError::Error(error)) => Err(error.into()),
         }
     }
 
@@ -1259,14 +1408,14 @@ mod unix_daemon {
                 endpoint.socket_path.display()
             )));
         }
-        if probe_live_daemon(endpoint).await {
+        if !endpoint_is_stale(endpoint).await? {
             return Ok(Acquisition::LiveDaemon);
         }
         match remove_endpoint_if_unchanged(&endpoint.socket_path, &snapshot)? {
             true => bind_owned(endpoint).await,
             false => {
                 // Identity changed under us: re-probe before giving up.
-                if probe_live_daemon(endpoint).await {
+                if !endpoint_is_stale(endpoint).await? {
                     return Ok(Acquisition::LiveDaemon);
                 }
                 Err(DaemonError::InvalidEndpoint(format!(
@@ -1284,12 +1433,7 @@ mod unix_daemon {
         ensure_runtime_dir(&endpoint.runtime_dir)?;
         match inspect_endpoint(&endpoint.socket_path) {
             EndpointState::Absent => bind_owned(endpoint).await,
-            EndpointState::SocketOwnedByCurrentUser => {
-                if probe_live_daemon(endpoint).await {
-                    return Ok(Acquisition::LiveDaemon);
-                }
-                recover_stale(endpoint).await
-            }
+            EndpointState::SocketOwnedByCurrentUser => recover_stale(endpoint).await,
             EndpointState::SocketOwnedByOtherUser => Err(DaemonError::EndpointSecurity(format!(
                 "foreign-owned socket at {}; failing closed",
                 endpoint.socket_path.display()
@@ -1319,10 +1463,24 @@ mod unix_daemon {
         source: impl PeerSource + 'static,
     ) -> Result<RunOutcome, DaemonError> {
         harden_process()?;
+        let _data_lock = lock_data_directory(&config)?;
         let listener = match acquire_endpoint(endpoint).await? {
             Acquisition::Owned(listener) => listener,
             Acquisition::LiveDaemon => return Err(DaemonError::AlreadyRunning),
         };
+        let owned = snapshot_endpoint(&endpoint.socket_path).ok();
+        let result = serve_owned_listener(listener, config, source).await;
+        if let Some(snapshot) = owned.as_ref() {
+            let _ = remove_endpoint_if_unchanged(&endpoint.socket_path, snapshot);
+        }
+        result
+    }
+
+    async fn serve_owned_listener(
+        listener: UnixListener,
+        config: DaemonConfig,
+        source: impl PeerSource + 'static,
+    ) -> DaemonResult<RunOutcome> {
         let business = open_business_service(&config)?;
         // Startup reconciliation surface (TASK-0054, G5 B-RS): report
         // stranded pre-attempt entries for explicit operator resume.
@@ -1332,8 +1490,17 @@ mod unix_daemon {
         }
         // Daemon principal once, from the OS — never from configuration.
         let daemon = daemon_identity().map_err(DaemonError::from)?;
-        // Snapshot the node we own so shutdown cleanup removes only it.
-        let owned = snapshot_endpoint(&endpoint.socket_path).ok();
+        let approval = open_approval_service(&config)?;
+        let human_decision = open_human_decision_service(&config)?;
+        let memory = open_memory_service(&config)?;
+        let routine = open_routine_service(&config)?;
+        let worker = open_worker_service(&config)?;
+        let org = open_org_service(&config)?;
+        let vault = open_vault(&config);
+        let execution = open_execution(&config, vault.as_ref());
+        let widget = execution
+            .clone()
+            .map(crate::widget::WidgetAuthoring::production);
         let (accepted_tx, accepted_rx) =
             tokio::sync::mpsc::channel::<(UnixStream, Option<BytesMut>)>(MAX_CONTROL_CLIENTS + 2);
         let acceptor = tokio::spawn(async move {
@@ -1359,13 +1526,6 @@ mod unix_daemon {
                 }
             }
         });
-        let approval = open_approval_service(&config)?;
-        let human_decision = open_human_decision_service(&config)?;
-        let vault = open_vault(&config);
-        let execution = open_execution(&config, vault.as_ref());
-        let widget = execution
-            .clone()
-            .map(crate::widget::WidgetAuthoring::production);
         let outcome = serve_streams(
             accepted_rx,
             acceptor,
@@ -1379,23 +1539,20 @@ mod unix_daemon {
                 human_decision,
                 vault,
                 finder: open_finder(),
-                memory: open_memory_service(&config)?,
-                routine: open_routine_service(&config)?,
-                worker: open_worker_service(&config)?,
-                org: open_org_service(&config)?,
+                memory,
+                routine,
+                worker,
+                org,
             },
         )
         .await;
-        if let Some(snapshot) = owned.as_ref() {
-            let _ = remove_endpoint_if_unchanged(&endpoint.socket_path, snapshot);
-        }
         Ok(outcome)
     }
 
     /// Canonical production entry: resolve, acquire, serve, clean up.
     pub async fn run(config: DaemonConfig) -> Result<RunOutcome, DaemonError> {
         let endpoint = resolve_endpoint()?;
-        run_on_endpoint(&endpoint, config).await
+        run_on_endpoint(&endpoint, config.with_termination_signals()).await
     }
 }
 
@@ -1525,6 +1682,67 @@ mod tests {
     use std::sync::Arc;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Audit R085/R077/R129: a daemon killed mid provider run leaves a
+    /// RUNNING task with an OPEN attempt. The next startup (the singleton
+    /// guarantees no live owner) must conclude that attempt with a recorded
+    /// reason and park the task BLOCKED, so cancel, takeover and an
+    /// operator resume are no longer refused for good.
+    #[test]
+    fn startup_concludes_attempt_left_open_by_dead_daemon_and_parks_the_task() {
+        use agent_runtime::{AttemptId, AttemptOutcome, ExecutionId, ProviderRef};
+        use task_domain::{Project, ProjectId, Task, TaskId, TaskState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("data").join("state.sqlite3");
+        let task_id = TaskId::new("T-OPEN").unwrap();
+        let execution_id = ExecutionId::new("E-OPEN").unwrap();
+        let attempt_id = AttemptId::new("A-OPEN").unwrap();
+        {
+            let config = DaemonConfig::with_database(&db);
+            drop(open_business_service(&config).unwrap());
+            let mut tasks =
+                app_services::TaskService::open(&db, app_services::SystemClock).unwrap();
+            let project = ProjectId::new("P-1").unwrap();
+            tasks
+                .create_project(&Project::new(project.clone(), "p").unwrap())
+                .unwrap();
+            tasks
+                .create_task(&Task::draft(task_id.clone(), project, "objective").unwrap())
+                .unwrap();
+            tasks.mark_ready(&task_id).unwrap();
+            tasks.claim(&task_id).unwrap();
+            tasks.start(&task_id).unwrap();
+            let mut runtime =
+                app_services::RuntimeService::open(&db, app_services::SystemClock).unwrap();
+            runtime
+                .create_execution(execution_id.clone(), task_id.clone())
+                .unwrap();
+            runtime
+                .create_attempt(
+                    &execution_id,
+                    attempt_id.clone(),
+                    ProviderRef::new("fixture").unwrap(),
+                )
+                .unwrap();
+            // The process dies here: no conclude_attempt.
+        }
+
+        let config = DaemonConfig::with_database(&db);
+        drop(open_business_service(&config).unwrap());
+
+        let store = storage_sqlite::SqliteStore::open(&db).unwrap();
+        let attempt = store.get_attempt(&attempt_id).unwrap().unwrap();
+        assert_eq!(attempt.outcome(), Some(AttemptOutcome::Failed));
+        assert!(attempt.detail().unwrap().contains("interrupted"));
+        assert_eq!(
+            store.get_task(&task_id).unwrap().unwrap().state(),
+            TaskState::Blocked
+        );
+        // The cancel surface now answers from concluded durable history
+        // instead of "attempt remains open".
+        assert!(store.list_open_attempts().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn blocked_database_write_keeps_other_control_connections_responsive() {
@@ -1805,6 +2023,46 @@ mod tests {
             .expect("ping");
         let outcome = shutdown_and_await(handle_a, &sandbox.endpoint).await;
         assert!(matches!(outcome, RunOutcome::ShutdownCompleted { .. }));
+    }
+
+    #[tokio::test]
+    async fn listener_without_a_handshake_is_still_owned() {
+        let sandbox = Sandbox::new("slow-owner");
+        let listener = transport_bind(&sandbox.endpoint).unwrap();
+        let before = snapshot_endpoint(&sandbox.endpoint.socket_path).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_on_endpoint(&sandbox.endpoint, DaemonConfig::g1_default()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(DaemonError::AlreadyRunning)));
+        let after = snapshot_endpoint(&sandbox.endpoint.socket_path).unwrap();
+        assert_eq!(before, after);
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn second_daemon_cannot_open_the_same_data_from_another_endpoint() {
+        let first = Sandbox::new("first-db-owner");
+        let second = Sandbox::new("second-db-owner");
+        let db = first.root.join("data/state.sqlite3");
+        let endpoint = first.endpoint.clone();
+        let config = DaemonConfig::with_execution(&db).with_test_user_presence(|_| Ok(()));
+        let owner = tokio::spawn(async move { run_on_endpoint(&endpoint, config).await });
+        wait_ready(&first.endpoint).await;
+        assert!(matches!(
+            run_on_endpoint(&second.endpoint, DaemonConfig::with_execution(&db)).await,
+            Err(DaemonError::AlreadyRunning)
+        ));
+        assert!(!second.endpoint.socket_path.exists());
+        shutdown_and_await(owner, &first.endpoint).await;
+
+        let endpoint = second.endpoint.clone();
+        let config = DaemonConfig::with_execution(&db).with_test_user_presence(|_| Ok(()));
+        let next = tokio::spawn(async move { run_on_endpoint(&endpoint, config).await });
+        wait_ready(&second.endpoint).await;
+        shutdown_and_await(next, &second.endpoint).await;
     }
 
     #[tokio::test]
@@ -2448,6 +2706,7 @@ mod tests {
                     server_config: ServerConfig::g2_default(),
                     database_path: None,
                     provider_executable: None,
+                    handle_termination_signals: false,
                     user_presence: Arc::new(user_presence::UserPresence::for_test(|_| Ok(()))),
                 },
                 OsPeerSource,
@@ -2511,6 +2770,7 @@ mod tests {
             server_config: ServerConfig::g7_default(),
             database_path: Some(db.clone()),
             provider_executable: None,
+            handle_termination_signals: false,
             user_presence: Arc::new(user_presence::UserPresence::for_test(|_| Ok(()))),
         };
         let handle =
@@ -2629,11 +2889,30 @@ mod tests {
             other => panic!("expected Storage failure, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn routine_reconciliation_failure_is_reported_during_startup() {
+        let sandbox = Sandbox::new("routine-reconcile");
+        let db = sandbox.root.join("data/state.sqlite3");
+        data_dir::ensure_data_dir(db.parent().unwrap()).unwrap();
+        drop(storage_sqlite::SqliteStore::open(&db).unwrap());
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute_batch("ALTER TABLE routine_runs RENAME TO unavailable_routine_runs")
+            .unwrap();
+        drop(connection);
+
+        let startup = run_on_endpoint(&sandbox.endpoint, DaemonConfig::with_database(&db));
+        match tokio::time::timeout(Duration::from_secs(3), startup).await {
+            Ok(Err(DaemonError::RoutineReconciliation(_))) => {}
+            other => panic!("expected a routine reconciliation error, got {other:?}"),
+        }
+    }
 }
 
 /// Windows peer-auth policy tests (ADR-0020 §17, §23).
 ///
-/// Compile-verified on non-Windows hosts via the Windows target check;
+/// Compiled by the native Windows CI job;
 /// runtime execution requires Windows CI/host (recorded honestly in the
 /// task result — never claimed here). Impersonation-path and live-pipe
 /// tests are platform coverage debt for Windows CI:

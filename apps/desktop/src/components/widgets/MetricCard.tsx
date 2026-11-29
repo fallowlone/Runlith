@@ -38,12 +38,12 @@ function useMetric(source: MetricSource, everySeconds: number): { metric: Metric
           setMetric(data);
           setFrom(origin);
           setError(null);
-          timer = window.setTimeout(read, nextReadDelay(data.retryAtMs, everySeconds, Date.now()));
+          timer = window.setTimeout(read, nextReadDelay(data.retryAfterMs, everySeconds));
         },
         (failure: unknown) => {
           if (!isCurrent) return;
           setError(toUiError(failure).message);
-          timer = window.setTimeout(read, nextReadDelay(null, everySeconds, Date.now()));
+          timer = window.setTimeout(read, nextReadDelay(null, everySeconds));
         },
       );
     };

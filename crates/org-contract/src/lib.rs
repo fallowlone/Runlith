@@ -129,7 +129,8 @@ fn assert_identity_roundtrip<S: OrgStorePort>(store: &mut S) {
         Some(account.clone())
     );
 
-    store.put_organization(&org).unwrap();
+    store.put_organization_with_owner(&org, &owner).unwrap();
+    store.put_organization_with_owner(&org, &owner).unwrap();
     store.put_team(&team).unwrap();
     store.put_membership(&owner).unwrap();
     assert_eq!(store.load_organization(&org.id).unwrap(), Some(org.clone()));

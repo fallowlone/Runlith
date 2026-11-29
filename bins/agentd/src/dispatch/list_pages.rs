@@ -4,6 +4,19 @@ use ipc_contracts::proto::{ListProjectsRequest, ListTasksForProjectRequest};
 use prost::Message;
 
 const BYTE_BUDGET: usize = ipc_transport::MAX_FRAME_BYTES - 1024;
+/// Per-row encoding slack (tag and length prefix) counted on top of a DTO.
+const ROW_OVERHEAD: usize = 10;
+/// Appended to an objective clipped to fit one list page.
+const CLIPPED_MARKER: &str = "\n[objective truncated: too large for one list page]";
+
+/// Shortens `text` to at most `max` bytes on a char boundary.
+fn clip_to(text: &mut String, max: usize) {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
 
 fn valid_page(after: &str, size: u32) -> bool {
     if size == 0 {
@@ -88,14 +101,32 @@ pub(super) fn tasks<C: Clock>(
     let mut bytes = 0;
     let mut more = false;
     for task in available {
-        let dto = TaskDto {
+        let mut dto = TaskDto {
             id: task.id.to_string(),
             project_id: task.project_id.to_string(),
             objective: task.objective,
             state: task.state.as_str().to_owned(),
             depends_on: task.depends_on.iter().map(ToString::to_string).collect(),
         };
-        let cost = dto.encoded_len() + 10;
+        let cost = dto.encoded_len() + ROW_OVERHEAD;
+        // A row stored before admission bounded objectives can exceed a
+        // whole page by itself. A paged reply must still move the cursor
+        // past it, so the first row of a page is clipped to fit instead of
+        // failing every page that reaches it.
+        if !legacy && reply.tasks.is_empty() && cost > BYTE_BUDGET {
+            let fixed = cost - dto.objective.len();
+            clip_to(
+                &mut dto.objective,
+                BYTE_BUDGET.saturating_sub(fixed + CLIPPED_MARKER.len() + ROW_OVERHEAD),
+            );
+            dto.objective.push_str(CLIPPED_MARKER);
+            // The clipped row fills the page and the storage read stops at
+            // the oversized row, so whether more rows follow is unknown:
+            // hand out the cursor (a last page then ends with an empty one).
+            reply.tasks.push(dto);
+            more = true;
+            break;
+        }
         if (!legacy && reply.tasks.len() == request.page_size as usize)
             || bytes + cost > BYTE_BUDGET
         {
@@ -120,6 +151,7 @@ pub(super) fn tasks<C: Clock>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ipc_contracts::proto::{CreateProjectRequest, CreateTaskRequest};
 
     fn service(dir: &std::path::Path) -> TaskService<app_services::FixedClock> {
         TaskService::attach(
@@ -206,6 +238,135 @@ mod tests {
             after_id = reply.next_after_id;
         }
         assert_eq!(ids, ["a", "b"]);
+    }
+
+    /// Audit chunk:15#1: an objective that fits one create-request frame
+    /// but not one list row must not be accepted, because a stored row the
+    /// listing cannot send would hide every later task of the project.
+    #[test]
+    fn objective_too_large_for_one_list_row_is_refused_at_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(dir.path());
+        let project = ProjectId::new("p").unwrap();
+        service
+            .create_project(&Project::new(project.clone(), "project").unwrap())
+            .unwrap();
+        let oversized = task_domain::MAX_TASK_OBJECTIVE_BYTES + 1;
+        let mut created = Vec::new();
+        for (id, objective) in [("a", "x".repeat(oversized)), ("b", "small".to_owned())] {
+            let response = dispatch(
+                &mut service,
+                TaskCoreRequest {
+                    payload: Some(task_core_request::Payload::CreateTask(CreateTaskRequest {
+                        id: id.into(),
+                        project_id: "p".into(),
+                        objective,
+                    })),
+                },
+                None,
+            );
+            created.push(matches!(
+                response.payload,
+                Some(task_core_response::Payload::CreateTask(_))
+            ));
+        }
+        assert_eq!(created, [false, true], "only the oversized create fails");
+
+        let response = tasks(
+            &service,
+            ListTasksForProjectRequest {
+                project_id: "p".into(),
+                after_id: String::new(),
+                page_size: 256,
+            },
+        );
+        let Some(task_core_response::Payload::ListTasks(reply)) = response.payload else {
+            panic!("listing failed: {response:?}");
+        };
+        assert_eq!(
+            reply
+                .tasks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+    }
+
+    #[test]
+    fn project_name_too_large_for_one_list_row_is_refused_at_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(dir.path());
+        let response = dispatch(
+            &mut service,
+            TaskCoreRequest {
+                payload: Some(task_core_request::Payload::CreateProject(
+                    CreateProjectRequest {
+                        id: "p".into(),
+                        name: "n".repeat(task_domain::MAX_PROJECT_NAME_BYTES + 1),
+                    },
+                )),
+            },
+            None,
+        );
+        assert!(matches!(
+            response.payload,
+            Some(task_core_response::Payload::Error(_))
+        ));
+        assert!(service.list_projects().unwrap().is_empty());
+    }
+
+    /// A row stored before the admission limit existed (or by a future
+    /// writer) must not stop pagination either: the listing clips the
+    /// oversized objective and the cursor moves past it.
+    #[test]
+    fn stored_oversized_objective_is_clipped_so_pagination_advances() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(dir.path());
+        let project = ProjectId::new("p").unwrap();
+        service
+            .create_project(&Project::new(project.clone(), "project").unwrap())
+            .unwrap();
+        for id in ["a", "b"] {
+            service
+                .create_task(&Task::draft(TaskId::new(id).unwrap(), project.clone(), "x").unwrap())
+                .unwrap();
+        }
+        let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        connection
+            .execute(
+                "UPDATE tasks SET objective = ?1 WHERE id = 'a'",
+                [&"x".repeat(1_047_800)],
+            )
+            .unwrap();
+
+        let mut after_id = String::new();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let response = tasks(
+                &service,
+                ListTasksForProjectRequest {
+                    project_id: "p".into(),
+                    after_id: after_id.clone(),
+                    page_size: 256,
+                },
+            );
+            let envelope = ipc_contracts::proto::ControlResponse {
+                payload: Some(ipc_contracts::proto::control_response::Payload::TaskCore(
+                    response.clone(),
+                )),
+            };
+            assert!(envelope.encoded_len() <= ipc_transport::MAX_FRAME_BYTES);
+            let Some(task_core_response::Payload::ListTasks(reply)) = response.payload else {
+                panic!("listing failed at cursor {after_id:?}: {response:?}");
+            };
+            seen.extend(reply.tasks.into_iter().map(|task| task.id));
+            if reply.next_after_id.is_empty() {
+                break;
+            }
+            after_id = reply.next_after_id;
+        }
+        assert_eq!(seen, ["a", "b"]);
     }
 
     #[test]

@@ -2,8 +2,6 @@
 //! Enrollment, signed-challenge claim/complete, revocation. A result
 //! is accepted only from the claiming device with a fresh, unused,
 //! correctly signed challenge (W-2..W-4, W-8).
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use worker::mint::{mint_challenge_id, mint_device_id, mint_job_id};
 use worker::model::{
     verify_challenge, CapabilityScope, Challenge, ChallengeId, DeviceId, DeviceRecord, JobId,
@@ -20,15 +18,19 @@ pub struct OfferRequest {
 
 pub struct WorkerService<S> {
     store: S,
-    id_seq: AtomicU64,
+}
+
+fn identity_entropy() -> Result<u128, WorkerError> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|error| WorkerError::BackendFailure {
+        detail: format!("worker identity entropy unavailable: {error}"),
+    })?;
+    Ok(u128::from_le_bytes(bytes))
 }
 
 impl<S: WorkerStorePort> WorkerService<S> {
     pub fn new(store: S) -> Self {
-        Self {
-            store,
-            id_seq: AtomicU64::new(0),
-        }
+        Self { store }
     }
 
     pub fn store(&self) -> &S {
@@ -39,10 +41,6 @@ impl<S: WorkerStorePort> WorkerService<S> {
         &mut self.store
     }
 
-    fn seq(&self) -> u128 {
-        u128::from(self.id_seq.fetch_add(1, Ordering::SeqCst))
-    }
-
     pub fn enroll(
         &mut self,
         name: &str,
@@ -51,7 +49,7 @@ impl<S: WorkerStorePort> WorkerService<S> {
         now: u64,
     ) -> Result<DeviceRecord, WorkerError> {
         let device = DeviceRecord::enroll(
-            mint_device_id(now, self.seq()),
+            mint_device_id(now, identity_entropy()?),
             name,
             public_key,
             enrolled_by,
@@ -80,7 +78,7 @@ impl<S: WorkerStorePort> WorkerService<S> {
 
     pub fn offer(&mut self, request: OfferRequest, now: u64) -> Result<WorkerJob, WorkerError> {
         let job = WorkerJob::offer(
-            mint_job_id(now, self.seq()),
+            mint_job_id(now, identity_entropy()?),
             request.objective,
             request.capability_scope,
             request.authorized_by,
@@ -114,7 +112,7 @@ impl<S: WorkerStorePort> WorkerService<S> {
         }
         self.get_job(job_id)?;
         let challenge = Challenge::issue(
-            mint_challenge_id(now, self.seq()),
+            mint_challenge_id(now, identity_entropy()?),
             device_id.clone(),
             job_id.clone(),
             nonce,

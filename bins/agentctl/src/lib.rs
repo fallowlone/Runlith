@@ -151,6 +151,7 @@ pub enum ClientError {
     /// reply is unconfirmed. A decision mutation is never replayed
     /// automatically; callers must re-probe the request by id.
     HumanDecisionAmbiguous(String),
+    PlanningAmbiguous(String),
     /// A G9 finder exchange was sent (or may have been sent) but its
     /// reply is unconfirmed. Finder reads are side-effect-free, so the
     /// operator may re-issue explicitly; the client never retries
@@ -215,7 +216,10 @@ impl fmt::Display for ClientError {
                 write!(f, "ambiguous org result (not replayed): {detail}")
             }
             Self::WidgetAmbiguous(detail) => {
-                write!(f, "ambiguous org result (not replayed): {detail}")
+                write!(f, "ambiguous widget result (not replayed): {detail}")
+            }
+            Self::PlanningAmbiguous(detail) => {
+                write!(f, "ambiguous planning result (not replayed): {detail}")
             }
             Self::HumanDecisionAmbiguous(detail) => {
                 write!(
@@ -948,30 +952,30 @@ where
         .write_frame(planning_request_frame(request))
         .await
         .map_err(|error| {
-            ClientError::HumanDecisionAmbiguous(format!(
+            ClientError::PlanningAmbiguous(format!(
                 "PlanningCoreRequest send failed ({error}); endpoint {absence}; not replaying"
             ))
         })?;
     let frame = tokio::time::timeout(PLANNING_RESPONSE_TIMEOUT, transport.read_frame())
         .await
         .map_err(|_| {
-            ClientError::HumanDecisionAmbiguous(format!(
+            ClientError::PlanningAmbiguous(format!(
                 "planning response timeout; endpoint {absence}; not replaying"
             ))
         })?
         .map_err(|error| {
-            ClientError::HumanDecisionAmbiguous(format!(
+            ClientError::PlanningAmbiguous(format!(
                 "planning response lost ({error}); endpoint {absence}; not replaying"
             ))
         })?;
     let response = ControlResponse::decode(&frame[..]).map_err(|error| {
-        ClientError::HumanDecisionAmbiguous(format!(
+        ClientError::PlanningAmbiguous(format!(
             "planning response undecodable ({error}); endpoint {absence}; not replaying"
         ))
     })?;
     match response.payload {
         Some(control_response::Payload::PlanningCore(response)) => Ok(response),
-        other => Err(ClientError::HumanDecisionAmbiguous(format!(
+        other => Err(ClientError::PlanningAmbiguous(format!(
             "unexpected planning reply ({other:?}); endpoint {absence}; not replaying"
         ))),
     }
@@ -1358,6 +1362,16 @@ pub async fn routine_request(
     spawn: impl FnOnce() -> io::Result<Child>,
     request: RoutineCoreRequest,
 ) -> Result<RoutineCoreResponse, ClientError> {
+    use ipc_contracts::proto::routine_core_request::Payload;
+
+    let response_timeout = if matches!(
+        &request.payload,
+        Some(Payload::Authorize(_) | Payload::Run(_))
+    ) {
+        ipc_control::USER_PRESENCE_RESPONSE_TIMEOUT
+    } else {
+        BUSINESS_RESPONSE_TIMEOUT
+    };
     let session = connect_or_start_with(spawn, || async {
         let stream = transport_connect(endpoint)
             .await
@@ -1378,7 +1392,7 @@ pub async fn routine_request(
             "RoutineCoreRequest send failed ({error}); endpoint {absence}; not replaying"
         ))
     })?;
-    let frame = tokio::time::timeout(BUSINESS_RESPONSE_TIMEOUT, transport.read_frame())
+    let frame = tokio::time::timeout(response_timeout, transport.read_frame())
         .await
         .map_err(|_| {
             ClientError::RoutineAmbiguous(format!(
@@ -1606,6 +1620,14 @@ pub async fn widget_request(
     spawn: impl FnOnce() -> io::Result<Child>,
     request: WidgetCoreRequest,
 ) -> Result<WidgetCoreResponse, ClientError> {
+    let response_timeout = if matches!(
+        &request.payload,
+        Some(ipc_contracts::proto::widget_core_request::Payload::Start(_))
+    ) {
+        ipc_control::USER_PRESENCE_RESPONSE_TIMEOUT
+    } else {
+        BUSINESS_RESPONSE_TIMEOUT
+    };
     let session = connect_or_start_with(spawn, || async {
         let stream = transport_connect(endpoint)
             .await
@@ -1626,7 +1648,7 @@ pub async fn widget_request(
             "WidgetCoreRequest send failed ({error}); endpoint {absence}; not replaying"
         ))
     })?;
-    let frame = tokio::time::timeout(BUSINESS_RESPONSE_TIMEOUT, transport.read_frame())
+    let frame = tokio::time::timeout(response_timeout, transport.read_frame())
         .await
         .map_err(|_| {
             ClientError::WidgetAmbiguous(format!(
@@ -1665,17 +1687,8 @@ pub async fn widget_request(
 /// sent to a daemon (CodeQL rust/cleartext-logging).
 #[cfg(unix)]
 pub fn worker_keygen_to_file(path: &std::path::Path) -> Result<String, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let (secret, public) = worker_keygen()?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("cannot create secret file {}: {e}", path.display()))?;
-    file.write_all(secret.as_bytes())
-        .map_err(|e| format!("cannot write secret file: {e}"))?;
+    write_private_key(path, secret.as_bytes())?;
     Ok(public)
 }
 
@@ -1740,18 +1753,30 @@ fn hex_decode<const N: usize>(raw: &str, what: &str) -> Result<[u8; N], String> 
 /// returns the public key hex. The secret is never printed or sent.
 #[cfg(unix)]
 pub fn org_keygen_to_file(path: &std::path::Path) -> Result<String, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let (secret, public) = org_keygen()?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("cannot create secret file {}: {e}", path.display()))?;
-    file.write_all(secret.as_bytes())
-        .map_err(|e| format!("cannot write secret file: {e}"))?;
+    write_private_key(path, secret.as_bytes())?;
     Ok(public)
+}
+
+#[cfg(unix)]
+fn write_private_key(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("cannot create secret file {}: {e}", path.display()))?;
+    file.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(contents))
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|e| format!("cannot write secret file: {e}"))?;
+    file.persist_noclobber(path)
+        .map_err(|e| format!("cannot install secret file {}: {}", path.display(), e.error))?;
+    Ok(())
 }
 
 /// Generates an account keypair from OS randomness (local).
@@ -2108,6 +2133,9 @@ where
         ))
     })?;
     match response.payload {
+        Some(control_response::Payload::ShutdownDenied(response)) => Err(ClientError::Security(
+            format!("shutdown requires OS confirmation: {}", response.reason),
+        )),
         Some(control_response::Payload::Shutdown(response)) => match response.denial_reason {
             Some(reason) => Err(ClientError::Security(format!(
                 "shutdown requires OS confirmation: {reason}"
@@ -2141,10 +2169,15 @@ pub fn daemon_executable_next_to(current_exe: &Path) -> io::Result<PathBuf> {
 }
 
 /// Spawns the daemon executable directly: no shell, no command strings,
-/// no `sh -c`. Stdio is detached so the launcher can exit.
+/// no `sh -c`. Stdio is detached so the launcher can exit, and on Unix the
+/// daemon starts its own session (its own process group, no controlling
+/// terminal): a terminal Ctrl-C or hangup aimed at the launcher's foreground
+/// group must not take the daemon and its in-flight executions with it.
 pub fn spawn_daemon(exe: &Path) -> io::Result<Child> {
     let mut command = Command::new(exe);
     command.stdin(Stdio::null()).stdout(Stdio::null());
+    #[cfg(unix)]
+    detach_session(&mut command);
     // stderr goes to a private log in the runtime dir so a failed startup
     // is diagnosable; falls back to /dev/null if the log cannot be opened.
     match open_stderr_log() {
@@ -2155,17 +2188,31 @@ pub fn spawn_daemon(exe: &Path) -> io::Result<Child> {
 }
 
 #[cfg(unix)]
+fn detach_session(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: runs between fork and exec in the child; `setsid` is a plain
+    // async-signal-safe syscall wrapper that allocates nothing and takes no
+    // locks. A failure (the child is already a group leader) aborts the spawn
+    // with the OS error instead of silently leaving the daemon attached.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()
+                .map(|_| ())
+                .map_err(io::Error::from)
+        });
+    }
+}
+
+#[cfg(unix)]
 fn open_stderr_log() -> Option<std::fs::File> {
     let endpoint = resolve_endpoint().ok()?;
     ipc_transport::platform::unix::ensure_runtime_dir(&endpoint.runtime_dir).ok()?;
-    let file = ipc_transport::platform::unix::open_runtime_log(
+    ipc_transport::platform::unix::open_runtime_log(
         &endpoint,
         ipc_transport::STDERR_LOG_FILE_NAME,
         true,
     )
-    .ok()?;
-    file.set_len(0).ok()?;
-    Some(file)
+    .ok()
 }
 
 #[cfg(not(unix))]
@@ -2256,6 +2303,33 @@ pub enum FinderFormat {
 }
 
 /// Canonical `find` usage, shared by the parser and `main`.
+/// Makes a repository path argument mean the same thing in the daemon as in
+/// this invocation. The daemon is long-lived and resolves relative paths
+/// against its own working directory, so the CLI sends an absolute path
+/// resolved against the CLI's cwd, canonical when the path exists. A path
+/// that cannot be canonicalized (missing, unreadable) is still joined onto
+/// the cwd so the daemon reports the real error for the intended location.
+#[must_use]
+pub fn resolve_repository_path(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return raw.to_owned();
+    }
+    let path = Path::new(raw);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return raw.to_owned(),
+        }
+    };
+    absolute
+        .canonicalize()
+        .unwrap_or(absolute)
+        .to_string_lossy()
+        .into_owned()
+}
+
 pub const FINDER_USAGE: &str = "usage: agentctl find query <repository-path> <text...> [--scope <dir>] [--limit <n>] [--continuation <token>] [--format text|json] | show <repository-path> <evidence-id> [--context <n>] [--format text|json]";
 
 /// Parses `find` argv (after the `find` word) into a wire request plus
@@ -2266,7 +2340,7 @@ pub fn parse_finder_args(args: &[String]) -> Result<(FinderCoreRequest, FinderFo
     let verb = args.first().map(String::as_str).ok_or(FINDER_USAGE)?;
     match verb {
         "query" => {
-            let repository_path = args.get(1).cloned().ok_or(FINDER_USAGE)?;
+            let repository_path = resolve_repository_path(args.get(1).ok_or(FINDER_USAGE)?);
             let mut text: Vec<String> = Vec::new();
             let mut scope = String::new();
             let mut limit: u32 = 0;
@@ -2314,7 +2388,7 @@ pub fn parse_finder_args(args: &[String]) -> Result<(FinderCoreRequest, FinderFo
             ))
         }
         "show" => {
-            let repository_path = args.get(1).cloned().ok_or(FINDER_USAGE)?;
+            let repository_path = resolve_repository_path(args.get(1).ok_or(FINDER_USAGE)?);
             let evidence_id = args.get(2).cloned().ok_or(FINDER_USAGE)?;
             let mut format = FinderFormat::Text;
             let mut context: u32 = 0;
@@ -2422,6 +2496,7 @@ pub fn parse_memory_args(args: &[String]) -> Result<MemoryCoreRequest, String> {
                 .to_owned();
             let mut source_refs = Vec::new();
             let mut anchors = Vec::new();
+            let mut expires_at = None;
             let mut rest = &args[1..];
             while let Some((head, tail)) = rest.split_first() {
                 let value = tail.first().cloned().ok_or_else(usage)?;
@@ -2448,6 +2523,9 @@ pub fn parse_memory_args(args: &[String]) -> Result<MemoryCoreRequest, String> {
                             fingerprint: parts[2].to_owned(),
                         });
                     }
+                    "--expires" => {
+                        expires_at.get_or_insert(value.parse().map_err(|_| usage())?);
+                    }
                     _ => {}
                 }
                 rest = if head.starts_with("--") {
@@ -2468,9 +2546,7 @@ pub fn parse_memory_args(args: &[String]) -> Result<MemoryCoreRequest, String> {
                 anchors,
                 author_ref: author,
                 now_millis: now_millis(),
-                expires_at: flag_value(args, "--expires")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0),
+                expires_at: expires_at.unwrap_or(0),
                 supersedes: flag_value(args, "--supersedes").unwrap_or("").to_owned(),
             })
         }
@@ -2717,7 +2793,7 @@ pub fn parse_worker_args(args: &[String]) -> Result<WorkerCoreRequest, String> {
     })
 }
 
-pub const ORG_USAGE: &str = "usage: agentctl org <create|get|account|account-show|team|teams|member|policy|usage|sync|keygen> ...\n  create --name <n> --creator <acc_id> | get <org_id> | account --name <n> --public-key <hex64> | account-show <acc_id>\n  team --org <id> --actor <mem_id> --name <n> | teams --org <id>\n  member add --org <id> --actor <mem_id> --account <acc_id> --role <OWNER|ADMIN|MEMBER|VIEWER> [--team <team_id>] | member role --actor <mem_id> --membership <mem_id> --role <R> | member revoke --actor <mem_id> --membership <mem_id> | member list --org <id>\n  policy set --org <id> --actor <mem_id> --ceiling <READ_ONLY|WORKSPACE_WRITE|EXECUTION> --sync-max <PUBLIC|PROJECT|PRIVATE> [--quota <microusd>] --window <seconds> | policy show --org <id>\n  usage record --org <id> --account <acc_id> --kind <EXECUTION|PLANNING|EVALUATION> --units <n> --cost <microusd> --key <k> [--project <ref>] | usage list --org <id> | usage check --org <id> --estimate <microusd>\n  sync head --org <id> | sync seal --account <acc_id> --secret-file <path> (or --secret-stdin) --org <id> --org-key-file <path> (or --org-key-stdin) --nonce <hex48> --kind <KIND> --sensitivity <S> --text <plaintext> | sync accept --id <env_id> --org <id> --author <acc_id> --kind <KIND> --revision <n> --base <n> --sensitivity <S> --nonce <hex48> --ciphertext <hex> --signature <hex128> --created <millis> --org-key-file <path> (or --org-key-stdin)\n  keygen --secret-out <path> (local, secret never printed)";
+pub const ORG_USAGE: &str = "usage: agentctl org <create|get|archive|account|account-show|team|teams|member|policy|usage|sync|keygen> ...\n  create --name <n> --creator <acc_id> | get <org_id> | archive --org <id> --actor <mem_id> | account --name <n> --public-key <hex64> | account-show <acc_id>\n  team --org <id> --actor <mem_id> --name <n> | teams --org <id>\n  member add --org <id> --actor <mem_id> --account <acc_id> --role <OWNER|ADMIN|MEMBER|VIEWER> [--team <team_id>] | member role --actor <mem_id> --membership <mem_id> --role <R> | member revoke --actor <mem_id> --membership <mem_id> | member list --org <id>\n  policy set --org <id> --actor <mem_id> --ceiling <READ_ONLY|WORKSPACE_WRITE|EXECUTION> --sync-max <PUBLIC|PROJECT|PRIVATE> [--quota <microusd>] --window <seconds> | policy show --org <id>\n  usage record --org <id> --account <acc_id> --kind <EXECUTION|PLANNING|EVALUATION> --units <n> --cost <microusd> --key <k> [--project <ref>] | usage list --org <id> | usage check --org <id> --estimate <microusd>\n  sync head --org <id> | sync seal --account <acc_id> --secret-file <path> (or --secret-stdin) --org <id> --org-key-file <path> (or --org-key-stdin) --nonce <hex48> --kind <KIND> --sensitivity <S> --text <plaintext> | sync accept --id <env_id> --org <id> --author <acc_id> --kind <KIND> --revision <n> --base <n> --sensitivity <S> --nonce <hex48> --ciphertext <hex> --signature <hex128> --created <millis> --org-key-file <path> (or --org-key-stdin)\n  keygen --secret-out <path> (local, secret never printed)";
 
 pub const WIDGET_USAGE: &str =
     "usage: agentctl widget <draft <text>|start <text>|status <job>|cancel <job>>";
@@ -2824,9 +2900,9 @@ pub fn format_widget_response(response: &WidgetCoreResponse) -> Result<String, S
 pub fn parse_org_args(args: &[String]) -> Result<OrgCoreRequest, String> {
     use ipc_contracts::proto::{
         org_core_request, OrgAcceptEnvelopeRequest, OrgAccountIdRequest, OrgAddMemberRequest,
-        OrgChangeRoleRequest, OrgCheckQuotaRequest, OrgCreateRequest, OrgCreateTeamRequest,
-        OrgEnvelopeMessage, OrgIdRequest, OrgRecordUsageRequest, OrgRegisterAccountRequest,
-        OrgRevokeMemberRequest, OrgWritePolicyRequest,
+        OrgArchiveRequest, OrgChangeRoleRequest, OrgCheckQuotaRequest, OrgCreateRequest,
+        OrgCreateTeamRequest, OrgEnvelopeMessage, OrgIdRequest, OrgRecordUsageRequest,
+        OrgRegisterAccountRequest, OrgRevokeMemberRequest, OrgWritePolicyRequest,
     };
     let usage = || ORG_USAGE.to_owned();
     let verb = args.first().map(String::as_str).ok_or_else(usage)?;
@@ -2839,6 +2915,10 @@ pub fn parse_org_args(args: &[String]) -> Result<OrgCoreRequest, String> {
         }),
         ("get", _) => org_core_request::Payload::GetOrg(OrgIdRequest {
             org_id: args.get(1).cloned().ok_or_else(usage)?,
+        }),
+        ("archive", _) => org_core_request::Payload::ArchiveOrg(OrgArchiveRequest {
+            actor_membership_id: flag_value(args, "--actor").ok_or_else(usage)?.to_owned(),
+            org_id: flag_value(args, "--org").ok_or_else(usage)?.to_owned(),
         }),
         ("account", _) => org_core_request::Payload::RegisterAccount(OrgRegisterAccountRequest {
             display_name: flag_value(args, "--name").ok_or_else(usage)?.to_owned(),
@@ -3128,6 +3208,12 @@ fn format_text_page(page: &ipc_contracts::proto::FinderPageResponse) -> String {
             out.push_str(&format!(" {}", skipped.detail));
         }
     }
+    if page.skipped_omitted > 0 {
+        out.push_str(&format!(
+            "\n# skip {} more sources omitted from this list",
+            page.skipped_omitted
+        ));
+    }
     if !page.continuation.is_empty() {
         out.push_str(&format!("\n# next {}", page.continuation));
     }
@@ -3221,10 +3307,17 @@ fn format_json_page(page: &ipc_contracts::proto::FinderPageResponse) -> String {
             )
         })
         .collect();
+    // Present only when the daemon bounded the list, so complete pages keep
+    // their exact shape.
+    let omitted = if page.skipped_omitted > 0 {
+        format!(",\"skipped_omitted\":{}", page.skipped_omitted)
+    } else {
+        String::new()
+    };
     format!(
         "{{\"query_text\":\"{}\",\"revision\":\"{}\",\"dirty\":{},\
          \"backend\":{{\"name\":\"{}\",\"version\":\"{}\"}},\
-         \"hits\":[{}],\"total_hits\":{},\"skipped\":[{}],\"continuation\":\"{}\"}}",
+         \"hits\":[{}],\"total_hits\":{},\"skipped\":[{}]{},\"continuation\":\"{}\"}}",
         escape_json(&page.query_text),
         escape_json(&page.revision),
         page.dirty,
@@ -3233,6 +3326,7 @@ fn format_json_page(page: &ipc_contracts::proto::FinderPageResponse) -> String {
         hits.join(","),
         page.total_hits,
         skipped.join(","),
+        omitted,
         escape_json(&page.continuation)
     )
 }
@@ -3294,6 +3388,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn widget_ambiguity_diagnostic_identifies_the_widget_operation() {
+        let message = ClientError::WidgetAmbiguous("reply lost".to_owned()).to_string();
+        assert!(message.starts_with("ambiguous widget result"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn lost_planning_reply_is_reported_as_planning_ambiguity() {
+        use ipc_contracts::proto::{planning_core_request, ApplyHumanContinuationRequest};
+
+        let (client, server) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            let mut server = ipc_control::ServerSession::new(
+                FramedTransport::new(server),
+                ipc_control::ServerConfig::g7_default(),
+            );
+            server.run_handshake().await.unwrap();
+            assert!(matches!(
+                server.next_request().await.unwrap(),
+                ipc_control::ReadyRequest::Planning(_)
+            ));
+        });
+        let client = handshake_stream_v5(client).await.unwrap();
+        let request = PlanningCoreRequest {
+            payload: Some(planning_core_request::Payload::ApplyHumanContinuation(
+                ApplyHumanContinuationRequest {
+                    request_id: "decision-1".to_owned(),
+                    context: None,
+                },
+            )),
+        };
+
+        let error = planning_session(client, request, "duplex fixture")
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.starts_with("ambiguous planning result"),
+            "{message}"
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn memory_capture_rejects_invalid_expiry_and_preserves_valid_expiry() {
+        use ipc_contracts::proto::memory_core_request::Payload;
+
+        let args = [
+            "capture",
+            "--kind",
+            "SEMANTIC",
+            "--content",
+            "content",
+            "--author",
+            "author",
+            "--confidence",
+            "5",
+            "--source",
+            "kind:ref:revision",
+        ]
+        .map(str::to_owned);
+
+        for invalid in ["abc", "-1", "18446744073709551616"] {
+            let input = [
+                args.as_slice(),
+                &["--expires".to_owned(), invalid.to_owned()],
+            ]
+            .concat();
+            assert!(parse_memory_args(&input).is_err(), "accepted {invalid:?}");
+        }
+        let missing_value = [args.as_slice(), &["--expires".to_owned()]].concat();
+        assert!(parse_memory_args(&missing_value).is_err());
+        let valid = [args.as_slice(), &["--expires".to_owned(), "123".to_owned()]].concat();
+        for (input, expected) in [(args.as_slice(), 0), (valid.as_slice(), 123)] {
+            let Some(Payload::Capture(capture)) = parse_memory_args(input).unwrap().payload else {
+                panic!("expected a capture request");
+            };
+            assert_eq!(capture.expires_at, expected);
+        }
+    }
+
+    #[test]
     fn malformed_org_plaintext_hex_is_refused_without_partial_output() {
         use ipc_contracts::proto::org_core_response;
         let response = |hex: &str| OrgCoreResponse {
@@ -3346,6 +3521,20 @@ mod tests {
             matches!(shutdown_session(client, "duplex fixture").await, Err(ClientError::Security(message)) if message.contains("user_presence_denied"))
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn archive_command_requires_both_organization_and_actor() {
+        let args = ["archive", "--org", "org-fixture", "--actor", "mem-owner"].map(str::to_owned);
+        let request = parse_org_args(&args).unwrap();
+        let Some(ipc_contracts::proto::org_core_request::Payload::ArchiveOrg(request)) =
+            request.payload
+        else {
+            panic!("archive argument did not produce an ArchiveOrg request");
+        };
+        assert_eq!(request.org_id, "org-fixture");
+        assert_eq!(request.actor_membership_id, "mem-owner");
+        assert!(parse_org_args(&args[..3]).is_err());
     }
 
     #[tokio::test]
@@ -3466,12 +3655,12 @@ mod tests {
         }
     }
 
-    fn accept_frame() -> Bytes {
+    fn accept_frame(version: u32) -> Bytes {
         Bytes::from(
             ControlResponse {
                 payload: Some(control_response::Payload::Handshake(HandshakeResponse {
                     outcome: Some(handshake_response::Outcome::Accepted(HandshakeAccepted {
-                        selected_protocol_version: 0,
+                        selected_protocol_version: version,
                         daemon_build_version: "test-daemon".to_owned(),
                         accepted_capabilities: Vec::new(),
                     })),
@@ -3714,7 +3903,10 @@ mod tests {
                 request.payload,
                 Some(control_request::Payload::Handshake(_))
             ));
-            transport.write_frame(accept_frame()).await.expect("accept");
+            transport
+                .write_frame(accept_frame(0))
+                .await
+                .expect("accept");
             // Read exactly one post-handshake frame, then go silent forever.
             let frame = transport.read_frame().await.expect("read shutdown");
             let request = ControlRequest::decode(&frame[..]).expect("decode");
@@ -3736,6 +3928,142 @@ mod tests {
         let (frames_seen, replayed) = server_task.await.expect("join");
         assert_eq!(frames_seen, 1, "exactly one ShutdownRequest may be sent");
         assert!(!replayed, "ShutdownRequest must not be replayed");
+    }
+
+    #[tokio::test]
+    async fn confirmation_requests_wait_for_the_daemon_after_five_seconds() {
+        use ipc_contracts::proto::{
+            routine_core_response::Payload as RoutineReply,
+            widget_core_response::Payload as WidgetReply, RoutineRecordResponse,
+            RoutineRunResponse, WidgetDraftStatus,
+        };
+
+        let authorize = parse_routine_args(
+            &["authorize", "routine-1", "--authorizer", "operator"].map(str::to_owned),
+        )
+        .unwrap();
+        let run = parse_routine_args(&["run", "routine-1"].map(str::to_owned)).unwrap();
+        let (start, _) =
+            parse_widget_args(&["start", "repository stars"].map(str::to_owned)).unwrap();
+        let authorized = RoutineCoreResponse {
+            payload: Some(RoutineReply::Record(RoutineRecordResponse {
+                routine_id: "routine-1".to_owned(),
+                ..Default::default()
+            })),
+        };
+        let ran = RoutineCoreResponse {
+            payload: Some(RoutineReply::Run(RoutineRunResponse {
+                run_id: "run-confirmed".to_owned(),
+                ..Default::default()
+            })),
+        };
+        let started = WidgetCoreResponse {
+            payload: Some(WidgetReply::Status(WidgetDraftStatus {
+                job_id: "draft-confirmed".to_owned(),
+                ..Default::default()
+            })),
+        };
+
+        let routine_exchange = |request: RoutineCoreRequest, reply: RoutineCoreResponse| async move {
+            let sandbox = Sandbox::new("slow-routine");
+            let peer = slow_confirmation_peer(
+                &sandbox.endpoint,
+                ipc_contracts::IPC_PROTOCOL_VERSION_V10,
+                control_request::Payload::RoutineCore(request.clone()),
+                control_response::Payload::RoutineCore(reply.clone()),
+            );
+            let response =
+                routine_request(&sandbox.endpoint, || panic!("peer is listening"), request)
+                    .await
+                    .unwrap();
+            peer.await.unwrap().unwrap();
+            assert_eq!(response, reply);
+        };
+        let widget_exchange = async {
+            let sandbox = Sandbox::new("slow-widget");
+            let peer = slow_confirmation_peer(
+                &sandbox.endpoint,
+                ipc_contracts::IPC_PROTOCOL_VERSION_V13,
+                control_request::Payload::WidgetCore(start.clone()),
+                control_response::Payload::WidgetCore(started.clone()),
+            );
+            let response = widget_request(&sandbox.endpoint, || panic!("peer is listening"), start)
+                .await
+                .unwrap();
+            peer.await.unwrap().unwrap();
+            assert_eq!(response, started);
+        };
+
+        tokio::join!(
+            routine_exchange(authorize, authorized),
+            routine_exchange(run, ran),
+            widget_exchange
+        );
+    }
+
+    fn slow_confirmation_peer(
+        endpoint: &UnixEndpoint,
+        protocol: u32,
+        expected: control_request::Payload,
+        reply: control_response::Payload,
+    ) -> tokio::task::JoinHandle<Result<(), TransportError>> {
+        let listener = transport_bind(endpoint).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut transport = FramedTransport::new(stream);
+            let hello = transport.read_frame().await.unwrap();
+            assert!(matches!(
+                ControlRequest::decode(&hello[..]).unwrap().payload,
+                Some(control_request::Payload::Handshake(_))
+            ));
+            transport.write_frame(accept_frame(protocol)).await.unwrap();
+            let request = transport.read_frame().await.unwrap();
+            assert_eq!(
+                ControlRequest::decode(&request[..]).unwrap().payload,
+                Some(expected)
+            );
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            transport
+                .write_frame(
+                    ControlResponse {
+                        payload: Some(reply),
+                    }
+                    .encode_to_vec()
+                    .into(),
+                )
+                .await
+        })
+    }
+
+    #[test]
+    fn finder_relative_repository_path_is_resolved_against_the_cli_cwd() {
+        let expected = std::env::current_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (query, _) = parse_finder_args(&finder_args(&["query", ".", "foo"])).unwrap();
+        let (show, _) = parse_finder_args(&finder_args(&["show", ".", "ev-1"])).unwrap();
+        match (query.payload, show.payload) {
+            (
+                Some(ipc_contracts::proto::finder_core_request::Payload::Query(query)),
+                Some(ipc_contracts::proto::finder_core_request::Payload::Show(show)),
+            ) => {
+                assert_eq!(query.repository_path, expected);
+                assert_eq!(show.repository_path, expected);
+            }
+            other => panic!("unexpected payloads {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_repository_path_keeps_missing_absolute_paths_and_blank_input() {
+        assert_eq!(
+            resolve_repository_path("/definitely/not/here"),
+            "/definitely/not/here"
+        );
+        assert_eq!(resolve_repository_path(""), "");
     }
 
     fn finder_args(words: &[&str]) -> Vec<String> {
@@ -3871,6 +4199,7 @@ mod tests {
                     detail: String::new(),
                 }],
                 continuation: "rfc1.tok".to_owned(),
+                skipped_omitted: 0,
             })),
         }
     }
@@ -3884,6 +4213,27 @@ mod tests {
              src/a.rs:3-3\trf1.ev\tlet needle = 1;\n\
              # skip bin/blob binary\n\
              # next rfc1.tok"
+        );
+    }
+
+    #[test]
+    fn formats_omitted_skipped_count_in_text_and_json() {
+        let mut response = sample_page();
+        match response.payload.as_mut().unwrap() {
+            ipc_contracts::proto::finder_core_response::Payload::Page(page) => {
+                page.skipped_omitted = 41;
+            }
+            _ => unreachable!(),
+        }
+        let text = format_finder_response(&response, FinderFormat::Text).unwrap();
+        assert!(
+            text.contains("# skip 41 more sources omitted from this list\n# next rfc1.tok"),
+            "{text}"
+        );
+        let json = format_finder_response(&response, FinderFormat::Json).unwrap();
+        assert!(
+            json.contains("\"skipped_omitted\":41,\"continuation\":\"rfc1.tok\""),
+            "{json}"
         );
     }
 
@@ -3996,6 +4346,7 @@ mod tests {
                 total_hits: 1,
                 skipped: Vec::new(),
                 continuation: String::new(),
+                skipped_omitted: 0,
             })),
         };
         let json = format_finder_response(&response, FinderFormat::Json).unwrap();

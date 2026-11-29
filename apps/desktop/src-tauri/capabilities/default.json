@@ -10,6 +10,7 @@
     "allow-connection-status",
     "allow-list-projects",
     "allow-list-tasks",
+    "allow-get-task",
     "allow-list-dependencies",
     "allow-list-human-decisions",
     "allow-widget-draft-start",

@@ -14,6 +14,8 @@ use std::process::Command;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+const LOCALE_NAMES: [&str; 3] = ["LANG", "LC_ALL", "LC_CTYPE"];
+
 /// Exact provider environment prepared for one managed worktree.
 #[derive(Debug, Clone)]
 pub struct ProviderEnvironment {
@@ -32,6 +34,7 @@ pub struct ProviderEnvironment {
     /// Host `HOME`; used only by the feature-gated trusted-host supervisor.
     home: Option<OsString>,
     user: Option<OsString>,
+    locale: [Option<OsString>; LOCALE_NAMES.len()],
     #[cfg(windows)]
     user_profile: Option<OsString>,
     #[cfg(windows)]
@@ -132,6 +135,7 @@ impl ProviderEnvironment {
             path,
             home,
             user,
+            locale: LOCALE_NAMES.map(host_var),
             #[cfg(windows)]
             user_profile: host_var("USERPROFILE"),
             #[cfg(windows)]
@@ -208,9 +212,9 @@ impl ProviderEnvironment {
                 self.scratch_dir.as_os_str().to_owned(),
             ));
         }
-        for name in ["LANG", "LC_ALL", "LC_CTYPE"] {
-            if let Some(value) = non_empty_env(name) {
-                pairs.push((OsString::from(name), value));
+        for (name, value) in LOCALE_NAMES.into_iter().zip(&self.locale) {
+            if let Some(value) = value {
+                pairs.push((OsString::from(name), value.clone()));
             }
         }
 
@@ -275,10 +279,6 @@ impl ProviderEnvironment {
     pub fn isolation_support_write_roots(&self) -> Vec<PathBuf> {
         vec![self.runtime_root.clone()]
     }
-}
-
-fn non_empty_env(name: &str) -> Option<OsString> {
-    std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
 fn private_child(parent: &Path, name: &str) -> Result<PathBuf, String> {
@@ -515,6 +515,32 @@ mod tests {
             "USER" => Some(OsString::from("runlith-fixture")),
             _ => None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_locale_uses_the_explicit_host_lookup() {
+        let (root, workdir, host_home) = fake_host_with_auth_anchors("locale");
+        let base = lookup_for(&host_home);
+        let host = |name: &str| match name {
+            "LANG" => Some(OsString::from("de_DE.UTF-8")),
+            "LC_ALL" => Some(OsString::new()),
+            _ => base(name),
+        };
+        let environment =
+            ProviderEnvironment::prepare_from(&workdir, &root.join("provider"), &host).unwrap();
+        let pairs = environment.child_environment();
+        fs::remove_dir_all(root).unwrap();
+
+        let locale = |key: &str| {
+            pairs
+                .iter()
+                .find(|(name, _)| name == OsStr::new(key))
+                .map(|(_, value)| value.as_os_str())
+        };
+        assert_eq!(locale("LANG"), Some(OsStr::new("de_DE.UTF-8")));
+        assert_eq!(locale("LC_ALL"), None);
+        assert_eq!(locale("LC_CTYPE"), None);
     }
 
     /// ADR-0039 P3: the runner path gets a private HOME and CLAUDE_CONFIG_DIR

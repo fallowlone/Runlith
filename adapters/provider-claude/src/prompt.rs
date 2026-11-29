@@ -26,6 +26,10 @@ pub fn build_task_prompt(objective: &str, acceptance: &[String]) -> String {
         }
     }
     prompt.push_str("\n\nWhen finished, summarize what you did concisely.");
+    // POSIX argv cannot represent NUL in legacy task text.
+    if prompt.contains('\0') {
+        prompt = prompt.replace('\0', "\\u0000");
+    }
     if prompt.chars().count() <= MAX_PROMPT_CHARS {
         return prompt;
     }
@@ -51,6 +55,13 @@ mod tests {
         let prompt = build_task_prompt(&big, &[]);
         assert!(prompt.chars().count() <= MAX_PROMPT_CHARS + "…[truncated]".chars().count());
         assert!(prompt.ends_with("…[truncated]"));
+    }
+
+    #[test]
+    fn legacy_task_text_with_nul_has_a_visible_escape() {
+        let prompt = build_task_prompt("check prefix\0suffix", &[]);
+        assert!(prompt.contains("check prefix\\u0000suffix"));
+        assert!(!prompt.contains('\0'));
     }
 
     #[test]

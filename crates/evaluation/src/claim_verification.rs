@@ -202,28 +202,13 @@ impl EvidenceRefs {
         encoded
     }
 
-    fn decode_list(encoded: &str) -> Result<Vec<String>, EffectError> {
+    fn decode_list(mut encoded: &str) -> Result<Vec<String>, EffectError> {
         let mut refs = Vec::new();
-        let mut cursor = 0;
-        while cursor < encoded.len() {
-            let colon = encoded[cursor..]
-                .find(':')
-                .map(|offset| cursor + offset)
-                .ok_or(EffectError::Invalid(
-                    "malformed evidence reference encoding",
-                ))?;
-            let length: usize = encoded[cursor..colon]
-                .parse()
-                .map_err(|_| EffectError::Invalid("malformed evidence reference encoding"))?;
-            let start = colon + 1;
-            let end = start + length;
-            if end > encoded.len() {
-                return Err(EffectError::Invalid(
-                    "malformed evidence reference encoding",
-                ));
-            }
-            refs.push(encoded[start..end].to_owned());
-            cursor = end;
+        while !encoded.is_empty() {
+            let reference = take_length_prefixed(&mut encoded).ok_or(EffectError::Invalid(
+                "malformed evidence reference encoding",
+            ))?;
+            refs.push(reference.to_owned());
         }
         Ok(refs)
     }
@@ -255,6 +240,13 @@ impl EvidenceRefs {
             Self::decode_list(sessions)?,
         )
     }
+}
+
+fn take_length_prefixed<'a>(remaining: &mut &'a str) -> Option<&'a str> {
+    let (length, body) = remaining.split_once(':')?;
+    let (value, rest) = body.split_at_checked(length.parse().ok()?)?;
+    *remaining = rest;
+    Some(value)
 }
 
 /// The subject an agent claim binds: an opaque reference plus the
@@ -781,41 +773,24 @@ impl AdmissionReport {
 
     /// Rebuilds outcomes from the canonical encoding; malformed input
     /// fails closed.
-    pub fn decode_outcomes(encoded: &str) -> Result<Vec<CriterionOutcome>, EffectError> {
-        fn take(encoded: &str, cursor: &mut usize) -> Result<String, EffectError> {
-            if *cursor >= encoded.len() {
+    pub fn decode_outcomes(mut encoded: &str) -> Result<Vec<CriterionOutcome>, EffectError> {
+        fn take<'a>(encoded: &mut &'a str) -> Result<&'a str, EffectError> {
+            if encoded.is_empty() {
                 return Err(EffectError::Invalid("truncated admission outcome encoding"));
             }
-            let colon = encoded[*cursor..]
-                .find(':')
-                .map(|offset| *cursor + offset)
-                .ok_or(EffectError::Invalid("malformed admission outcome encoding"))?;
-            let length: usize = encoded[*cursor..colon]
-                .parse()
-                .map_err(|_| EffectError::Invalid("malformed admission outcome encoding"))?;
-            let start = colon + 1;
-            let end = start + length;
-            if end > encoded.len() {
-                return Err(EffectError::Invalid("malformed admission outcome encoding"));
-            }
-            *cursor = end;
-            Ok(encoded[start..end].to_owned())
+            take_length_prefixed(encoded)
+                .ok_or(EffectError::Invalid("malformed admission outcome encoding"))
         }
         let mut outcomes = Vec::new();
-        let mut cursor = 0;
-        while cursor < encoded.len() {
-            let criterion_id = take(encoded, &mut cursor)?;
-            let status = CriterionStatus::parse(&take(encoded, &mut cursor)?)?;
-            let reference = take(encoded, &mut cursor)?;
-            let detail = take(encoded, &mut cursor)?;
+        while !encoded.is_empty() {
+            let criterion_id = take(&mut encoded)?.to_owned();
+            let status = CriterionStatus::parse(take(&mut encoded)?)?;
+            let reference = take(&mut encoded)?;
+            let detail = take(&mut encoded)?.to_owned();
             outcomes.push(CriterionOutcome {
                 criterion_id,
                 status,
-                evidence_ref: if reference.is_empty() {
-                    None
-                } else {
-                    Some(reference)
-                },
+                evidence_ref: (!reference.is_empty()).then(|| reference.to_owned()),
                 detail,
             });
         }
@@ -900,9 +875,7 @@ fn evaluate_discharge(
         && discharge.not_valid_before.as_str() <= context.now
         && context.now < discharge.not_valid_after.as_str();
     let unconsumed = discharge.consumed_by.is_none();
-    let risk_bound = context
-        .task_risk
-        .is_none_or(|task_risk| task_risk == discharge.risk);
+    let risk_bound = context.task_risk == Some(discharge.risk.as_str());
     if discharge.criterion_id == id && bound_subject && in_window && unconsumed && risk_bound {
         return outcome(
             id,
@@ -1658,6 +1631,8 @@ mod tests {
             report.outcomes[0].evidence_ref.as_deref(),
             Some("discharge-1")
         );
+        let missing_risk = human_report(Some(&valid), Some(&fp), None, vec![], vec![]);
+        assert_eq!(missing_risk.decision, AdmissionDecision::Refuse);
 
         // INV-086: an automated VERIFIED verdict never discharges a
         // HUMAN_APPROVAL requirement.
@@ -1766,6 +1741,14 @@ mod tests {
         let decoded = AdmissionReport::decode_outcomes(&report.encode_outcomes()).unwrap();
         assert_eq!(decoded, report.outcomes);
         assert!(AdmissionReport::decode_outcomes("3:ab").is_err());
+    }
+
+    #[test]
+    fn codecs_refuse_lengths_outside_the_input_or_inside_a_character() {
+        for malformed in [format!("{}:x", usize::MAX), "1:é".to_owned()] {
+            assert!(EvidenceRefs::decode(&malformed, "", "").is_err());
+            assert!(AdmissionReport::decode_outcomes(&malformed).is_err());
+        }
     }
 
     #[test]

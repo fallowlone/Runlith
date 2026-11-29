@@ -9,8 +9,9 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 pub const MAX_TEXT_CHARS: usize = 1024;
-pub const MAX_CIPHERTEXT_BYTES: usize = 1_048_576;
 pub const MAX_PLAINTEXT_BYTES: usize = 1_048_576;
+const POLY1305_TAG_BYTES: usize = 16;
+pub const MAX_CIPHERTEXT_BYTES: usize = MAX_PLAINTEXT_BYTES + POLY1305_TAG_BYTES;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -722,7 +723,13 @@ impl UsageEntry {
     }
 }
 
+/// Milliseconds per second: `now` and `recorded_at` are Unix milliseconds,
+/// while the policy window is stored in seconds.
+const MILLIS_PER_SECOND: u64 = 1_000;
+
 /// Total measured cost for one org inside `[now - window, now]`.
+/// `now` and `UsageEntry::recorded_at` are Unix milliseconds; `window_seconds`
+/// is scaled to milliseconds before it is subtracted.
 /// Out-of-window and other-org entries never count toward quota.
 #[must_use]
 pub fn sum_cost_in_window(
@@ -731,7 +738,7 @@ pub fn sum_cost_in_window(
     now: u64,
     window_seconds: u64,
 ) -> u64 {
-    let start = now.saturating_sub(window_seconds);
+    let start = now.saturating_sub(window_seconds.saturating_mul(MILLIS_PER_SECOND));
     entries
         .iter()
         .filter(|e| &e.org_id == org_id && e.recorded_at >= start && e.recorded_at <= now)
@@ -896,9 +903,9 @@ impl SyncEnvelope {
                 "revision must equal base_revision + 1".to_owned(),
             ));
         }
-        if self.ciphertext.len() > MAX_CIPHERTEXT_BYTES {
+        if !(POLY1305_TAG_BYTES..=MAX_CIPHERTEXT_BYTES).contains(&self.ciphertext.len()) {
             return Err(OrgError::InvalidInput(
-                "ciphertext exceeds size bound".to_owned(),
+                "ciphertext is outside the size bounds".to_owned(),
             ));
         }
         if self.max_sensitivity > self.kind.max_sensitivity() {

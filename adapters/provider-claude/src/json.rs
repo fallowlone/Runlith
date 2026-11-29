@@ -24,8 +24,8 @@ pub enum Json {
     Null,
     /// JSON boolean.
     Bool(bool),
-    /// JSON number as f64 (integers round-trip exactly up to 2^53).
-    Num(f64),
+    /// Exact whole-number value, when representable.
+    Num(Option<i128>),
     /// JSON string (unescaped).
     Str(String),
     /// JSON array.
@@ -67,13 +67,7 @@ impl Json {
     #[must_use]
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Num(n) => {
-                if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 {
-                    Some(*n as u64)
-                } else {
-                    None
-                }
-            }
+            Self::Num(Some(n)) => u64::try_from(*n).ok(),
             _ => None,
         }
     }
@@ -82,14 +76,7 @@ impl Json {
     #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Self::Num(n)
-                if n.is_finite()
-                    && n.fract() == 0.0
-                    && *n >= i64::MIN as f64
-                    && *n <= i64::MAX as f64 =>
-            {
-                Some(*n as i64)
-            }
+            Self::Num(Some(n)) => i64::try_from(*n).ok(),
             _ => None,
         }
     }
@@ -291,9 +278,7 @@ impl Parser<'_> {
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| JsonError::at("invalid number encoding", start))?;
-        text.parse::<f64>()
-            .map(Json::Num)
-            .map_err(|_| JsonError::at("number out of range", start))
+        Ok(Json::Num(exact_integer(text)))
     }
 
     fn string(&mut self) -> Result<String, JsonError> {
@@ -354,12 +339,14 @@ impl Parser<'_> {
                     if self.bytes.get(self.pos) == Some(&b'\\')
                         && self.bytes.get(self.pos + 1) == Some(&b'u')
                     {
+                        let next_escape = self.pos;
                         self.pos += 2;
                         let low = self.hex4()?;
                         if (0xDC00..0xE000).contains(&low) {
                             let scalar = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
                             out.push(char::from_u32(scalar).unwrap_or('\u{FFFD}'));
                         } else {
+                            self.pos = next_escape;
                             out.push('\u{FFFD}');
                         }
                     } else {
@@ -382,11 +369,46 @@ impl Parser<'_> {
         }
         let text = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
             .map_err(|_| JsonError::at("invalid \\u escape", self.pos))?;
+        if !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(JsonError::at("invalid \\u escape", self.pos));
+        }
         let value = u32::from_str_radix(text, 16)
             .map_err(|_| JsonError::at("invalid \\u escape", self.pos))?;
         self.pos += 4;
         Ok(value)
     }
+}
+
+fn exact_integer(text: &str) -> Option<i128> {
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(magnitude) => (true, magnitude),
+        None => (false, text),
+    };
+    let (coefficient, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = coefficient.split_once('.').unwrap_or((coefficient, ""));
+    let digits = whole.bytes().chain(fraction.bytes());
+    let leading_zeroes = digits.clone().take_while(|digit| *digit == b'0').count();
+    let digit_count = whole.len() + fraction.len();
+    if leading_zeroes == digit_count {
+        return Some(0);
+    }
+    let exponent = exponent.parse::<i64>().ok()?;
+    let retained = i64::try_from(whole.len()).ok()?.checked_add(exponent)?;
+    let significant = usize::try_from(retained)
+        .ok()?
+        .checked_sub(leading_zeroes)?;
+    if !(1..=20).contains(&significant) {
+        return None;
+    }
+    let mut digits = digits.skip(leading_zeroes);
+    let mut magnitude = 0_i128;
+    for _ in 0..significant {
+        magnitude = magnitude * 10 + i128::from(digits.next().unwrap_or(b'0') - b'0');
+    }
+    if digits.any(|digit| digit != b'0') {
+        return None;
+    }
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 /// Decodes the single UTF-8 char at the start of `bytes` without
@@ -446,6 +468,7 @@ mod tests {
             "garbage",
             "{\"a\":\"unterminated}",
             "{\"a\":\"bad \\x escape\"}",
+            r#""\u+041""#,
             "{\"a\":01}",
             "{\"a\":1} trailing",
             "{\"a\":\"ctrl\x01char\"}",
@@ -458,6 +481,16 @@ mod tests {
     fn string_escapes_decode_including_surrogate_pairs() {
         let json = parse_json(r#"{"a":"x\ny\t\u0041\ud83d\ude00\ud800"}"#).unwrap();
         assert_eq!(json.get("a").and_then(|v| v.as_str()), Some("x\ny\tA😀�"));
+    }
+
+    #[test]
+    fn unpaired_high_surrogate_preserves_the_following_unicode_escape() {
+        for (input, expected) in [
+            (r#""\ud800\u0041""#, "\u{FFFD}A"),
+            (r#""\ud800\ud83d\ude00""#, "\u{FFFD}\u{1F600}"),
+        ] {
+            assert_eq!(parse_json(input).unwrap().as_str(), Some(expected));
+        }
     }
 
     #[test]
@@ -476,6 +509,29 @@ mod tests {
         assert_eq!(json.get("frac").and_then(|v| v.as_u64()), None);
         assert_eq!(json.get("exp").and_then(|v| v.as_u64()), Some(1000));
         assert_eq!(json.get("big").and_then(|v| v.as_u64()), None);
+    }
+
+    #[test]
+    fn integer_accessors_preserve_precision_and_refuse_overflow() {
+        let unsigned = |text| parse_json(text).unwrap().as_u64();
+        assert_eq!(unsigned("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(unsigned("18446744073709551616"), None);
+        assert_eq!(unsigned("9007199254740993"), Some(9_007_199_254_740_993));
+        assert_eq!(
+            unsigned("9.007199254740993e15"),
+            Some(9_007_199_254_740_993)
+        );
+        assert_eq!(unsigned("9007199254740993.1"), None);
+        assert_eq!(
+            unsigned("90071992547409930e-1"),
+            Some(9_007_199_254_740_993)
+        );
+        assert_eq!(unsigned("1e-1000"), None);
+        let signed = |text| parse_json(text).unwrap().as_i64();
+        assert_eq!(signed("9223372036854775807"), Some(i64::MAX));
+        assert_eq!(signed("9223372036854775808"), None);
+        assert_eq!(signed("-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(signed("-9223372036854775809"), None);
     }
 
     #[test]

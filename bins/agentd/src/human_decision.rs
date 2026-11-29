@@ -32,7 +32,10 @@ pub fn dispatch<C: Clock>(
             match service.list_pending() {
                 Ok(records) => success(human_decision_core_response::Payload::ListPending(
                     ListHumanDecisionsResponse {
-                        decisions: records.into_iter().map(dto).collect(),
+                        decisions: records
+                            .into_iter()
+                            .map(|record| dto(record, negotiated_version))
+                            .collect(),
                     },
                 )),
                 Err(error) => error_response(error),
@@ -46,7 +49,7 @@ pub fn dispatch<C: Clock>(
             match service.get(&id) {
                 Ok(Some(record)) => success(human_decision_core_response::Payload::Get(
                     GetHumanDecisionResponse {
-                        decision: Some(dto(record)),
+                        decision: Some(dto(record, negotiated_version)),
                     },
                 )),
                 Ok(None) => not_found(id.as_str()),
@@ -81,7 +84,7 @@ pub fn dispatch<C: Clock>(
             match service.decide(&id, continuation, LOCAL_DECIDER_PROVENANCE) {
                 Ok(record) => success(human_decision_core_response::Payload::Decide(
                     DecideHumanDecisionResponse {
-                        decision: Some(dto(record)),
+                        decision: Some(dto(record, negotiated_version)),
                     },
                 )),
                 Err(error) => error_response(error),
@@ -216,7 +219,10 @@ fn authored_field(
         NoteBody::Inline(field.text)
     };
     AuthoredField::new(body, sensitivity)
-        .map(Some)
+        .and_then(|field| {
+            field.validate()?;
+            Ok(Some(field))
+        })
         .map_err(|_| "takeover authored field is invalid")
 }
 
@@ -299,7 +305,12 @@ fn request_id(value: &str) -> Result<HumanDecisionRequestId, ()> {
     HumanDecisionRequestId::new(value.to_owned()).map_err(|_| ())
 }
 
-fn dto(record: HumanDecisionRequest) -> HumanDecisionDto {
+fn dto(record: HumanDecisionRequest, negotiated_version: u32) -> HumanDecisionDto {
+    let takeover_supported = ipc_contracts::supports_takeover_continuation(negotiated_version);
+    let continuation = |value| {
+        (takeover_supported || value != HumanContinuation::Takeover)
+            .then(|| continuation_wire(value))
+    };
     HumanDecisionDto {
         request_id: record.id.as_str().to_owned(),
         request_version: record.version,
@@ -308,8 +319,12 @@ fn dto(record: HumanDecisionRequest) -> HumanDecisionDto {
         reason: record.reason.as_str().to_owned(),
         risk: record.risk.as_str().to_owned(),
         affected_scope: record.affected_scope.roots(),
-        options: record.options.into_iter().map(continuation_wire).collect(),
-        recommendation: record.recommendation.map(continuation_wire),
+        options: record
+            .options
+            .into_iter()
+            .filter_map(continuation)
+            .collect(),
+        recommendation: record.recommendation.and_then(continuation),
         evidence: record
             .evidence
             .into_iter()
@@ -329,7 +344,7 @@ fn dto(record: HumanDecisionRequest) -> HumanDecisionDto {
         created_at_ms: record.created_at_ms,
         expires_at_ms: record.expires_at_ms,
         status: record.status.as_str().to_owned(),
-        selected: record.selected.map(continuation_wire),
+        selected: record.selected.and_then(continuation),
         decided_by: record.decided_by,
         decided_at_ms: record.decided_at_ms,
         consumed_at_ms: record.consumed_at_ms,

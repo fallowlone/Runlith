@@ -191,10 +191,7 @@ fn quota_blocks_over_limit_and_window_sum() {
         1,
     )
     .unwrap();
-    assert_eq!(
-        org::model::sum_cost_in_window(&[old], &o.id, 50_000, 1_000),
-        0
-    );
+    assert_eq!(org::model::sum_cost_in_window(&[old], &o.id, 50_000, 10), 0);
 }
 
 #[test]
@@ -285,6 +282,32 @@ fn envelope_seal_accept_roundtrip_and_all_refusals() {
 }
 
 #[test]
+fn the_maximum_plaintext_round_trips_with_its_authentication_tag() {
+    use org::model::{MAX_CIPHERTEXT_BYTES, MAX_PLAINTEXT_BYTES};
+
+    let (author, secret) = account(1, 1);
+    let plaintext = vec![b'x'; MAX_PLAINTEXT_BYTES];
+    let envelope = SyncEnvelope::seal(SealRequest {
+        id: mint_envelope_id(1_000, 1),
+        org_id: org().id,
+        author: &author,
+        author_secret: &secret,
+        org_key: &ORG_KEY,
+        nonce: [17; 24],
+        kind: EnvelopeKind::OrgProfile,
+        revision: 1,
+        base_revision: 0,
+        max_sensitivity: Sensitivity::Project,
+        plaintext: &plaintext,
+        created_at: 2_000,
+    })
+    .unwrap();
+    assert_eq!(envelope.ciphertext.len(), MAX_CIPHERTEXT_BYTES);
+    envelope.revalidate().unwrap();
+    assert_eq!(envelope.open(&ORG_KEY).unwrap(), plaintext);
+}
+
+#[test]
 fn wire_enums_roundtrip_and_unknown_refuses() {
     assert_eq!(Role::parse("OWNER").unwrap(), Role::Owner);
     assert!(Role::parse("SUPERUSER").is_err());
@@ -301,4 +324,45 @@ fn wire_enums_roundtrip_and_unknown_refuses() {
         Sensitivity::Private
     );
     assert!(Sensitivity::parse("SECRET").unwrap() > Sensitivity::Private);
+}
+
+#[test]
+fn quota_window_seconds_is_scaled_to_millisecond_timestamps() {
+    let org_id = mint_organization_id(1_700_000_000_000, 1);
+    let account_id = mint_account_id(1_700_000_000_000, 1);
+    let recorded_at: u64 = 1_700_000_000_000;
+    let entry = UsageEntry::record(
+        mint_usage_id(recorded_at, 1),
+        org_id.clone(),
+        account_id,
+        None,
+        UsageKind::Execution,
+        10,
+        900_000,
+        "k1",
+        recorded_at,
+    )
+    .unwrap();
+    let one = std::slice::from_ref(&entry);
+
+    // Ten seconds later, inside a one-hour (3600 s) window.
+    assert_eq!(
+        org::model::sum_cost_in_window(one, &org_id, recorded_at + 10_000, 3_600),
+        900_000
+    );
+    // Two minutes later, inside a one-day window.
+    assert_eq!(
+        org::model::sum_cost_in_window(one, &org_id, recorded_at + 120_000, 86_400),
+        900_000
+    );
+    // Two minutes later, outside a 60 s window.
+    assert_eq!(
+        org::model::sum_cost_in_window(one, &org_id, recorded_at + 120_000, 60),
+        0
+    );
+    // An enormous window must not overflow.
+    assert_eq!(
+        org::model::sum_cost_in_window(one, &org_id, recorded_at, u64::MAX),
+        900_000
+    );
 }

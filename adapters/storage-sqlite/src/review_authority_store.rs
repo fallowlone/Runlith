@@ -162,6 +162,33 @@ pub struct ReviewRecordState {
     pub superseded_by: Option<String>,
 }
 
+fn insert_presence_proof(
+    connection: &rusqlite::Connection,
+    nonce: &str,
+    operation: &str,
+    input_digest: &str,
+    proven_at_ms: i64,
+) -> StorageResult<()> {
+    connection
+        .execute(
+            "INSERT INTO owner_presence_proofs (nonce, operation, input_digest, proven_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![nonce, operation, input_digest, proven_at_ms],
+        )
+        .map_err(|error| crate::error::map_constraint(error, "store presence proof"))?;
+    Ok(())
+}
+
+fn bounded_review_list(values: &[String], label: &str, limit: usize) -> StorageResult<String> {
+    let encoded = encode_list(values);
+    if encoded.chars().count() > limit {
+        return Err(StorageError::ConstraintViolation(format!(
+            "encoded review {label} exceeds {limit} characters"
+        )));
+    }
+    Ok(encoded)
+}
+
 impl crate::SqliteStore {
     /// Persists one owner presence proof. The nonce is the primary key:
     /// a replayed nonce is a constraint violation, never a second
@@ -173,14 +200,13 @@ impl crate::SqliteStore {
         input_digest: &str,
         proven_at_ms: i64,
     ) -> StorageResult<()> {
-        self.connection_mut()
-            .execute(
-                "INSERT INTO owner_presence_proofs (nonce, operation, input_digest, proven_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![nonce, operation, input_digest, proven_at_ms],
-            )
-            .map_err(|error| crate::error::map_constraint(error, "store presence proof"))?;
-        Ok(())
+        insert_presence_proof(
+            self.connection(),
+            nonce,
+            operation,
+            input_digest,
+            proven_at_ms,
+        )
     }
 
     /// Appends one review-path setting revision for a task, consuming
@@ -264,21 +290,81 @@ impl crate::SqliteStore {
         Ok(profile.clone())
     }
 
-    /// Appends one review record. One SQL statement: the schema
-    /// checks the proof operation, the nonce single-use, and the
-    /// relational bindings, and links the superseded parent (if any)
-    /// inside the same statement — linear history without a
-    /// read-modify-write race.
+    /// Appends one review record with an already-persisted proof.
     pub fn record_review(&mut self, record: &ReviewRecord) -> StorageResult<ReviewRecord> {
-        let policy_revision =
-            i64::try_from(record.policy_revision()).map_err(|_| corrupt("policy revision"))?;
+        let tx = self
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::insert_review(&tx, record)?;
+        tx.commit()?;
+        Ok(record.clone())
+    }
+
+    /// Persists the proof and its review together, so a refused review
+    /// cannot leave a nonce behind.
+    pub fn record_review_with_presence(
+        &mut self,
+        record: &ReviewRecord,
+        operation: &str,
+        proven_at_ms: i64,
+    ) -> StorageResult<()> {
+        let tx = self
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        insert_presence_proof(
+            &tx,
+            record.reviewer_nonce(),
+            operation,
+            record.reviewer_input_digest(),
+            proven_at_ms,
+        )?;
+        Self::insert_review(&tx, record)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_review(
+        connection: &rusqlite::Connection,
+        record: &ReviewRecord,
+    ) -> StorageResult<()> {
         let profile_revision =
             i64::try_from(record.profile_revision()).map_err(|_| corrupt("profile revision"))?;
         let setting_revision =
             i64::try_from(record.setting_revision()).map_err(|_| corrupt("setting revision"))?;
+        if let Some(parent) = record.supersedes() {
+            let bound: bool = connection.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM review_records WHERE record_id = ?1
+                     AND record_id <> ?2 AND task_id = ?3 AND profile_id = ?4
+                     AND profile_revision = ?5 AND setting_revision = ?6
+                     AND invalidated_at_ms IS NULL AND superseded_by IS NULL
+                 )",
+                params![
+                    parent,
+                    record.record_id(),
+                    record.task_id(),
+                    record.profile_id(),
+                    profile_revision,
+                    setting_revision
+                ],
+                |row| row.get(0),
+            )?;
+            if !bound {
+                return Err(StorageError::ConstraintViolation(
+                    "superseded review must be live and bound to the same task, profile and setting".to_owned(),
+                ));
+            }
+        }
+        let policy_revision =
+            i64::try_from(record.policy_revision()).map_err(|_| corrupt("policy revision"))?;
         let captured_at_ms =
             i64::try_from(record.captured_at_ms()).map_err(|_| corrupt("capture timestamp"))?;
-        self.connection_mut()
+        let changed_inputs =
+            bounded_review_list(record.changed_inputs(), "changed inputs", 65_536)?;
+        let affected_checks =
+            bounded_review_list(record.affected_checks(), "affected checks", 65_536)?;
+        let evidence = bounded_review_list(record.evidence_refs(), "evidence refs", 32_768)?;
+        connection
             .execute(
                 "INSERT INTO review_records
                  (record_id, task_id, requirement_revision, base_manifest, candidate_manifest,
@@ -295,8 +381,8 @@ impl crate::SqliteStore {
                     record.requirement_revision(),
                     record.base_manifest(),
                     record.candidate_manifest(),
-                    encode_list(record.changed_inputs()),
-                    encode_list(record.affected_checks()),
+                    changed_inputs,
+                    affected_checks,
                     policy_revision,
                     record.policy_fingerprint(),
                     record.profile_id(),
@@ -311,14 +397,14 @@ impl crate::SqliteStore {
                     record.implementer_attempt_id(),
                     record.implementer_admission_ref(),
                     record.rationale(),
-                    encode_list(record.evidence_refs()),
+                    evidence,
                     captured_at_ms,
                     record.supersedes(),
                     record.fingerprint(),
                 ],
             )
             .map_err(|error| crate::error::map_constraint(error, "store review record"))?;
-        Ok(record.clone())
+        Ok(())
     }
 
     /// Reads one review record by id, rebuilding through the validated
@@ -468,8 +554,8 @@ impl crate::SqliteStore {
     }
 
     /// Marks one review record invalidated. The transition is sticky:
-    /// a second invalidation with different values refuses; an
-    /// identical retry is a harmless no-op.
+    /// a second invalidation with a different reason refuses. A retry with
+    /// the original reason preserves the first timestamp.
     pub fn invalidate_review_record(
         &mut self,
         record_id: &str,
@@ -480,7 +566,9 @@ impl crate::SqliteStore {
             .connection_mut()
             .execute(
                 "UPDATE review_records
-                 SET invalidated_at_ms = ?1, invalidation_code = ?2
+                 SET invalidated_at_ms = CASE
+                         WHEN invalidation_code = ?2 THEN invalidated_at_ms ELSE ?1 END,
+                     invalidation_code = ?2
                  WHERE record_id = ?3",
                 params![invalidated_at_ms, invalidation_code, record_id],
             )

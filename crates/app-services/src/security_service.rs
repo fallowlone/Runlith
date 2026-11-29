@@ -123,6 +123,12 @@ impl fmt::Display for G6SecurityError {
 
 impl std::error::Error for G6SecurityError {}
 
+#[derive(Debug)]
+pub struct ProcessOperationOutcome<T, E> {
+    pub result: Result<T, E>,
+    pub audit_error: Option<G6SecurityError>,
+}
+
 impl From<ServiceError> for G6SecurityError {
     fn from(error: ServiceError) -> Self {
         Self::Service(error)
@@ -201,6 +207,7 @@ impl<C: Clock + Clone> G6SecurityService<C> {
             capabilities: audit_capabilities(request.requested().as_slice()),
         })?;
 
+        let approval_expires_at_ms = approval_expires_at_ms.min(i64::MAX as u64);
         let decision = match PolicyEngine::evaluate(request, parent, policy, approval_expires_at_ms)
         {
             Ok(decision) => decision,
@@ -329,7 +336,7 @@ impl<C: Clock + Clone> G6SecurityService<C> {
         effective: &EffectiveCapabilities,
         spec: &ProcessSecuritySpec,
         invoke: impl FnOnce() -> Result<T, E>,
-    ) -> Result<Result<T, E>, G6SecurityError> {
+    ) -> Result<ProcessOperationOutcome<T, E>, G6SecurityError> {
         let backend_identity = backend.identity();
         let effective_audit = audit_capabilities(effective.as_slice());
         let guarded = runner::enforce_process_operation(
@@ -339,7 +346,7 @@ impl<C: Clock + Clone> G6SecurityService<C> {
             spec.executable.clone(),
             spec.requirements,
             spec.environment.clone(),
-            |_plan| -> Result<Result<T, E>, G6SecurityError> {
+            |_plan| -> Result<ProcessOperationOutcome<T, E>, G6SecurityError> {
                 self.append(NewSecurityAuditRecord {
                     event: SecurityAuditEvent::IsolationEnforcement,
                     author: SecurityAuditAuthor::Runner,
@@ -368,17 +375,22 @@ impl<C: Clock + Clone> G6SecurityService<C> {
                     self.clock.now_millis(),
                 ))?;
                 let result = invoke();
-                self.append(provider_record(
-                    operation,
-                    &spec.provider,
-                    if result.is_ok() {
-                        SecurityAuditOutcome::Succeeded
-                    } else {
-                        SecurityAuditOutcome::Failed
-                    },
-                    self.clock.now_millis(),
-                ))?;
-                Ok(result)
+                let audit_error = self
+                    .append(provider_record(
+                        operation,
+                        &spec.provider,
+                        if result.is_ok() {
+                            SecurityAuditOutcome::Succeeded
+                        } else {
+                            SecurityAuditOutcome::Failed
+                        },
+                        self.clock.now_millis(),
+                    ))
+                    .err();
+                Ok(ProcessOperationOutcome {
+                    result,
+                    audit_error,
+                })
             },
         );
         match guarded {

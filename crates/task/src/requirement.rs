@@ -16,7 +16,7 @@
 //! on the planning contract.
 
 use crate::error::{DomainError, DomainResult};
-use crate::task::MAX_TASK_METADATA_ITEM_LEN;
+use crate::task::{is_unsafe_text_char, MAX_TASK_METADATA_ITEM_LEN};
 
 /// Closed requirement-kind registry, v1 (ADR-0030 §3). Unknown kinds fail
 /// closed at every boundary; the registry grows only by ADR amendment.
@@ -154,6 +154,22 @@ impl RequirementParam {
     /// Creates a validated parameter: both parts non-blank, bounded, free of
     /// control characters.
     pub fn new(key: impl Into<String>, value: impl Into<String>) -> DomainResult<Self> {
+        let param = Self::restore(key, value)?;
+        if param
+            .key
+            .chars()
+            .chain(param.value.chars())
+            .any(is_unsafe_text_char)
+        {
+            return Err(DomainError::input(
+                "evidence parameters must not contain line separators or direction marks",
+            ));
+        }
+        Ok(param)
+    }
+
+    /// Decodes previously persisted values using their original validation.
+    pub fn restore(key: impl Into<String>, value: impl Into<String>) -> DomainResult<Self> {
         let key = bounded_param("evidence parameter key", key.into())?;
         let value = bounded_param("evidence parameter value", value.into())?;
         Ok(Self { key, value })
@@ -404,6 +420,14 @@ mod tests {
 
         assert!(RequirementParam::new("  ", "v").is_err());
         assert!(RequirementParam::new("k", "line\nbreak").is_err());
+        assert!(RequirementParam::new("k\u{200e}ey", "value").is_err());
+        assert!(RequirementParam::new("key", "line\u{2028}break").is_err());
+        assert_eq!(
+            RequirementParam::restore("key", "line\u{2028}break")
+                .unwrap()
+                .value(),
+            "line\u{2028}break"
+        );
     }
 
     #[test]

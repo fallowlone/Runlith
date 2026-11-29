@@ -173,7 +173,7 @@ impl<C: crate::Clock, P: EffectCapturePort, G: GitPort> ObservedEffectService<C,
         let lease = self
             .store
             .get_workspace_for_execution(execution_id)
-            .map_err(|error| ObservedEffectServiceError::Lineage(error.to_string()))?
+            .map_err(ObservedEffectServiceError::Workspace)?
             .ok_or_else(|| {
                 ObservedEffectServiceError::Lineage(
                     "workspace-scoped capture has no execution-owned workspace".to_owned(),
@@ -202,7 +202,7 @@ impl<C: crate::Clock, P: EffectCapturePort, G: GitPort> ObservedEffectService<C,
             Some(
                 self.store
                     .get_trusted_anchor(lease.id())
-                    .map_err(|error| ObservedEffectServiceError::Lineage(error.to_string()))?
+                    .map_err(ObservedEffectServiceError::Workspace)?
                     .ok_or_else(|| {
                         ObservedEffectServiceError::Lineage(
                             "git-state capture has no trusted repository anchor".to_owned(),
@@ -348,12 +348,34 @@ pub enum ObservedEffectServiceError {
     Capture(evaluation::EffectError),
     Effect(evaluation::EffectError),
     Storage(storage_sqlite::StorageError),
+    Workspace(workspace::WorkspaceFailure),
     Lineage(String),
 }
 
 impl std::fmt::Display for ObservedEffectServiceError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "observed effect capture failed")
+        match self {
+            Self::Capture(error) => write!(formatter, "observed effect capture failed: {error}"),
+            Self::Effect(error) => write!(formatter, "observed effect validation failed: {error}"),
+            Self::Storage(error) => write!(formatter, "observed effect storage failed: {error}"),
+            Self::Workspace(error) => write!(
+                formatter,
+                "observed effect workspace lookup failed: {error}"
+            ),
+            Self::Lineage(detail) => {
+                write!(formatter, "observed effect lineage rejected: {detail}")
+            }
+        }
     }
 }
-impl std::error::Error for ObservedEffectServiceError {}
+
+impl std::error::Error for ObservedEffectServiceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Capture(error) | Self::Effect(error) => Some(error),
+            Self::Storage(error) => Some(error),
+            Self::Workspace(error) => Some(error),
+            Self::Lineage(_) => None,
+        }
+    }
+}

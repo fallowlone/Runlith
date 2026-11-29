@@ -126,6 +126,32 @@ pub fn remove_worktree(
             )),
         });
     }
+    let ignored = run_git(
+        executable,
+        &target_abs,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "-z",
+        ],
+    )?;
+    if !ignored.status.success() {
+        return Err(backend_failure(
+            "git-cli: cannot determine whether ignored files exist",
+        ));
+    }
+    if !ignored.stdout.is_empty() {
+        return Err(WorkspaceFailure::WorktreeDirty {
+            detail: bounded_detail(format!(
+                "git-cli: worktree holds ignored files for lease {}; refusing removal",
+                lease.id()
+            )),
+        });
+    }
     // The single non-forced mutation, run from the primary checkout so the
     // removed directory is never the subprocess cwd.
     let target_arg = target_abs.clone().into_os_string();

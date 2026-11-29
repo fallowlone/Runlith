@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::framing::FramedTransport;
-use crate::platform::client_auth::{verify_endpoint_nodes, verify_peer_uid};
+use crate::platform::client_auth::{verify_endpoint_nodes, verify_peer_uid, EndpointPermissions};
 use crate::platform::peer::{peer_identity, peer_uid};
 use crate::{TransportError, TransportResult};
 
@@ -150,22 +150,26 @@ pub fn ensure_runtime_dir(dir: &Path) -> TransportResult<()> {
     match fs::symlink_metadata(dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .mode(RUNTIME_DIR_MODE)
-                .create(dir)
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::PermissionDenied => TransportError::EndpointSecurity(format!(
+            let result = fs::DirBuilder::new().mode(RUNTIME_DIR_MODE).create(dir);
+            match result {
+                Ok(()) => {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(RUNTIME_DIR_MODE))?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    return Err(TransportError::EndpointSecurity(format!(
                         "cannot create runtime directory {}: permission denied",
                         dir.display()
-                    )),
-                    io::ErrorKind::NotFound => TransportError::InvalidEndpoint(format!(
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(TransportError::InvalidEndpoint(format!(
                         "runtime parent for {} does not exist",
                         dir.display()
-                    )),
-                    _ => TransportError::Io(error),
-                })?;
-            // Harden against umask: enforce 0700 explicitly, then re-validate.
-            fs::set_permissions(dir, fs::Permissions::from_mode(RUNTIME_DIR_MODE))?;
+                    )));
+                }
+                Err(error) => return Err(TransportError::Io(error)),
+            }
             validate_runtime_dir(dir)
         }
         Err(error) => Err(TransportError::Io(error)),
@@ -378,11 +382,22 @@ pub fn bind_server(endpoint: &UnixEndpoint) -> TransportResult<UnixListener> {
     Ok(listener)
 }
 
-/// Connects a local client stream. No TCP, no retries, no spawn: lifecycle
-/// belongs to TASK-0020.
 pub async fn connect(endpoint: &UnixEndpoint) -> TransportResult<UnixStream> {
     let uid = current_uid();
-    verify_endpoint_nodes(&endpoint.runtime_dir, &endpoint.socket_path, uid)?;
+    let mut attempts = 0;
+    while matches!(
+        verify_endpoint_nodes(&endpoint.runtime_dir, &endpoint.socket_path, uid)?,
+        EndpointPermissions::NeedsSocketProtection
+    ) {
+        if attempts == 5 {
+            return Err(TransportError::EndpointSecurity(format!(
+                "endpoint {} must not be accessible by group/other",
+                endpoint.socket_path.display()
+            )));
+        }
+        attempts += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let stream = UnixStream::connect(&endpoint.socket_path)
         .await
         .map_err(|error| match error.kind() {
@@ -496,6 +511,29 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn concurrent_runtime_directory_creation_is_idempotent() {
+        use std::sync::Barrier;
+        let sandbox = Sandbox::new("dir-race");
+        for round in 0..32 {
+            let dir = sandbox.root.join(format!("runtime-{round}"));
+            let barrier = Barrier::new(8);
+            std::thread::scope(|scope| {
+                let threads = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            ensure_runtime_dir(&dir)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                for thread in threads {
+                    thread.join().unwrap().unwrap();
+                }
+            });
+        }
+    }
 
     #[test]
     fn runtime_log_admission_refuses_symlinks_and_hardlinks_without_writing_the_target() {

@@ -11,11 +11,10 @@
 //! Credentials are not read, persisted, logged, forwarded, or repaired (§7).
 
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::bounded_detail;
-use crate::detect::find_on_path;
+use crate::detect::{capture_probe, find_on_path, probe_command};
 use crate::json::parse_json;
 
 /// Timeout for the auth-state probe: the CLI answers from local state, so
@@ -91,6 +90,13 @@ impl Authentication {
 /// observed a signed-out identity it never asked.
 #[must_use]
 pub fn probe_authentication(executable: &OsStr) -> Authentication {
+    probe_authentication_with_cancel(executable, None)
+}
+
+pub fn probe_authentication_with_cancel(
+    executable: &OsStr,
+    cancel: Option<&crate::CancelFlag>,
+) -> Authentication {
     let Some(resolved) = find_on_path(executable) else {
         return Authentication {
             state: AuthenticationState::Unknown,
@@ -100,8 +106,8 @@ pub fn probe_authentication(executable: &OsStr) -> Authentication {
             )),
         };
     };
-    match probe(&resolved.into_os_string()) {
-        Ok(raw) => classify(&raw),
+    match probe(&resolved.into_os_string(), cancel) {
+        Ok(observed) => observed,
         Err(detail) => Authentication {
             state: AuthenticationState::Unknown,
             detail,
@@ -136,8 +142,11 @@ fn classify(raw: &str) -> Authentication {
 }
 
 /// Bounded, non-interactive capture of the probe's stdout.
-fn probe(executable: &OsString) -> Result<String, String> {
-    let mut command = crate::detect::probe_command(executable, PROBE_ARGV[0]);
+fn probe(
+    executable: &OsString,
+    cancel: Option<&crate::CancelFlag>,
+) -> Result<Authentication, String> {
+    let mut command = probe_command(executable, PROBE_ARGV[0]);
     command.arg(PROBE_ARGV[1]);
     for name in [
         "HOME",
@@ -151,56 +160,15 @@ fn probe(executable: &OsString) -> Result<String, String> {
             command.env(name, value);
         }
     }
-    let mut child = command
-        .spawn()
-        .map_err(|error| bounded_detail(format!("claude auth probe failed to spawn: {error}")))?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(bounded_detail(
-                        "claude auth probe exited non-zero; state not established".to_owned(),
-                    ));
-                }
-                let stdout = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| bounded_detail("claude auth probe has no stdout".to_owned()))?;
-                let mut buf = Vec::new();
-                stdout
-                    .take((PROBE_MAX_BYTES + 1) as u64)
-                    .read_to_end(&mut buf)
-                    .map_err(|error| {
-                        bounded_detail(format!("claude auth probe output unreadable: {error}"))
-                    })?;
-                let _ = child.wait();
-                if buf.len() > PROBE_MAX_BYTES {
-                    return Err(bounded_detail(
-                        "claude auth probe output exceeded bound".to_owned(),
-                    ));
-                }
-                return Ok(String::from_utf8_lossy(&buf).trim().to_owned());
-            }
-            Ok(None) => {
-                if start.elapsed() > PROBE_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(bounded_detail(
-                        "claude auth probe timed out; state not established".to_owned(),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(bounded_detail(format!(
-                    "claude auth probe could not be awaited: {error}"
-                )));
-            }
-        }
+    let (status, output) = capture_probe(&mut command, PROBE_TIMEOUT, PROBE_MAX_BYTES, cancel)
+        .map_err(|error| bounded_detail(format!("claude auth probe failed: {error}")))?;
+    let observed = classify(String::from_utf8_lossy(&output).trim());
+    if status.success()
+        || (status.code() == Some(1) && observed.state == AuthenticationState::Unauthenticated)
+    {
+        return Ok(observed);
     }
+    Err("claude auth probe exited non-zero; state not established".to_owned())
 }
 
 #[cfg(test)]
@@ -272,6 +240,39 @@ mod tests {
             classify("Not logged in · Please run /login").state,
             AuthenticationState::Unknown,
             "non-JSON output is unestablished, not a parsed verdict"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_json_signed_out_result_is_recognized_when_auth_status_exits_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("runlith-auth-status-exit-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let executable = root.join("claude");
+        let mut results = Vec::new();
+        for (json, exit) in [
+            (r#"{"loggedIn":false}"#, 1),
+            (r#"{"loggedIn":true}"#, 1),
+            (r#"{"loggedIn":false}"#, 2),
+        ] {
+            std::fs::write(
+                &executable,
+                format!("#!/bin/sh\nprintf '%s' '{json}'\nexit {exit}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            results.push(probe_authentication(executable.as_os_str()).state);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            results,
+            [
+                AuthenticationState::Unauthenticated,
+                AuthenticationState::Unknown,
+                AuthenticationState::Unknown,
+            ]
         );
     }
 

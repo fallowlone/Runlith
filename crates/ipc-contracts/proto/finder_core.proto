@@ -97,6 +97,10 @@ message FinderPageResponse {
   repeated FinderSkipped skipped = 8;
   // Blank when the page is complete.
   string continuation = 9;
+  // Skipped sources left out of `skipped` so the reply fits one IPC
+  // frame; zero when the list is complete. Repository content decides
+  // how many sources are skipped, so the daemon bounds the list.
+  uint64 skipped_omitted = 10;
 }
 
 // One reopened span: exact lines plus the binding they were read
@@ -119,7 +123,7 @@ message FinderSpanResponse {
 // Typed finder failure. Codes: "stale", "unknown_evidence",
 // "invalid_query", "invalid_continuation", "not_a_repository",
 // "revision_unresolvable", "scope_escape", "backend_failure",
-// "invalid_input", "unavailable". Stale carries both revisions;
+// "invalid_input", "unavailable", "span_too_large". Stale carries both revisions;
 // every other code carries bounded detail only.
 message FinderErrorResponse {
   string code = 1;

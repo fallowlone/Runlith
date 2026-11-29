@@ -7,6 +7,8 @@ use crate::{
 
 pub const MAX_CAPTURE_PATH: usize = 4096;
 pub const MAX_CAPTURE_SUBJECT: usize = 1024;
+/// Producer identity for advisory verification command effects.
+pub const VERIFICATION_RUNNER_REF: &str = "runlith.verification-runner.v1";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CaptureRequest {

@@ -210,15 +210,15 @@ impl SqliteStore {
             StorageError::NotFound(format!("approval {request_id} does not exist"))
         })?;
         if current.state != ApprovalState::Pending {
-            return Err(StorageError::ConstraintViolation(format!(
-                "approval {request_id} is already {}",
-                current.state.as_str()
-            )));
+            return Err(StorageError::ApprovalAlreadyDecided {
+                request_id: request_id.to_owned(),
+                state: current.state.as_str().to_owned(),
+            });
         }
         if now_ms > current.expires_at_ms {
-            return Err(StorageError::ConstraintViolation(format!(
-                "approval {request_id} is expired"
-            )));
+            return Err(StorageError::ApprovalExpired {
+                request_id: request_id.to_owned(),
+            });
         }
         let changed = transaction.execute(
             "UPDATE approvals

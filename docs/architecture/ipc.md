@@ -464,6 +464,12 @@ Responses carry `next_after_id`: empty means finished; otherwise the client
 passes the last returned ID into its next request. Each page is a separate
 read, so concurrent changes can require restarting the list.
 
+Creation bounds what a page row can hold: a Task objective is limited to
+900,000 bytes and a Project name to 4,096 bytes, so every accepted row fits a
+page and a create reply. A row stored before those limits that still exceeds
+a page is returned alone with its objective clipped and a truncation marker,
+so the cursor always advances past it.
+
 Omitted page fields preserve the legacy single-response list. A legacy list
 that exceeds one frame returns a typed error requesting pagination; it never
 silently returns a prefix. The CLI and native desktop client collect every
@@ -548,7 +554,9 @@ express):
   and recoverable, never silently successful. Refusals are typed
   (`NOT_FOUND` for a missing execution, `INVALID_TRANSITION` outside
   the pre-attempt posture — including executions that already record
-  attempts, whose recovery stays G11 work — `INVALID_ARGUMENT` for
+  attempts, which the startup sweep concludes as interrupted and which
+  an operator continues through the task lifecycle, not through
+  `resume` — `INVALID_ARGUMENT` for
   unusable workspace inputs, `CONFLICT` when this daemon already has a
   live owner for the execution — the loser spawns nothing and disturbs
   no registry entry, TASK-0056) with no mutation. For TASK-0057's
@@ -614,6 +622,9 @@ lifecycle; `agentd` ticks due AUTHORIZED routines once per second with
 no client connected, and restart reconciliation marks leftover RUNNING
 runs INTERRUPTED instead of re-executing them.
 
+`agentctl` waits up to 45 seconds for `authorize` and `run`, including
+up to 30 seconds for the daemon's OS confirmation.
+
 ## 19. G12 protocol v11: remote worker IPC (implemented)
 
 Protocol version 11 adds the bounded `worker_core` envelope
@@ -646,10 +657,11 @@ Protocol version 13 adds the bounded `widget_core` envelope
 (`widget_core = 16`, TASK-0230). Verbs: `start`, `status`, `cancel`.
 Sessions below V13 receive a typed `UnsupportedProtocol` refusal.
 
-A control channel handles one request at a time and the desktop host waits
-5 s for a response, while a provider call can take a minute. Drafting is
-therefore a job: `start` returns at once with a `job_id`, the provider runs
-on its own thread, and the client polls `status`. Other connections are
+A control channel handles one request at a time. For `start`, the desktop
+host and `agentctl` wait up to 45 seconds, including up to 30 seconds for
+the daemon's OS confirmation. After confirmation, `start` returns a
+`job_id`, the provider runs on its own thread, and the client polls `status`.
+`status` and `cancel` have a 5-second response budget. Other connections are
 served meanwhile, so `connection_status` stays responsive during a draft
 (`bins/agentctl/tests/widget_control.rs`). At most one draft runs at a time;
 jobs live in memory only and do not survive a daemon restart. `cancel` reaches

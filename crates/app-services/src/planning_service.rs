@@ -416,51 +416,15 @@ impl<C: Clock> PlanningService<C> {
         &self,
         branch: &PlanBranchId,
     ) -> Result<Option<AcceptedPlanRevision>, PlanningServiceError> {
-        let Some(head) = self.store.get_plan_head(branch)?.filter(|head| *head > 0) else {
+        let Some(snapshot) = self.store.read_current_plan(branch)? else {
             return Ok(None);
         };
-        let corrupt = |what: &str| {
-            PlanningServiceError::Storage(StorageError::Corrupt(format!(
-                "plan branch {} head {head} has no {what}",
-                branch.as_str()
-            )))
-        };
-        let revision = self
-            .store
-            .get_plan_revision(branch, head)?
-            .ok_or_else(|| corrupt("revision"))?;
-        let graph = self
-            .store
-            .get_plan_graph(branch, head)?
-            .ok_or_else(|| corrupt("graph snapshot"))?;
-        let planning_cost_receipt = self
-            .store
-            .get_plan_cost_receipt(&revision.proposed_by.planning_cost_receipt_ref)?
-            .ok_or_else(|| corrupt("resolvable planning cost receipt"))?;
-        let lineage = self.store.get_plan_lineage(branch)?;
-        let binding = lineage
-            .last()
-            .ok_or_else(|| corrupt("planning input/run lineage"))?;
-        if binding.revision_seq != head {
-            return Err(corrupt("head planning input/run lineage"));
-        }
-        if !self
-            .store
-            .revision_has_current_planning_input(branch, head)?
-        {
-            return Err(PlanningServiceError::Storage(
-                StorageError::PlanningInputStale {
-                    branch: branch.as_str().to_owned(),
-                    expected_fingerprint: binding.planning_input_fingerprint.clone(),
-                },
-            ));
-        }
         Ok(Some(AcceptedPlanRevision {
-            revision,
-            graph,
-            planning_cost_receipt,
-            planning_input_snapshot_id: binding.planning_input_snapshot_id.clone(),
-            planning_input_fingerprint: binding.planning_input_fingerprint.clone(),
+            revision: snapshot.revision,
+            graph: snapshot.graph,
+            planning_cost_receipt: snapshot.planning_cost_receipt,
+            planning_input_snapshot_id: snapshot.lineage.planning_input_snapshot_id,
+            planning_input_fingerprint: snapshot.lineage.planning_input_fingerprint,
         }))
     }
 

@@ -44,17 +44,19 @@ export function Block({ block, data, index }: { block: BuiltinBlock; data: Block
             <span className="spacer" />
             {tasks.status === "ok" && <SourceChip source={tasks.source} />}
           </div>
-          <p className="body-6 muted">
-            {tasks.status === "loading" ? "Читаем задачи из agentd." : `${counts[0]} готовы к запуску, ${counts[1]} в работе, ${counts[2]} ждут.`}
-          </p>
-          <span className="spacer" />
-          <div className="row" style={{ alignItems: "baseline", gap: 12 }}>
-            <span className="big-num">{tasks.status === "ok" ? all.length : "—"}</span>
-            <span className="body-6 muted">задач, закрыто {counts[3]}</span>
-          </div>
-          <div className="meter" role="img" aria-label={`${counts[3]} из ${all.length} задач закрыты`}>
-            <span style={{ width: `${closedShare}%`, background: "var(--done)" }} />
-          </div>
+          {tasks.status === "ok" ? (
+            <>
+              <p className="body-6 muted">{counts[0]} готовы к запуску, {counts[1]} в работе, {counts[2]} ждут.</p>
+              <span className="spacer" />
+              <div className="row" style={{ alignItems: "baseline", gap: 12 }}>
+                <span className="big-num">{all.length}</span>
+                <span className="body-6 muted">задач, закрыто {counts[3]}</span>
+              </div>
+              <div className="meter" role="img" aria-label={`${counts[3]} из ${all.length} задач закрыты`}>
+                <span style={{ width: `${closedShare}%`, background: "var(--done)" }} />
+              </div>
+            </>
+          ) : <TaskCountsStatus loading={tasks.status === "loading"} />}
         </section>
       );
     }
@@ -62,20 +64,22 @@ export function Block({ block, data, index }: { block: BuiltinBlock; data: Block
       return (
         <section className="card reveal" aria-labelledby="st-title" style={order}>
           <div className="card-head"><h2 id="st-title" className="title-4">Состояния задач</h2></div>
-          <div className="stack" style={{ gap: 12 }}>
-            {GROUPS.map((group, position) => (
-              <div key={group} className="row" style={{ gap: 12 }}>
-                <span className="state" style={{ width: 104 }}>
-                  <span className={`g ${GROUP_GLYPH[group]}`} aria-hidden="true" />
-                  {GROUP_LABELS[group]}
-                </span>
-                <span className="meter" style={{ flex: 1 }} aria-hidden="true">
-                  <span style={{ width: `${all.length ? (counts[position] / all.length) * 100 : 0}%`, background: group === "closed" ? "var(--done)" : "var(--accent-text)" }} />
-                </span>
-                <span className="mono tnum" style={{ width: 32, textAlign: "right" }}>{counts[position]}</span>
-              </div>
-            ))}
-          </div>
+          {tasks.status !== "ok" ? <TaskCountsStatus loading={tasks.status === "loading"} /> : (
+            <div className="stack" style={{ gap: 12 }}>
+              {GROUPS.map((group, position) => (
+                <div key={group} className="row" style={{ gap: 12 }}>
+                  <span className="state" style={{ width: 104 }}>
+                    <span className={`g ${GROUP_GLYPH[group]}`} aria-hidden="true" />
+                    {GROUP_LABELS[group]}
+                  </span>
+                  <span className="meter" style={{ flex: 1 }} aria-hidden="true">
+                    <span style={{ width: `${all.length ? (counts[position] / all.length) * 100 : 0}%`, background: group === "closed" ? "var(--done)" : "var(--accent-text)" }} />
+                  </span>
+                  <span className="mono tnum" style={{ width: 32, textAlign: "right" }}>{counts[position]}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       );
     case "graph":
@@ -134,6 +138,7 @@ export function Block({ block, data, index }: { block: BuiltinBlock; data: Block
             <a className="caption-4 accent" href="#" onClick={(event) => { event.preventDefault(); navigate({ name: "attention" }); }}>Все</a>
           </div>
           {decisions.status === "ok" && pending.length === 0 && <p className="caption-5 muted" style={{ padding: "0 12px 8px" }}>Запросов на решение нет.</p>}
+          {decisions.status === "loading" && <p className="caption-5 muted" role="status" style={{ padding: "0 12px 8px" }}>Загружаем запросы на решение.</p>}
           {decisions.status === "error" && <p className="caption-5 muted" style={{ padding: "0 12px 8px" }}>Очередь недоступна: {decisions.error.message}</p>}
           {pending.slice(0, 3).map((decision) => (
             <a key={decision.requestId} className="tr" href="#" style={{ gridTemplateColumns: "12px minmax(0,1fr)", gap: 12, paddingBlock: 8 }}
@@ -149,4 +154,8 @@ export function Block({ block, data, index }: { block: BuiltinBlock; data: Block
       );
     }
   }
+}
+
+function TaskCountsStatus({ loading }: { loading: boolean }) {
+  return <p className="body-6 muted" role="status">{loading ? "Загружаем задачи." : "Количество задач недоступно."}</p>;
 }

@@ -262,6 +262,7 @@ fn request(
         captured_at: FIXED_STAMP.to_owned(),
         timeout: Duration::from_secs(60),
         per_stream_cap: 65536,
+        cancel: None,
     }
 }
 
@@ -450,6 +451,60 @@ fn timeout_kills_and_reports_typed() {
         "timeout must kill, not wait out the sleep"
     );
     assert_eq!(fixture.effect_count(), 1);
+}
+
+#[test]
+fn cancel_kills_the_running_command_and_reports_typed() {
+    let fixture = Fixture::new("cancel-running");
+    let script = fixture.script("sleep.sh", "#!/bin/sh\n/bin/sleep 30\nexit 0\n");
+    let (task_id, execution_id, attempt_id) = fixture.seed_lineage();
+    let backend = Arc::new(RecordingBackend::new());
+    let mut runner = runner_with(
+        &fixture,
+        Arc::clone(&backend) as Arc<dyn runner::IsolationBackend>,
+        Arc::new(move |_| Ok(script.clone())),
+    );
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut args = request(&fixture, cargo_v1(), &task_id, &execution_id, &attempt_id);
+    args.cancel = Some(app_services::CancelCheck::new({
+        let cancelled = Arc::clone(&cancelled);
+        move || cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+    let raiser = std::thread::spawn({
+        let cancelled = Arc::clone(&cancelled);
+        move || {
+            std::thread::sleep(Duration::from_millis(500));
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let started = std::time::Instant::now();
+    let error = runner.execute(args).expect_err("cancel must stop the run");
+    raiser.join().unwrap();
+    assert!(matches!(error, VerificationExecutionError::Cancelled));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "cancel must kill the command, not wait out the sleep"
+    );
+    // The command ran, so its killed exit is recorded like a timeout's.
+    assert_eq!(fixture.effect_count(), 1);
+}
+
+#[test]
+fn cancel_before_the_first_command_starts_nothing() {
+    let fixture = Fixture::new("cancel-before");
+    let script = fixture.script("never.sh", "#!/bin/sh\nexit 0\n");
+    let (task_id, execution_id, attempt_id) = fixture.seed_lineage();
+    let backend = Arc::new(RecordingBackend::new());
+    let mut runner = runner_with(
+        &fixture,
+        Arc::clone(&backend) as Arc<dyn runner::IsolationBackend>,
+        Arc::new(move |_| Ok(script.clone())),
+    );
+    let mut args = request(&fixture, cargo_v1(), &task_id, &execution_id, &attempt_id);
+    args.cancel = Some(app_services::CancelCheck::new(|| true));
+    let error = runner.execute(args).expect_err("already cancelled");
+    assert!(matches!(error, VerificationExecutionError::Cancelled));
+    assert_eq!(fixture.effect_count(), 0, "no command may have started");
 }
 
 #[test]

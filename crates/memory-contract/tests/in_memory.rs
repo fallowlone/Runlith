@@ -38,6 +38,7 @@ impl MemoryStorePort for MemStore {
             .values()
             .find(|r| r.dedup_key() == record.dedup_key())
         {
+            existing.check_recapture(record)?;
             return Ok(CaptureOutcome {
                 record: existing.clone(),
                 deduplicated: true,

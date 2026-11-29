@@ -862,8 +862,8 @@ fn task_create_get_list_round_trip() {
     let mut store = db.open();
     stored_project(&mut store, "P-1");
     let mut task = draft_task("P-1", "T-1");
-    task.mark_ready().unwrap();
     task.add_acceptance("compiles").unwrap();
+    task.mark_ready().unwrap();
     store.create_task(&task).unwrap();
     let reloaded = store.get_task(task.id()).unwrap().expect("stored task");
     assert_eq!(reloaded, task);
@@ -1248,8 +1248,8 @@ fn restart_preserves_complete_project_graph() {
         let mut store = db.open();
         stored_project(&mut store, "P-1");
         let mut design = draft_task("P-1", "DESIGN");
-        design.mark_ready().unwrap();
         design.add_acceptance("api sketched").unwrap();
+        design.mark_ready().unwrap();
         let mut build = draft_task("P-1", "BUILD");
         build.add_acceptance("compiles").unwrap();
         build.add_acceptance("tests pass").unwrap();

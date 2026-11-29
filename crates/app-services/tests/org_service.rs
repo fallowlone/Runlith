@@ -80,6 +80,65 @@ fn create_org_team_membership_and_role_flow() {
 }
 
 #[test]
+fn failed_owner_write_rolls_back_organization() {
+    let (mut service, db) = fresh();
+    let (creator, _) = account(&mut service, 7);
+    let observer = rusqlite::Connection::open(&db).unwrap();
+    observer
+        .execute_batch(
+            "CREATE TRIGGER refuse_first_owner BEFORE INSERT ON org_memberships
+         BEGIN SELECT RAISE(ABORT, 'owner write failed'); END;",
+        )
+        .unwrap();
+    assert!(service
+        .create_organization(&creator.id, "acme", 1_500)
+        .is_err());
+    let count: i64 = observer
+        .query_row("SELECT count(*) FROM organizations", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    observer
+        .execute_batch("DROP TRIGGER refuse_first_owner")
+        .unwrap();
+    let (org, owner) = service
+        .create_organization(&creator.id, "acme", 1_500)
+        .unwrap();
+    assert_eq!(service.list_memberships(&org.id).unwrap(), [owner]);
+    drop(observer);
+    drop(service);
+    std::fs::remove_file(db).unwrap();
+}
+
+#[test]
+fn only_the_owner_can_archive_and_membership_writes_refuse_afterward() {
+    let (mut service, db) = fresh();
+    let (org, owner, member, _) = org_with_member(&mut service);
+    let admin = service
+        .change_role(&owner.id, &member.id, Role::Admin)
+        .unwrap();
+    assert!(matches!(
+        service.archive_organization(&admin.id, &org.id),
+        Err(OrgError::ForbiddenRole(_))
+    ));
+    let archived = service.archive_organization(&owner.id, &org.id).unwrap();
+    assert_eq!(archived.state, org::model::OrganizationState::Archived);
+    assert_eq!(
+        service.archive_organization(&owner.id, &org.id).unwrap(),
+        archived
+    );
+    drop(service);
+    let mut restarted = OrgService::new(SqliteStore::open(&db).unwrap());
+    assert!(restarted
+        .change_role(&owner.id, &admin.id, Role::Viewer)
+        .is_err());
+    assert!(restarted.revoke_member(&owner.id, &admin.id).is_err());
+    assert_eq!(restarted.membership(&admin.id).unwrap(), admin);
+    assert_eq!(restarted.organization(&org.id).unwrap(), archived);
+    drop(restarted);
+    std::fs::remove_file(db).unwrap();
+}
+
+#[test]
 fn non_admin_and_self_escalation_refuse() {
     let (mut svc, db) = fresh();
     let (org, owner, member, _) = org_with_member(&mut svc);
@@ -242,6 +301,23 @@ fn envelope_round_trip_between_two_stores() {
     let (org, owner, member, secret) = org_with_member(&mut sender);
     let owner_account = sender.get_account(&owner.account_id).unwrap();
     let member_account = sender.get_account(&member.account_id).unwrap();
+    sender
+        .write_policy(&owner.id, &org.id, policy_req(None), 1_500)
+        .unwrap();
+    assert!(matches!(
+        sender.author_envelope(
+            &member.id,
+            EnvelopeKind::OrgProfile,
+            Sensitivity::Restricted,
+            b"restricted-profile",
+            &[5u8; 32],
+            &secret,
+            [1u8; 24],
+            2_000,
+        ),
+        Err(OrgError::SensitivityRefusal(_))
+    ));
+    assert_eq!(sender.sync_head(&org.id).unwrap(), 0);
 
     let envelope = sender
         .author_envelope(

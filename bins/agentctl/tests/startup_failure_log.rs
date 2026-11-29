@@ -3,6 +3,7 @@
 
 #![cfg(unix)]
 
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
 use agentctl::{ping, spawn_daemon, ClientError};
@@ -32,6 +33,23 @@ async fn early_exit_reports_the_daemon_failure_before_the_startup_timeout() {
     assert!(agentd.exists(), "build agentd first: {}", agentd.display());
 
     let endpoint = agentctl::resolve_production_endpoint().unwrap();
+    ipc_transport::platform::unix::ensure_runtime_dir(&endpoint.runtime_dir).unwrap();
+    let stderr_name = ipc_transport::STDERR_LOG_FILE_NAME;
+    let mut stderr =
+        ipc_transport::platform::unix::open_runtime_log(&endpoint, stderr_name, true).unwrap();
+    let history = b"previous daemon failure\n";
+    stderr.write_all(history).unwrap();
+    drop(stderr);
+    let stub = ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .map(std::path::Path::new)
+        .find(|path| path.is_file())
+        .unwrap();
+    assert!(spawn_daemon(stub).unwrap().wait().unwrap().success());
+    assert_eq!(
+        std::fs::read(endpoint.runtime_dir.join(stderr_name)).unwrap(),
+        history
+    );
     let started = std::time::Instant::now();
     let error = ping(&endpoint, || spawn_daemon(&agentd))
         .await

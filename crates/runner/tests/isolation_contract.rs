@@ -45,6 +45,28 @@ fn effective() -> EffectiveCapabilities {
     ])
 }
 
+#[test]
+fn runner_preserves_a_long_workspace_path_with_significant_whitespace() {
+    let path = std::env::temp_dir()
+        .join("a".repeat(150))
+        .join("b".repeat(150))
+        .join("source ");
+    let workspace = path.to_str().unwrap();
+    let authority = EffectiveCapabilities::new(vec![
+        file_read(workspace, "src"),
+        Capability::process("cargo").unwrap(),
+    ]);
+    let plan = IsolationPlan::compile(
+        &authority,
+        workspace,
+        scope("cargo"),
+        IsolationRequirements::trusted_host(),
+        environment(),
+    )
+    .unwrap();
+    assert_eq!(plan.workspace(), workspace);
+}
+
 #[derive(Clone)]
 struct FixedBackend {
     identity: BackendIdentity,

@@ -27,6 +27,7 @@ pub fn run() {
             agentd::connection_status,
             agentd::list_projects,
             agentd::list_tasks,
+            agentd::get_task,
             agentd::list_dependencies,
             agentd::list_human_decisions,
             agentd::widget_draft_start,

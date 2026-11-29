@@ -8,6 +8,7 @@
 use std::fmt;
 
 use policy::{Capability, EffectiveCapabilities, PolicyContractError, ScopeId};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SecretRef(ScopeId);
@@ -290,15 +291,14 @@ where
             return Err(SecretBrokerError::Unauthorized);
         }
 
-        let mut value = self
+        let value = self
             .backend
             .load(binding.secret())
+            .map(Zeroizing::new)
             .map_err(SecretBrokerError::Backend)?;
-        let result = delivery
+        delivery
             .deliver(target, &value)
-            .map_err(SecretBrokerError::Delivery);
-        value.fill(0);
-        result
+            .map_err(SecretBrokerError::Delivery)
     }
 
     pub fn into_parts(self) -> (M, B) {

@@ -95,6 +95,89 @@ fn provider(name: &str) -> ProviderRef {
     ProviderRef::new(name).unwrap()
 }
 
+#[test]
+fn journal_ids_are_distinct_across_services_at_the_same_time() {
+    let db = TestDb::new("journal-ids");
+    let task_id = seed_task(&db, "P-ids", "T-ids");
+    let mut runtime = db.runtime();
+    runtime
+        .create_execution(execution("E-ids"), task_id)
+        .unwrap();
+    let events = runtime.list_events_ordered().unwrap();
+    let ids = |get_id: fn(&JournalEvent) -> &str| {
+        events
+            .iter()
+            .map(get_id)
+            .collect::<std::collections::HashSet<_>>()
+    };
+
+    assert_eq!(events.len(), 3);
+    assert_eq!(ids(|event| &event.fact.correlation_id).len(), 3);
+    assert_eq!(ids(|event| &event.fact.causation_id).len(), 3);
+}
+
+#[test]
+fn effect_capture_reports_missing_workspace_and_storage_failure_distinctly() {
+    use app_services::{ObservedEffectService, ObservedEffectServiceError};
+    use evaluation::{CaptureRequest, CapturedObservation, EffectCapturePort, EffectError};
+
+    struct UnusedObserver;
+    impl EffectCapturePort for UnusedObserver {
+        fn backend_ref(&self) -> &'static str {
+            "unneeded"
+        }
+
+        fn capture(
+            &self,
+            _request: &CaptureRequest,
+            _execution_id: &ExecutionId,
+            _attempt_id: &AttemptId,
+        ) -> Result<CapturedObservation, EffectError> {
+            panic!("capture must stop before calling the observer")
+        }
+    }
+
+    let db = TestDb::new("diagnose-capture");
+    let task_id = seed_task(&db, "P-capture", "T-capture");
+    let (execution_id, attempt_id) = (execution("E-capture"), attempt("A-capture"));
+    let mut runtime = db.runtime();
+    runtime
+        .create_execution(execution_id.clone(), task_id)
+        .unwrap();
+    runtime
+        .create_attempt(&execution_id, attempt_id.clone(), provider("executor-a"))
+        .unwrap();
+    let store = storage_sqlite::SqliteStore::open(&db.path).unwrap();
+    let mut service = ObservedEffectService::new(
+        store,
+        FixedClock(FIXED_MILLIS),
+        UnusedObserver,
+        git_cli::GitCli::new(),
+    );
+    let request = CaptureRequest::ArtifactHash {
+        path: "/unused".to_owned(),
+        subject_ref: "artifact".to_owned(),
+    };
+    let missing = service
+        .capture(&request, execution_id.clone(), attempt_id.clone())
+        .unwrap_err();
+    assert!(matches!(missing, ObservedEffectServiceError::Lineage(_)));
+    assert!(missing.to_string().contains("no execution-owned workspace"));
+
+    let connection = rusqlite::Connection::open(&db.path).unwrap();
+    connection
+        .execute_batch("ALTER TABLE workspace_leases RENAME TO unavailable_workspace_leases")
+        .unwrap();
+    let failure = service
+        .capture(&request, execution_id, attempt_id)
+        .unwrap_err();
+    assert!(matches!(
+        failure,
+        ObservedEffectServiceError::Workspace(workspace::WorkspaceFailure::StorageFailure { .. })
+    ));
+    assert!(std::error::Error::source(&failure).is_some());
+}
+
 // -- trusted mutations ----------------------------------------------------------
 
 #[test]

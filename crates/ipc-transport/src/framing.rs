@@ -211,6 +211,16 @@ impl Decoder for ControlFrameCodec {
             Ok(None) => Ok(None),
         }
     }
+
+    fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        let frame = self.decode(src)?;
+        if frame.is_none() && self.frame_in_progress() {
+            return Err(TransportError::MalformedFrame(
+                "connection closed before a frame completed".to_owned(),
+            ));
+        }
+        Ok(frame)
+    }
 }
 
 /// A framed byte-stream with the accepted G1 frame-I/O deadline applied.
@@ -463,6 +473,21 @@ mod tests {
         match reader.read_frame().await {
             Err(TransportError::MalformedFrame(_)) => {}
             other => panic!("expected MalformedFrame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_during_a_header_or_payload_is_malformed() {
+        for partial in [b"\0\0".as_slice(), b"\0\0\0\x08ab", b"\0\0\0\x08"] {
+            let (mut peer, local) = tokio::io::duplex(64);
+            peer.write_all(partial).await.unwrap();
+            drop(peer);
+
+            let result = FramedTransport::new(local).read_frame().await;
+            assert!(
+                matches!(result, Err(TransportError::MalformedFrame(_))),
+                "{partial:?}: {result:?}"
+            );
         }
     }
 

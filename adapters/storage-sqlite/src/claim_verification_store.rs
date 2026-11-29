@@ -303,8 +303,10 @@ pub(crate) fn latest_observed_subject_fingerprint_on(
         .query_row(
             "SELECT o.subject_fingerprint FROM observed_effects o
              JOIN executions e ON e.id = o.execution_id
-             WHERE e.task_id = ?1 ORDER BY o.rowid DESC LIMIT 1",
-            params![task_id.as_str()],
+             WHERE e.task_id = ?1
+               AND NOT (o.effect_kind = 'PROCESS_EXIT' AND o.runtime_ref = ?2)
+             ORDER BY o.rowid DESC LIMIT 1",
+            params![task_id.as_str(), evaluation::VERIFICATION_RUNNER_REF],
             |row| row.get(0),
         )
         .optional()?;
@@ -526,6 +528,31 @@ impl crate::SqliteStore {
         let transaction = self
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let claim = Self::append_agent_claim_on(
+            &transaction,
+            task_id,
+            criterion_id,
+            claimed_outcome,
+            claimed_subject,
+            claimed_evidence,
+            asserted_by,
+            asserted_at,
+        )?;
+        transaction.commit()?;
+        Ok(claim)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_agent_claim_on(
+        transaction: &Connection,
+        task_id: &TaskId,
+        criterion_id: &str,
+        claimed_outcome: ClaimedOutcome,
+        claimed_subject: ClaimedSubject,
+        claimed_evidence: EvidenceRefs,
+        asserted_by: &str,
+        asserted_at: &str,
+    ) -> StorageResult<AgentClaim> {
         let task_exists: Option<String> = transaction
             .query_row(
                 "SELECT id FROM tasks WHERE id = ?1",
@@ -538,7 +565,7 @@ impl crate::SqliteStore {
                 "task {task_id} does not exist"
             )));
         }
-        let claim_id = next_id(&transaction, "agent_claims", "claim_id", "claim")?;
+        let claim_id = next_id(transaction, "agent_claims", "claim_id", "claim")?;
         let claim = AgentClaim::new(
             ClaimId::new(&claim_id).map_err(|error| corrupt(&error.to_string()))?,
             criterion_id,
@@ -571,7 +598,6 @@ impl crate::SqliteStore {
                 ],
             )
             .map_err(|error| crate::error::map_constraint(error, "store agent claim"))?;
-        transaction.commit()?;
         Ok(claim)
     }
 
@@ -601,6 +627,35 @@ impl crate::SqliteStore {
         let transaction = self
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let verification = Self::append_claim_verification_on(
+            &transaction,
+            claim_id,
+            requirement_kind,
+            subject_fingerprint,
+            requirement_revision,
+            policy_fingerprint,
+            verdict,
+            basis,
+            supersedes,
+            decided_at,
+        )?;
+        transaction.commit()?;
+        Ok(verification)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_claim_verification_on(
+        transaction: &Connection,
+        claim_id: &ClaimId,
+        requirement_kind: RequirementKind,
+        subject_fingerprint: SubjectFingerprint,
+        requirement_revision: String,
+        policy_fingerprint: Option<String>,
+        verdict: ClaimVerdict,
+        basis: EvidenceRefs,
+        supersedes: Option<VerificationId>,
+        decided_at: &str,
+    ) -> StorageResult<ClaimVerification> {
         let claim_exists: Option<String> = transaction
             .query_row(
                 "SELECT claim_id FROM agent_claims WHERE claim_id = ?1",
@@ -614,7 +669,7 @@ impl crate::SqliteStore {
             )));
         }
         let verification_id = next_id(
-            &transaction,
+            transaction,
             "claim_verifications",
             "verification_id",
             "verification",
@@ -677,8 +732,83 @@ impl crate::SqliteStore {
                 )));
             }
         }
-        transaction.commit()?;
         Ok(verification)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_verified_candidate_claim(
+        &mut self,
+        task_id: &TaskId,
+        criterion_id: &str,
+        requirement_kind: RequirementKind,
+        subject_fingerprint: SubjectFingerprint,
+        requirement_revision: String,
+        policy_fingerprint: Option<String>,
+        basis: EvidenceRefs,
+        asserted_by: &str,
+        now: &str,
+    ) -> StorageResult<Option<ClaimVerification>> {
+        if asserted_by.trim().is_empty() || asserted_by == evaluation::TRUSTED_VERIFIER_IDENTITY {
+            return Err(StorageError::ConstraintViolation(
+                "candidate asserter must be distinct from the verifier".to_owned(),
+            ));
+        }
+        if requirement_kind == RequirementKind::HumanApproval {
+            return Err(StorageError::ConstraintViolation(
+                "candidate verdict cannot satisfy human approval".to_owned(),
+            ));
+        }
+        let transaction = self
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let already_verified: bool = transaction.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM claim_verifications v
+                JOIN agent_claims c ON c.claim_id = v.claim_id
+                WHERE c.task_id = ?1 AND c.criterion_id = ?2 AND v.requirement_kind = ?3
+                  AND v.subject_fingerprint = ?4 AND v.requirement_revision = ?5
+                  AND v.verdict = ?6 AND v.superseded_by IS NULL AND c.asserted_by <> v.verifier
+             )",
+            params![
+                task_id.as_str(),
+                criterion_id,
+                requirement_kind.as_str(),
+                subject_fingerprint.as_str(),
+                requirement_revision,
+                ClaimVerdict::Verified.as_str()
+            ],
+            |row| row.get(0),
+        )?;
+        if already_verified {
+            return Ok(None);
+        }
+        let claim = Self::append_agent_claim_on(
+            &transaction,
+            task_id,
+            criterion_id,
+            ClaimedOutcome::Satisfied,
+            ClaimedSubject {
+                subject_ref: format!("subject:{criterion_id}"),
+                subject_fingerprint: subject_fingerprint.clone(),
+            },
+            EvidenceRefs::default(),
+            asserted_by,
+            now,
+        )?;
+        let verdict = Self::append_claim_verification_on(
+            &transaction,
+            &claim.claim_id,
+            requirement_kind,
+            subject_fingerprint,
+            requirement_revision,
+            policy_fingerprint,
+            ClaimVerdict::Verified,
+            basis,
+            None,
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(Some(verdict))
     }
 
     /// Lists every verdict on a task's claims (superseded included, CV-5)

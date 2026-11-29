@@ -45,7 +45,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode<const N: usize>(raw: &str, what: &str) -> Result<[u8; N], WorkerError> {
-    if raw.len() != N * 2 || !raw.is_ascii() {
+    if raw.len() != N * 2 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(WorkerError::InvalidInput(format!(
             "{what} must be {} hex chars",
             N * 2
@@ -293,6 +293,7 @@ mod tests {
         ));
         assert_eq!(service.list_devices().unwrap().len(), 1);
         assert_eq!(hex_decode::<3>("00Ff80", "key").unwrap(), [0, 255, 128]);
+        assert!(hex_decode::<1>("+1", "value").is_err());
         assert!(hex_decode::<64>(&"\u{1f4a5}".repeat(32), "signature").is_err());
     }
 }

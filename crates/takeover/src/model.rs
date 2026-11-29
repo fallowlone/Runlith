@@ -90,9 +90,7 @@ impl TakeoverStatus {
     }
 }
 
-/// One human-authored takeover field. Bodies travel the ADR-0043 note
-/// rules by construction: the body is a continuity note body and
-/// SECRET values are reference-only.
+/// One human-authored takeover field with an ADR-0043 note body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthoredField {
     pub body: NoteBody,
@@ -109,9 +107,7 @@ impl AuthoredField {
         Ok(Self { body, sensitivity })
     }
 
-    /// Total storability check: the byte bound plus the ADR-0043
-    /// SECRET-reference rule. Constructor-equivalent, so persistence
-    /// boundaries that receive struct-literal values stay fenced.
+    /// Enforces the byte bound and ADR-0043 note rules for new writes.
     pub fn validate(&self) -> Result<(), TakeoverError> {
         if self.sensitivity == Sensitivity::Secret && matches!(self.body, NoteBody::Inline(_)) {
             return Err(TakeoverError::InvalidInput(
@@ -121,6 +117,11 @@ impl AuthoredField {
         let text = match &self.body {
             NoteBody::Inline(text) | NoteBody::Ref(text) => text,
         };
+        if text.trim().is_empty() {
+            return Err(TakeoverError::InvalidInput(
+                "takeover authored field must not be blank".to_owned(),
+            ));
+        }
         if text.len() > TAKEOVER_AUTHORED_MAX_BYTES {
             return Err(TakeoverError::InvalidInput(format!(
                 "takeover authored field exceeds {TAKEOVER_AUTHORED_MAX_BYTES} bytes"

@@ -43,10 +43,10 @@ test("provider prose in a failure detail never reaches the screen", () => {
   }
 });
 
-test("the next read waits for the moment the host allows, so a value is never older than its interval", () => {
-  const now = 1_000_000;
-  assert.equal(nextReadDelay(now + 1_000, 300, now), 1_000, "restart just before the interval ends");
-  assert.equal(nextReadDelay(now + 720_000, 300, now), 720_000, "a rate limit outlasts the interval");
-  assert.equal(nextReadDelay(null, 300, now), 300_000, "no hint from the host");
-  assert.equal(nextReadDelay(now - 5_000, 300, now), 1_000, "already due, but never a busy loop");
+test("the next read uses the host's remaining delay and respects timer bounds", () => {
+  assert.equal(nextReadDelay(1_000, 300), 1_000, "restart just before the interval ends");
+  assert.equal(nextReadDelay(720_000, 300), 720_000, "a rate limit outlasts the interval");
+  assert.equal(nextReadDelay(null, 300), 300_000, "no hint from the host");
+  assert.equal(nextReadDelay(0, 300), 1_000, "already due, but never a busy loop");
+  assert.equal(nextReadDelay(3_000_000_000, 300), 2_147_483_647, "oversized timeouts never wrap");
 });

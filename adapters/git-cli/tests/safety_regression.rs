@@ -9,6 +9,25 @@ use workspace::{GitPort, WorkspaceFailure, WorktreeStatus};
 use common::{anchor_for, git, lease_for, target_path, Fixture};
 
 #[test]
+fn nested_bare_repository_is_not_admitted_as_part_of_the_parent_worktree() {
+    let adapter = GitCli::new();
+    let fx = Fixture::new("nested-bare-discovery");
+    let anchor = anchor_for(&adapter, &fx.path_str());
+    let regular = fx.dir.join("ordinary");
+    std::fs::create_dir(&regular).unwrap();
+    assert!(adapter
+        .is_repository(regular.to_str().unwrap(), &anchor)
+        .unwrap());
+
+    git(&fx.dir, &["init", "--bare", "nested.git"]);
+    let bare = fx.dir.join("nested.git");
+    assert!(matches!(
+        adapter.is_repository(bare.to_str().unwrap(), &anchor),
+        Err(WorkspaceFailure::GitBackendFailure { .. })
+    ));
+}
+
+#[test]
 fn hostile_git_metadata_is_rejected_before_git_discovery() {
     let adapter = GitCli::new();
     let fx = Fixture::new("git-metadata-hostile");

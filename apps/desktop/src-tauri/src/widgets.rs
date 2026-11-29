@@ -1,7 +1,7 @@
 //! Commands for the overview layout and its live numbers. Values from the
 //! webview are parsed into the validated `widget_spec` types on the way in.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager, State};
 use widget_spec::{DashboardLayout, MetricSource, RefreshSeconds};
@@ -56,5 +56,7 @@ pub async fn metric_read(
     source: MetricSource,
     every_seconds: RefreshSeconds,
 ) -> Result<MetricDto, UiError> {
-    Ok(metrics.read(&source, every_seconds, now_ms()).await)
+    Ok(metrics
+        .read(&source, every_seconds, now_ms(), Instant::now())
+        .await)
 }

@@ -6,6 +6,7 @@
 
 #![cfg(target_os = "macos")]
 
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use runner::{
@@ -74,7 +75,7 @@ impl IsolationBackend for MacOsSeatbeltRunner {
     }
 
     fn enforce(&self, plan: &IsolationPlan) -> Result<EnforcementReport, RunnerError> {
-        let _ = self.profile_for(plan)?;
+        let _ = self.profile_for(plan, interpreter_for(plan.launch_executable().as_str()))?;
         Ok(EnforcementReport::new(
             self.identity(),
             plan.clone(),
@@ -92,10 +93,11 @@ impl IsolationBackend for MacOsSeatbeltRunner {
         plan: &IsolationPlan,
         spec: &CommandSpec,
     ) -> Result<LaunchRecipe, RunnerError> {
-        let profile = self.profile_for(plan)?;
+        let interpreter = interpreter_for(plan.launch_executable().as_str());
+        let profile = self.profile_for(plan, interpreter)?;
         let program = spec.program().to_owned();
         let mut args: Vec<OsString> = vec![OsString::from("-p"), OsString::from(&profile)];
-        if let Some(interpreter) = interpreter_for(plan.launch_executable().as_str()) {
+        if let Some(interpreter) = interpreter {
             args.push(OsString::from(interpreter));
         }
         args.push(program);
@@ -109,7 +111,11 @@ impl IsolationBackend for MacOsSeatbeltRunner {
 }
 
 impl MacOsSeatbeltRunner {
-    fn profile_for(&self, plan: &IsolationPlan) -> Result<String, RunnerError> {
+    fn profile_for(
+        &self,
+        plan: &IsolationPlan,
+        interpreter: Option<&'static str>,
+    ) -> Result<String, RunnerError> {
         let workspace = checked_absolute(Path::new(plan.workspace()))?;
         let process_paths = plan
             .process_executables()
@@ -205,7 +211,7 @@ impl MacOsSeatbeltRunner {
         for path in &process_paths {
             push_literal(&mut profile, path)?;
         }
-        if let Some(interpreter) = interpreter_for(plan.launch_executable().as_str()) {
+        if let Some(interpreter) = interpreter {
             push_literal(&mut profile, Path::new(interpreter))?;
             if interpreter == "/bin/sh" {
                 push_literal(&mut profile, Path::new("/bin/bash"))?;
@@ -217,7 +223,7 @@ impl MacOsSeatbeltRunner {
         for path in &process_paths {
             push_literal(&mut profile, path)?;
         }
-        if let Some(interpreter) = interpreter_for(plan.launch_executable().as_str()) {
+        if let Some(interpreter) = interpreter {
             push_literal(&mut profile, Path::new(interpreter))?;
             if interpreter == "/bin/sh" {
                 push_literal(&mut profile, Path::new("/bin/bash"))?;
@@ -347,8 +353,16 @@ fn push_subpath(profile: &mut String, path: &Path) -> Result<(), RunnerError> {
 }
 
 fn interpreter_for(executable: &str) -> Option<&'static str> {
-    let bytes = std::fs::read(Path::new(executable)).ok()?;
-    let first_line = bytes.split(|byte| *byte == b'\n').next()?;
+    const MAX_LINE_BYTES: u64 = 4096;
+    let file = std::fs::File::open(executable).ok()?;
+    let mut bytes = Vec::new();
+    let count = BufReader::new(file.take(MAX_LINE_BYTES))
+        .read_until(b'\n', &mut bytes)
+        .ok()?;
+    if u64::try_from(count).ok()? == MAX_LINE_BYTES && !bytes.ends_with(b"\n") {
+        return None;
+    }
+    let first_line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     let line = std::str::from_utf8(first_line).ok()?;
     if line == "#!/bin/sh" || line.starts_with("#!/bin/sh ") {
         Some("/bin/sh")
@@ -367,6 +381,37 @@ mod tests {
     use std::sync::Arc;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn interpreter_probe_finishes_after_one_complete_line() {
+        use std::io::Write;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let case = Case::new("interpreter-probe");
+        let path = case.root.join("script");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(b"#!/bin/sh\n").unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let probe = std::thread::spawn(move || {
+            sender
+                .send(interpreter_for(path.to_str().unwrap()))
+                .unwrap();
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(2));
+        drop(writer);
+        probe.join().unwrap();
+        assert_eq!(result, Ok(Some("/bin/sh")));
+    }
 
     /// Explicit minimal child environment for sandbox probes: only the
     /// allowlisted basics a governed child may see (TASK-SEC-R1 R1-H2).
@@ -810,7 +855,7 @@ mod tests {
         let backend = MacOsSeatbeltRunner::default();
 
         let plan = case.plan(Path::new("/usr/bin/stat"), None);
-        let profile = backend.profile_for(&plan).expect("provider profile");
+        let profile = backend.profile_for(&plan, None).expect("provider profile");
         assert!(
             !profile.contains("file-read-metadata"),
             "a provider launch profile must carry no ancestor metadata grant: {profile}"
@@ -833,16 +878,18 @@ mod tests {
     fn parent_signature_queries_require_explicit_helper_configuration() {
         let case = Case::new("parent-signature");
         let plan = case.plan(Path::new("/usr/bin/true"), None);
-        let provider = MacOsSeatbeltRunner::default().profile_for(&plan).unwrap();
+        let provider = MacOsSeatbeltRunner::default()
+            .profile_for(&plan, None)
+            .unwrap();
         assert!(!provider.contains("process-info-codesignature"));
         let candidate_git = MacOsSeatbeltRunner::default()
             .with_candidate_ancestor_metadata_grant()
-            .profile_for(&plan)
+            .profile_for(&plan, None)
             .unwrap();
         assert!(!candidate_git.contains("process-info-codesignature"));
         let helper = MacOsSeatbeltRunner::default()
             .with_parent_signature_queries()
-            .profile_for(&plan)
+            .profile_for(&plan, None)
             .unwrap();
         assert!(helper.contains("(allow process-info-codesignature)\n"));
         assert!(!helper.contains("(allow process-info*)"));

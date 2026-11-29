@@ -367,12 +367,16 @@ impl PipeListener {
     /// handing off the connected one. Never relies on a single permanent
     /// connected instance.
     pub async fn accept(&mut self) -> TransportResult<NamedPipeServer> {
-        let server = self.pending.take().ok_or_else(|| {
+        let server = self.pending.as_ref().ok_or_else(|| {
             TransportError::InvalidEndpoint("pipe listener has no pending instance".to_owned())
         })?;
         let next = create_server(&self.name, false)?;
-        self.pending = Some(next);
-        server.connect().await.map_err(TransportError::from)?;
+        let connected = server.connect().await;
+        let server = self
+            .pending
+            .replace(next)
+            .expect("pending pipe was checked");
+        connected.map_err(TransportError::from)?;
         Ok(server)
     }
 }
@@ -557,6 +561,30 @@ mod tests {
             "listening instance must be renewed"
         );
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn pipe_listener_recovers_when_a_connection_slot_is_released() {
+        let name = test_pipe_name("capacity");
+        let first = create_server(&name, true).unwrap();
+        let mut listener = PipeListener {
+            name: name.clone(),
+            pending: Some(first),
+        };
+        let mut held = Vec::new();
+        for _ in 1..crate::MAX_CONTROL_CLIENTS {
+            let client = connect_client(&name).unwrap();
+            held.push((client, listener.accept().await.unwrap()));
+        }
+        let waiting = connect_client(&name).unwrap();
+        assert!(listener.accept().await.is_err());
+        assert!(listener.pending.is_some());
+        drop(held.pop().unwrap());
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        drop((waiting, accepted, held));
     }
 
     #[tokio::test]

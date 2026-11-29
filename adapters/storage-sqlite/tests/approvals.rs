@@ -104,7 +104,7 @@ fn mismatch_expiry_and_second_decision_fail_closed() {
         .unwrap();
     assert!(matches!(
         store.decide_approval("approval-1", ApprovalState::Denied, "other", 51),
-        Err(StorageError::ConstraintViolation(_))
+        Err(StorageError::ApprovalAlreadyDecided { state, .. }) if state == "approved"
     ));
     assert!(matches!(
         store.consume_approval("approval-1", "binding-other", 60),
@@ -136,7 +136,7 @@ fn denied_or_expired_pending_approval_never_authorizes() {
         .unwrap();
     assert!(matches!(
         store.decide_approval("expired", ApprovalState::Approved, "local-user", 101),
-        Err(StorageError::ConstraintViolation(_))
+        Err(StorageError::ApprovalExpired { request_id }) if request_id == "expired"
     ));
 }
 

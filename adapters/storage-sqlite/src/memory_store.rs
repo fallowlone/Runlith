@@ -197,6 +197,10 @@ fn decode_record(connection: &Connection, id: &str) -> Result<Option<MemoryRecor
         )?);
     }
 
+    let supersedes = supersedes_raw
+        .filter(|predecessor| predecessor != &id_raw)
+        .map(|raw| stored(MemoryId::new(raw), "supersedes id"))
+        .transpose()?;
     let record = MemoryRecord {
         id: stored(MemoryId::new(id_raw), "memory id")?,
         kind: stored(MemoryKind::parse(&kind_raw), "memory kind")?,
@@ -221,11 +225,9 @@ fn decode_record(connection: &Connection, id: &str) -> Result<Option<MemoryRecor
         expires_at: expires_at
             .map(|v| i64_to_u64(v, "expires_at"))
             .transpose()?,
-        supersedes: supersedes_raw
-            .map(|raw| stored(MemoryId::new(raw), "supersedes id"))
-            .transpose()?,
+        supersedes,
     };
-    record.revalidate()?;
+    record.revalidate_persisted()?;
     Ok(Some(record))
 }
 
@@ -261,6 +263,7 @@ impl MemoryStorePort for SqliteStore {
                 decode_record(&tx, &existing_id)?.ok_or_else(|| MemoryError::BackendFailure {
                     detail: "dedup row vanished".to_owned(),
                 })?;
+            existing.check_recapture(record)?;
             return Ok(CaptureOutcome {
                 record: existing,
                 deduplicated: true,

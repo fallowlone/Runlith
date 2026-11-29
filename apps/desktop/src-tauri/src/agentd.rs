@@ -4,8 +4,8 @@
 //! `tauri-host` client kind, sends exactly one request and drops the
 //! connection. The host never starts agentd: a missing daemon is reported as
 //! `unavailable`, not spawned. Requests are pure reads, safe for the UI to
-//! retry, except that starting a widget draft starts one provider call; agentd
-//! allows one at a time and mutates no durable state for it.
+//! retry. Widget draft start and cancel change in-memory job state, so a
+//! timeout can leave their outcome unknown.
 
 #[cfg(not(unix))]
 compile_error!(
@@ -18,7 +18,7 @@ use bytes::Bytes;
 use ipc_contracts::proto::{
     control_request, control_response, human_decision_core_request, human_decision_core_response,
     task_core_request, task_core_response, widget_core_request, widget_core_response,
-    BusinessError, ControlRequest, ControlResponse, HumanDecisionCoreRequest,
+    BusinessError, ControlRequest, ControlResponse, GetTaskRequest, HumanDecisionCoreRequest,
     ListDependenciesRequest, ListHumanDecisionsRequest, ListProjectsRequest,
     ListTasksForProjectRequest, TaskCoreRequest, WidgetCoreRequest, WidgetDraftCancelRequest,
     WidgetDraftStartRequest, WidgetDraftStatusRequest,
@@ -36,11 +36,11 @@ use crate::dto::{
 /// Same budget agentctl uses for business replies.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for ids accepted from the webview (trust boundary).
-const MAX_ID_LEN: usize = 256;
+const MAX_ID_LEN: usize = ipc_contracts::MAX_WIRE_ID_LEN;
 
 #[tauri::command]
 pub async fn connection_status() -> ConnectionDto {
-    let client_build = env!("CARGO_PKG_VERSION").to_owned();
+    let client_build = ipc_control::default_client_build_version();
     match open_session().await {
         Ok(session) => ConnectionDto {
             state: ConnectionState::Connected,
@@ -124,6 +124,19 @@ pub async fn list_tasks(project_id: String) -> Result<Vec<TaskDto>, UiError> {
 }
 
 #[tauri::command]
+pub async fn get_task(task_id: String) -> Result<TaskDto, UiError> {
+    let id = validate_id("task_id", &task_id)?;
+    let reply = task_core(task_core_request::Payload::GetTask(GetTaskRequest { id })).await?;
+    match reply {
+        task_core_response::Payload::GetTask(reply) => reply
+            .task
+            .map(TaskDto::from)
+            .ok_or_else(|| unexpected_reply("GetTask missing task")),
+        _ => Err(unexpected_reply("GetTask")),
+    }
+}
+
+#[tauri::command]
 pub async fn list_dependencies(task_id: String) -> Result<Vec<String>, UiError> {
     let task_id = validate_id("task_id", &task_id)?;
     let request = task_core_request::Payload::ListDependencies(ListDependenciesRequest { task_id });
@@ -193,7 +206,7 @@ pub async fn widget_draft_start(description: String) -> Result<WidgetDraftDto, U
 
 #[tauri::command]
 pub async fn widget_draft_status(job_id: String) -> Result<WidgetDraftDto, UiError> {
-    let job_id = validate_id("job_id", &job_id)?;
+    let job_id = validate_job_id(&job_id)?;
     widget_core(widget_core_request::Payload::Status(
         WidgetDraftStatusRequest { job_id },
     ))
@@ -202,7 +215,7 @@ pub async fn widget_draft_status(job_id: String) -> Result<WidgetDraftDto, UiErr
 
 #[tauri::command]
 pub async fn widget_draft_cancel(job_id: String) -> Result<WidgetDraftDto, UiError> {
-    let job_id = validate_id("job_id", &job_id)?;
+    let job_id = validate_job_id(&job_id)?;
     widget_core(widget_core_request::Payload::Cancel(
         WidgetDraftCancelRequest { job_id },
     ))
@@ -277,6 +290,24 @@ async fn exchange<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let (response_timeout, outcome) = match &request {
+        control_request::Payload::WidgetCore(WidgetCoreRequest {
+            payload: Some(widget_core_request::Payload::Start(_)),
+        }) => (
+            ipc_control::USER_PRESENCE_RESPONSE_TIMEOUT,
+            "the widget draft outcome is unknown",
+        ),
+        control_request::Payload::WidgetCore(WidgetCoreRequest {
+            payload: Some(widget_core_request::Payload::Cancel(_)),
+        }) => (RESPONSE_TIMEOUT, "the widget draft outcome is unknown"),
+        _ => (RESPONSE_TIMEOUT, "this read is safe to retry"),
+    };
+    let timeout = |after: Duration| {
+        UiError::new(
+            UiErrorKind::Ambiguous,
+            format!("agentd did not complete its response within {after:?}. {outcome}"),
+        )
+    };
     let mut transport = session.into_inner();
     let frame = Bytes::from(
         ControlRequest {
@@ -288,15 +319,13 @@ where
         .write_frame(frame)
         .await
         .map_err(|error| transport_error(&error))?;
-    let reply = tokio::time::timeout(RESPONSE_TIMEOUT, transport.read_frame())
+    let reply = tokio::time::timeout(response_timeout, transport.read_frame())
         .await
-        .map_err(|_| {
-            UiError::new(
-                UiErrorKind::Ambiguous,
-                "agentd did not answer within 5 s; this read is safe to retry",
-            )
-        })?
-        .map_err(|error| transport_error(&error))?;
+        .map_err(|_| timeout(response_timeout))?
+        .map_err(|error| match error {
+            TransportError::Timeout { after } => timeout(after),
+            other => transport_error(&other),
+        })?;
     ControlResponse::decode(reply.as_ref())
         .map_err(|error| {
             UiError::new(UiErrorKind::Internal, format!("undecodable reply: {error}"))
@@ -305,16 +334,27 @@ where
         .ok_or_else(|| unexpected_reply("empty ControlResponse"))
 }
 
-/// Ids cross the webview trust boundary: bounded, trimmed, printable.
+/// Match the task/project ID domain so existing stored IDs remain readable.
 fn validate_id(label: &str, value: &str) -> Result<String, UiError> {
     let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_ID_LEN || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty() || trimmed.len() > MAX_ID_LEN {
         return Err(UiError::new(
             UiErrorKind::Invalid,
-            format!("{label} must be 1 to {MAX_ID_LEN} UTF-8 bytes without control characters"),
+            format!("{label} must be 1 to {MAX_ID_LEN} UTF-8 bytes"),
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+fn validate_job_id(value: &str) -> Result<String, UiError> {
+    let id = validate_id("job_id", value)?;
+    if id.chars().any(char::is_control) {
+        return Err(UiError::new(
+            UiErrorKind::Invalid,
+            "job_id must not contain control characters",
+        ));
+    }
+    Ok(id)
 }
 
 fn connection_state(kind: UiErrorKind) -> ConnectionState {
@@ -385,15 +425,117 @@ fn unexpected_reply(what: &str) -> UiError {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn widget_start_returns_job_after_slow_confirmation() {
+        use ipc_contracts::proto::{WidgetCoreResponse, WidgetDraftStatus};
+        use ipc_transport::FramedTransport;
+
+        let (client, peer) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            let mut transport = FramedTransport::new(peer);
+            transport.read_frame().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let response = ControlResponse {
+                payload: Some(control_response::Payload::WidgetCore(WidgetCoreResponse {
+                    payload: Some(widget_core_response::Payload::Status(WidgetDraftStatus {
+                        job_id: "draft-confirmed".to_owned(),
+                        ..Default::default()
+                    })),
+                })),
+            };
+            transport.write_frame(response.encode_to_vec().into()).await
+        });
+        let session = ClientSession::new(
+            FramedTransport::new(client),
+            ClientConfig::widget_default(CLIENT_KIND_TAURI_HOST),
+        );
+        let reply = exchange(
+            session,
+            control_request::Payload::WidgetCore(WidgetCoreRequest {
+                payload: Some(widget_core_request::Payload::Start(
+                    WidgetDraftStartRequest {
+                        description: "repository stars".to_owned(),
+                    },
+                )),
+            }),
+        )
+        .await
+        .unwrap();
+        let control_response::Payload::WidgetCore(WidgetCoreResponse {
+            payload: Some(widget_core_response::Payload::Status(draft)),
+        }) = reply
+        else {
+            panic!("expected the newly started draft");
+        };
+        assert_eq!(draft.job_id, "draft-confirmed");
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn widget_timeouts_distinguish_mutations_from_a_status_read() {
+        use ipc_transport::FramedTransport;
+        use widget_core_request::Payload;
+
+        async fn timed_out(payload: Payload) -> UiError {
+            let (client, peer) = tokio::io::duplex(1024);
+            let server = tokio::spawn(async move {
+                let mut transport = FramedTransport::new(peer);
+                transport.read_frame().await.unwrap();
+                std::future::pending::<()>().await;
+            });
+            let session = ClientSession::new(
+                FramedTransport::new(client),
+                ClientConfig::widget_default(CLIENT_KIND_TAURI_HOST),
+            );
+            let error = exchange(
+                session,
+                control_request::Payload::WidgetCore(WidgetCoreRequest {
+                    payload: Some(payload),
+                }),
+            )
+            .await
+            .unwrap_err();
+            server.abort();
+            error
+        }
+
+        let (start, cancel, status) = tokio::join!(
+            timed_out(Payload::Start(WidgetDraftStartRequest {
+                description: "weather".to_owned()
+            })),
+            timed_out(Payload::Cancel(WidgetDraftCancelRequest {
+                job_id: "draft-id".to_owned()
+            })),
+            timed_out(Payload::Status(WidgetDraftStatusRequest {
+                job_id: "draft-id".to_owned()
+            })),
+        );
+        for mutation in [start, cancel] {
+            assert_eq!(mutation.kind, UiErrorKind::Ambiguous);
+            assert!(
+                mutation.message.contains("outcome is unknown"),
+                "{mutation:?}"
+            );
+        }
+        assert_eq!(status.kind, UiErrorKind::Ambiguous);
+        assert!(status.message.contains("safe to retry"), "{status:?}");
+    }
+
     #[test]
-    fn validate_id_trims_and_rejects_empty_long_or_control_input() {
+    fn task_and_project_ids_match_the_domain_bounds() {
         assert_eq!(validate_id("task_id", "  TASK-0229 ").unwrap(), "TASK-0229");
         for length in [128, 129, 256] {
             let id = "x".repeat(length);
             assert_eq!(validate_id("task_id", &id).unwrap(), id);
             assert_eq!(validate_id("project_id", &id).unwrap(), id);
         }
-        for bad in ["", "   ", "a\nb", &"x".repeat(MAX_ID_LEN + 1)] {
+        assert_eq!(validate_id("task_id", "a\nb").unwrap(), "a\nb");
+        assert_eq!(validate_id("project_id", "a\nb").unwrap(), "a\nb");
+        assert_eq!(
+            validate_job_id("a\nb").unwrap_err().kind,
+            UiErrorKind::Invalid
+        );
+        for bad in ["", "   ", &"x".repeat(MAX_ID_LEN + 1)] {
             let error = validate_id("task_id", bad).unwrap_err();
             assert_eq!(error.kind, UiErrorKind::Invalid, "accepted {bad:?}");
         }

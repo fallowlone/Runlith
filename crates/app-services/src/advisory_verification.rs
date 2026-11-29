@@ -16,7 +16,9 @@ use std::time::Duration;
 use evaluation::ObservedEffect;
 use scheduler::{AdvisorySkipReason, AdvisoryVerification, WorkItem};
 
-use crate::verification_execution::{VerificationExecutionRequest, VerificationRunner};
+use crate::verification_execution::{
+    CancelCheck, VerificationExecutionRequest, VerificationRunner,
+};
 use crate::verification_levels::{plan_verification, RiskTier, VerificationLevel};
 use crate::Clock;
 
@@ -50,6 +52,10 @@ pub struct AdvisoryVerificationRequest<'r, C> {
     pub runner: AdvisoryRunner<'r, C>,
     /// Caller policy knobs.
     pub policy: AdvisoryVerificationPolicy,
+    /// Operator cancel or daemon shutdown for the run this stage belongs
+    /// to: it kills the command in flight and stops the plan, so the cycle
+    /// concludes promptly instead of waiting out the per-command timeout.
+    pub cancel: Option<CancelCheck>,
 }
 
 /// Everything the stage needs besides the runner: selection inputs plus
@@ -61,6 +67,7 @@ pub(crate) struct AdvisoryStageInputs<'a> {
     pub changed_paths: &'a [String],
     pub attempt_effects: &'a [ObservedEffect],
     pub captured_at: &'a str,
+    pub cancel: Option<&'a CancelCheck>,
 }
 
 /// Maximum bytes kept from an advisory-stage failure detail.
@@ -110,6 +117,13 @@ pub(crate) fn run_advisory_verification<C: Clock + Clone>(
             reason: AdvisorySkipReason::EmptyPlan,
         };
     }
+    // Cancelled before any process exists: skip even building the runner.
+    if inputs.cancel.is_some_and(CancelCheck::is_cancelled) {
+        return AdvisoryVerification::Failed {
+            reason: crate::verification_execution::VerificationExecutionError::Cancelled
+                .to_string(),
+        };
+    }
     let mut built;
     let runner = match runner {
         AdvisoryRunner::Ready(runner) => runner,
@@ -134,6 +148,7 @@ pub(crate) fn run_advisory_verification<C: Clock + Clone>(
         captured_at: inputs.captured_at.to_owned(),
         timeout: inputs.policy.timeout,
         per_stream_cap: inputs.policy.per_stream_cap,
+        cancel: inputs.cancel.cloned(),
     };
     match runner.execute(request) {
         // The runner is fail-fast: `Ok` means every derived command ran
@@ -164,6 +179,7 @@ mod tests {
 
     use super::{
         run_advisory_verification, AdvisoryRunner, AdvisoryStageInputs, AdvisoryVerificationPolicy,
+        CancelCheck,
     };
     use crate::verification_execution::VerificationRunner;
     use crate::{FixedClock, G6SecurityService, TaskService};
@@ -346,6 +362,7 @@ mod tests {
             changed_paths,
             attempt_effects: &[],
             captured_at: FIXED_STAMP,
+            cancel: None,
         };
         run_advisory_verification(AdvisoryRunner::Ready(runner), &inputs)
     }
@@ -512,6 +529,7 @@ mod tests {
             changed_paths: &["README.md".to_owned()],
             attempt_effects: &[],
             captured_at: FIXED_STAMP,
+            cancel: None,
         };
         let mut factory = || -> Result<VerificationRunner<FixedClock>, String> {
             panic!("skipped plan must never build the runner")
@@ -532,6 +550,39 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_stage_fails_without_building_the_runner() {
+        let fixture = Fixture::new("cancelled-before-build");
+        let work = work_for(&fixture);
+        let policy = AdvisoryVerificationPolicy {
+            timeout: Duration::from_secs(60),
+            per_stream_cap: 65536,
+        };
+        let cancel = CancelCheck::new(|| true);
+        let inputs = AdvisoryStageInputs {
+            policy: &policy,
+            work: &work,
+            workspace: &fixture.workspace,
+            changed_paths: &["Cargo.toml".to_owned()],
+            attempt_effects: &[],
+            captured_at: FIXED_STAMP,
+            cancel: Some(&cancel),
+        };
+        let mut factory = || -> Result<VerificationRunner<FixedClock>, String> {
+            panic!("a cancelled stage must never build the runner")
+        };
+
+        let report = run_advisory_verification(AdvisoryRunner::Build(&mut factory), &inputs);
+
+        match report {
+            AdvisoryVerification::Failed { reason } => {
+                assert!(reason.contains("cancelled"), "got {reason:?}");
+            }
+            other => panic!("expected a Failed report, got {other:?}"),
+        }
+        assert_eq!(fixture.effect_count(), 0);
+    }
+
+    #[test]
     fn factory_error_maps_to_failed_report() {
         let fixture = Fixture::new("factory-fails");
         let work = work_for(&fixture);
@@ -546,6 +597,7 @@ mod tests {
             changed_paths: &["Cargo.toml".to_owned()],
             attempt_effects: &[],
             captured_at: FIXED_STAMP,
+            cancel: None,
         };
         let mut factory = || -> Result<VerificationRunner<FixedClock>, String> {
             Err("runner backend unavailable".to_owned())
@@ -582,6 +634,7 @@ mod tests {
             changed_paths: &["Cargo.toml".to_owned()],
             attempt_effects: &[],
             captured_at: FIXED_STAMP,
+            cancel: None,
         };
         let mut slot = Some(runner);
         let mut factory = move || slot.take().ok_or_else(|| "runner consumed".to_owned());

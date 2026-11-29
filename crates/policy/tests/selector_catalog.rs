@@ -125,6 +125,19 @@ fn empty_or_blank_literal_is_rejected() {
 }
 
 #[test]
+fn refuses_literals_whose_edges_would_be_trimmed_during_binding() {
+    for literal in [" needle", "needle ", "\u{00A0}needle"] {
+        catalog_v1()
+            .validate_binding(SELECTOR_V1, "src/lib.rs", literal)
+            .expect_err("the approved and stored literal must have the same bytes");
+    }
+    let accepted = catalog_v1()
+        .validate_binding(SELECTOR_V1, "src/lib.rs", "two words")
+        .unwrap();
+    assert_eq!(accepted.literal(), "two words");
+}
+
+#[test]
 fn overlong_literal_is_rejected() {
     catalog_v1()
         .validate_binding(SELECTOR_V1, "src/lib.rs", &"a".repeat(4097))

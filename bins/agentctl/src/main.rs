@@ -1125,9 +1125,10 @@ async fn cmd_planning(args: Vec<String>) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Some(planning_core_response::Payload::Error(error)) => {
-                fail(&ClientError::HumanDecisionAmbiguous(error.message))
+                eprintln!("agentctl: planning request failed: {}", error.message);
+                ExitCode::FAILURE
             }
-            None => fail(&ClientError::HumanDecisionAmbiguous(
+            None => fail(&ClientError::PlanningAmbiguous(
                 "empty planning response".to_owned(),
             )),
         },
@@ -1832,10 +1833,10 @@ fn execution_action(args: &[String]) -> Result<ExecutionAction, ()> {
                 return Err(());
             }
             let task_id = rest[0].clone();
-            let repository_path = rest[1].clone();
-            if task_id.trim().is_empty() || repository_path.trim().is_empty() {
+            if task_id.trim().is_empty() || rest[1].trim().is_empty() {
                 return Err(());
             }
+            let repository_path = agentctl::resolve_repository_path(&rest[1]);
             let mut base_revision = "HEAD".to_owned();
             let mut repository_ref = String::new();
             let mut execution_id = mint_execution_id("E");
@@ -1917,10 +1918,10 @@ fn execution_action(args: &[String]) -> Result<ExecutionAction, ()> {
                 return Err(());
             }
             let execution_id = rest[0].clone();
-            let repository_path = rest[1].clone();
-            if execution_id.trim().is_empty() || repository_path.trim().is_empty() {
+            if execution_id.trim().is_empty() || rest[1].trim().is_empty() {
                 return Err(());
             }
+            let repository_path = agentctl::resolve_repository_path(&rest[1]);
             let mut repository_ref = String::new();
             let mut base_revision = String::new();
             let mut index = 2;
@@ -2257,6 +2258,51 @@ mod tests {
     }
 
     use super::*;
+
+    fn execution_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(ToString::to_string).collect()
+    }
+
+    fn expected_cwd_path() -> String {
+        std::env::current_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn execution_run_sends_the_repository_path_resolved_against_the_cli_cwd() {
+        let Ok(ExecutionAction::Run { request, .. }) =
+            execution_action(&execution_args(&["run", "T-1", "."]))
+        else {
+            panic!("run must parse");
+        };
+        let Some(execution_core_request::Payload::Run(run)) = request.payload else {
+            panic!("expected a Run payload");
+        };
+        assert_eq!(run.repository_path, expected_cwd_path());
+    }
+
+    #[test]
+    fn execution_resume_sends_the_repository_path_resolved_against_the_cli_cwd() {
+        let Ok(ExecutionAction::Once(request)) =
+            execution_action(&execution_args(&["resume", "E-1", "."]))
+        else {
+            panic!("resume must parse");
+        };
+        let Some(execution_core_request::Payload::Resume(resume)) = request.payload else {
+            panic!("expected a Resume payload");
+        };
+        assert_eq!(resume.repository_path, expected_cwd_path());
+    }
+
+    #[test]
+    fn execution_run_rejects_a_blank_repository_path() {
+        assert!(execution_action(&execution_args(&["run", "T-1", "  "])).is_err());
+        assert!(execution_action(&execution_args(&["resume", "E-1", ""])).is_err());
+    }
 
     fn decide_continuation(spelling: &str) -> i32 {
         let args = vec!["decide".to_owned(), "hdr-1".to_owned(), spelling.to_owned()];

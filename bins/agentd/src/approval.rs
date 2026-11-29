@@ -193,6 +193,38 @@ mod tests {
     }
 
     #[test]
+    fn wire_distinguishes_expired_from_already_decided() {
+        let db = TestDb::new();
+        let mut service = ApprovalService::open(&db.0, FixedClock(10)).unwrap();
+        service.register(&decision()).unwrap();
+        let request = PolicyCoreRequest {
+            payload: Some(policy_core_request::Payload::DecideApproval(
+                DecideApprovalRequest {
+                    request_id: "approval-1".to_owned(),
+                    decision: ApprovalDecision::Approve as i32,
+                },
+            )),
+        };
+        let mut expired_view = ApprovalService::open(&db.0, FixedClock(101)).unwrap();
+        let Some(policy_core_response::Payload::Error(expired)) =
+            dispatch(&mut expired_view, request.clone()).payload
+        else {
+            panic!("expired approval was accepted");
+        };
+        assert_eq!(expired.code(), BusinessErrorCode::StaleState);
+        assert!(matches!(
+            dispatch(&mut service, request.clone()).payload,
+            Some(policy_core_response::Payload::DecideApproval(_))
+        ));
+        let Some(policy_core_response::Payload::Error(duplicate)) =
+            dispatch(&mut service, request).payload
+        else {
+            panic!("approval was accepted twice");
+        };
+        assert_eq!(duplicate.code(), BusinessErrorCode::Conflict);
+    }
+
+    #[test]
     fn wire_can_observe_and_decide_but_not_mint_approval() {
         let db = TestDb::new();
         let mut service = ApprovalService::open(&db.0, FixedClock(10)).unwrap();

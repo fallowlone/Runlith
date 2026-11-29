@@ -95,6 +95,7 @@ message ControlResponse {
     OrgCoreResponse org_core = 15;
     // G16 widget authoring response. Protocol v13 only.
     WidgetCoreResponse widget_core = 16;
+    ShutdownDeniedResponse shutdown_denied = 17;
   }
 }
 
@@ -151,4 +152,8 @@ message ShutdownRequest {}
 // shutdown timing or process teardown semantics.
 message ShutdownResponse {
   optional string denial_reason = 1;
+}
+
+message ShutdownDeniedResponse {
+  string reason = 1;
 }

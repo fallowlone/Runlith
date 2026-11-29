@@ -147,7 +147,17 @@ impl<C: Clock> ReviewService<C> {
         format!("b1-review:record={record_id}")
     }
 
-    fn consume_proof(&mut self, proof: &FreshPresenceProof) -> ReviewServiceResult<()> {
+    fn validate_proof(
+        &self,
+        proof: &FreshPresenceProof,
+        operation: &str,
+        input_digest: &str,
+    ) -> ReviewServiceResult<i64> {
+        if proof.operation() != operation || proof.input_digest() != input_digest {
+            return Err(ReviewServiceError::Presence(PresenceError::MalformedProof(
+                "presence proof does not bind the requested operation and input".to_owned(),
+            )));
+        }
         let now = self.clock.now_millis();
         if proof.proven_at_ms() > now || now - proof.proven_at_ms() > PRESENCE_FRESHNESS_MS {
             return Err(ReviewServiceError::StalePresence {
@@ -155,15 +165,7 @@ impl<C: Clock> ReviewService<C> {
                 now_ms: now,
             });
         }
-        let proven_at = i64::try_from(proof.proven_at_ms())
-            .map_err(|_| ReviewServiceError::TimestampOutOfRange)?;
-        self.store.record_presence_proof(
-            proof.nonce(),
-            proof.operation(),
-            proof.input_digest(),
-            proven_at,
-        )?;
-        Ok(())
+        i64::try_from(proof.proven_at_ms()).map_err(|_| ReviewServiceError::TimestampOutOfRange)
     }
 
     /// Appends the next review-path setting revision for a task. The
@@ -187,11 +189,13 @@ impl<C: Clock> ReviewService<C> {
         let proof = presence
             .prove(&operation, &input_digest)
             .map_err(ReviewServiceError::Presence)?;
-        self.consume_proof(&proof)?;
+        let proven_at = self.validate_proof(&proof, &operation, &input_digest)?;
         let setting = policy::ReviewPathSetting::new(revision, path)
             .map_err(|error| ReviewServiceError::InvalidSetting(error.to_string()))?;
         let now = i64::try_from(self.clock.now_millis())
             .map_err(|_| ReviewServiceError::TimestampOutOfRange)?;
+        self.store
+            .record_presence_proof(proof.nonce(), &operation, &input_digest, proven_at)?;
         self.store
             .record_review_path_setting(task_id, &setting, proof.nonce(), now)?;
         if let Some(head) = self.store.live_review_record_head(task_id)? {
@@ -237,7 +241,7 @@ impl<C: Clock> ReviewService<C> {
         let proof = presence
             .prove(&operation, &input.reviewer_input_digest)
             .map_err(ReviewServiceError::Presence)?;
-        self.consume_proof(&proof)?;
+        let proven_at = self.validate_proof(&proof, &operation, &input.reviewer_input_digest)?;
         // Typed actors from independently proven values: the reviewer
         // from the minted presence proof (never caller text) and the
         // implementer from product refs whose execution/attempt rows
@@ -290,7 +294,8 @@ impl<C: Clock> ReviewService<C> {
         };
         let record = evaluation::ReviewRecord::new(fields)
             .map_err(|error| ReviewServiceError::InvalidRecord(error.to_string()))?;
-        self.store.record_review(&record)?;
+        self.store
+            .record_review_with_presence(&record, &operation, proven_at)?;
         Ok(record)
     }
 

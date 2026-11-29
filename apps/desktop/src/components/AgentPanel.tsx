@@ -3,6 +3,8 @@ import { Icon } from "./Icon";
 
 type Props = {
   context: string;
+  text: string;
+  onTextChange: (text: string) => void;
   onClose: () => void;
   files: string[];
   onRemoveFile: (path: string) => void;
@@ -12,8 +14,7 @@ type Props = {
  * The agent chat surface. agentd has no transcript, message ids or streaming
  * yet, so sending is honestly unavailable: the text is kept, nothing is lost.
  */
-export function AgentPanel({ context, onClose, files, onRemoveFile }: Props) {
-  const [text, setText] = useState("");
+export function AgentPanel({ context, text, onTextChange, onClose, files, onRemoveFile }: Props) {
   const [isFocused, setFocused] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -26,7 +27,7 @@ export function AgentPanel({ context, onClose, files, onRemoveFile }: Props) {
   const handleSubmit = (event: FormEvent): void => {
     event.preventDefault();
     if (!text.trim()) return;
-    setNotice("Сообщение не отправлено: в agentd пока нет канала чата. Текст сохранён.");
+    setNotice("Сообщение не отправлено: в agentd пока нет канала чата. Черновик остался в поле.");
   };
 
   return (
@@ -84,7 +85,7 @@ export function AgentPanel({ context, onClose, files, onRemoveFile }: Props) {
             placeholder={`Задайте вопрос: ${context}`}
             value={text}
             onChange={(event) => {
-              setText(event.target.value);
+              onTextChange(event.target.value);
               setNotice(null);
             }}
             onFocus={() => setFocused(true)}

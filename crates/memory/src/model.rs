@@ -161,6 +161,18 @@ fn bounded(value: &str, field: &str) -> Result<String, MemoryError> {
     Ok(trimmed.to_owned())
 }
 
+fn check_distinct_supersession(
+    id: &MemoryId,
+    related_id: Option<&MemoryId>,
+) -> Result<(), MemoryError> {
+    if related_id == Some(id) {
+        return Err(MemoryError::InvalidInput(
+            "memory cannot supersede itself".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn is_sha256(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64
@@ -270,6 +282,19 @@ pub struct MemoryRecord {
 }
 
 impl MemoryRecord {
+    pub fn check_recapture(&self, incoming: &Self) -> Result<(), MemoryError> {
+        if self.sensitivity != incoming.sensitivity
+            || self.anchors != incoming.anchors
+            || self.expires_at != incoming.expires_at
+        {
+            return Err(MemoryError::Conflict(format!(
+                "memory {} already exists with different sensitivity, anchors, or expiry",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
     /// CAPTURE: builds a validated `Proposed` record (M-2, M-3, M-4).
     #[allow(clippy::too_many_arguments)]
     pub fn capture(
@@ -302,11 +327,7 @@ impl MemoryRecord {
                 "at least one source ref required".to_owned(),
             ));
         }
-        if kind != MemoryKind::Episodic && anchors.is_empty() {
-            return Err(MemoryError::InvalidInput(
-                "non-episodic memory requires at least one anchor".to_owned(),
-            ));
-        }
+        validate_anchors(kind, &anchors)?;
         if confidence > MAX_CONFIDENCE {
             return Err(MemoryError::InvalidInput(
                 "confidence must be per-mille 0..=1000".to_owned(),
@@ -320,6 +341,7 @@ impl MemoryRecord {
                 ));
             }
         }
+        check_distinct_supersession(&id, supersedes.as_ref())?;
         Ok(Self {
             content_hash: content_hash(&content),
             id,
@@ -338,8 +360,16 @@ impl MemoryRecord {
         })
     }
 
-    /// Revalidates a stored shape (used on decode). Fails closed.
+    /// Revalidates a record before writing it to a store.
     pub fn revalidate(&self) -> Result<(), MemoryError> {
+        validate_anchors(self.kind, &self.anchors)?;
+        self.revalidate_persisted()
+    }
+
+    /// Historic rows may lack anchors. They remain readable by ID and are
+    /// excluded from context by `is_context_eligible`.
+    pub fn revalidate_persisted(&self) -> Result<(), MemoryError> {
+        check_distinct_supersession(&self.id, self.supersedes.as_ref())?;
         if self.content_hash != content_hash(&self.content) {
             return Err(MemoryError::Conflict(format!(
                 "content hash mismatch for {}",
@@ -376,12 +406,13 @@ impl MemoryRecord {
     }
 
     fn ensure_validator(&self, validator: &str) -> Result<(), MemoryError> {
-        if validator.trim().is_empty() {
+        let validator = validator.trim();
+        if validator.is_empty() {
             return Err(MemoryError::InvalidInput(
                 "validator must be non-empty".to_owned(),
             ));
         }
-        if validator == self.author_ref {
+        if validator == self.author_ref.trim() {
             return Err(MemoryError::UntrustedPromotion(format!(
                 "author {} cannot validate own memory {}",
                 self.author_ref, self.id
@@ -408,7 +439,7 @@ impl MemoryRecord {
             ));
         }
         self.trust_state = TrustState::Confirmed;
-        self.last_verified_at = now;
+        self.last_verified_at = self.last_verified_at.max(now);
         Ok(())
     }
 
@@ -429,6 +460,11 @@ impl MemoryRecord {
                 "cannot contradict memory in state {}",
                 self.trust_state.as_str()
             )));
+        }
+        for reference in evidence {
+            if !self.source_refs.contains(&reference) {
+                self.source_refs.push(reference);
+            }
         }
         self.trust_state = TrustState::Contradicted;
         Ok(())
@@ -463,6 +499,7 @@ impl MemoryRecord {
 
     /// SUPERSEDE: successor must be `Confirmed` and name this record (M-11).
     pub fn supersede_by(&mut self, successor: &MemoryRecord) -> Result<(), MemoryError> {
+        check_distinct_supersession(&self.id, Some(&successor.id))?;
         if self.trust_state == TrustState::Superseded {
             return Err(MemoryError::AlreadySuperseded(self.id.to_string()));
         }
@@ -502,8 +539,18 @@ impl MemoryRecord {
     pub fn is_context_eligible(&self, now: u64) -> bool {
         self.trust_state == TrustState::Confirmed
             && self.sensitivity != Sensitivity::Secret
+            && validate_anchors(self.kind, &self.anchors).is_ok()
             && self.expires_at.is_none_or(|exp| exp > now)
     }
+}
+
+fn validate_anchors(kind: MemoryKind, anchors: &[AnchorFingerprint]) -> Result<(), MemoryError> {
+    if kind != MemoryKind::Episodic && anchors.is_empty() {
+        return Err(MemoryError::InvalidInput(
+            "non-episodic memory requires at least one anchor".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Named thing memories attach to (ADR-0012 entities).

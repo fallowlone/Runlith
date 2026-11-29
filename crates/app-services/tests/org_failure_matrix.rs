@@ -383,8 +383,13 @@ fn over_quota_and_idempotency_evasion_refuse() {
         svc.check_quota(&org.id, 1, 50_100),
         Err(OrgError::OverQuota(_))
     ));
-    // Outside the quota window the spend no longer counts.
-    svc.check_quota(&org.id, 1_000, 50_000 + 86_400_000)
+    // The 86_400 s window is 86_400_000 ms: the spend still counts at its edge
+    // and no longer counts once both entries are older than the window.
+    assert!(matches!(
+        svc.check_quota(&org.id, 1_000, 50_000 + 86_400_000),
+        Err(OrgError::OverQuota(_))
+    ));
+    svc.check_quota(&org.id, 1_000, 50_100 + 86_400_000 + 1)
         .unwrap();
     std::fs::remove_file(db).ok();
 }

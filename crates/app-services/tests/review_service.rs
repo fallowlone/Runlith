@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_runtime::{AttemptId, Execution, ExecutionId, ProviderRef};
 use app_services::{
-    B1ReviewInput, DenyPresence, FixedClock, PresenceError, ReviewAdmissionDecision,
-    ReviewAdmissionQuery, ReviewService, ReviewServiceError, TestPresenceAuthority,
+    B1ReviewInput, DenyPresence, FixedClock, FreshPresenceProof, PresenceAuthority, PresenceError,
+    ReviewAdmissionDecision, ReviewAdmissionQuery, ReviewService, ReviewServiceError,
+    TestPresenceAuthority,
 };
 use storage_sqlite::{EventType, NewJournalEvent, SqliteStore};
 use task_domain::{Project, ProjectId, Task, TaskId};
@@ -163,6 +164,90 @@ fn setting_change_without_presence_refuses() {
         error,
         ReviewServiceError::Presence(PresenceError::ControlHostUnavailable)
     ));
+}
+
+struct FixedProof(FreshPresenceProof);
+
+impl PresenceAuthority for FixedProof {
+    fn prove(&self, _operation: &str, _digest: &str) -> Result<FreshPresenceProof, PresenceError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn returned_presence_proof_must_match_the_requested_operation_and_digest() {
+    let (mut store, path) = open_store("binding-mismatch");
+    seed_task(&mut store);
+    let mut service = ReviewService::attach(store, FixedClock(NOW));
+    let operation =
+        ReviewService::<FixedClock>::setting_change_operation(1, &policy::ReviewPath::B1);
+    let presence = TestPresenceAuthority::new(NOW);
+    for operation in [operation.as_str(), "another-operation"] {
+        let proof = FixedProof(presence.prove(operation, &sha(b'f')).unwrap());
+        assert!(matches!(
+            service.change_review_path(&proof, "T-SVC", policy::ReviewPath::B1),
+            Err(ReviewServiceError::Presence(PresenceError::MalformedProof(
+                _
+            ))),
+        ));
+    }
+    service
+        .change_review_path(&presence, "T-SVC", policy::ReviewPath::B1)
+        .unwrap();
+    drop(service);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn failed_review_persistence_leaves_the_proof_available_for_an_exact_retry() {
+    let (mut store, path) = open_store("atomic-review");
+    seed_task(&mut store);
+    store
+        .record_reviewer_profile(
+            &policy::ReviewerProfile::new("owner-primary", 1, "key:platform-1").unwrap(),
+        )
+        .unwrap();
+    let mut service = ReviewService::attach(store, FixedClock(NOW));
+    let presence = TestPresenceAuthority::new(NOW);
+    service
+        .change_review_path(&presence, "T-SVC", policy::ReviewPath::B1)
+        .unwrap();
+
+    let mut oversized = review_input("review-oversized", None);
+    oversized.evidence_refs = (0..128)
+        .map(|index| format!("effect-{index:03}-{}", "x".repeat(245)))
+        .collect();
+    let error = service.record_b1_review(&presence, oversized).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("encoded review evidence refs exceeds"),
+        "{error}"
+    );
+
+    let input = review_input("review-retry", None);
+    let operation = ReviewService::<FixedClock>::b1_review_operation(&input.record_id);
+    let proof = FixedProof(
+        presence
+            .prove(&operation, &input.reviewer_input_digest)
+            .unwrap(),
+    );
+    let fault = rusqlite::Connection::open(&path).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER reject_review_for_test BEFORE INSERT ON review_records
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+    assert!(service.record_b1_review(&proof, input.clone()).is_err());
+    fault
+        .execute_batch("DROP TRIGGER reject_review_for_test;")
+        .unwrap();
+    let accepted = service.record_b1_review(&proof, input).unwrap();
+    assert_eq!(accepted.reviewer_nonce(), proof.0.nonce());
+    drop(fault);
+    drop(service);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]

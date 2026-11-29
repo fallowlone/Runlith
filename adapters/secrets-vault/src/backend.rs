@@ -62,14 +62,12 @@ impl VaultBackend {
         password.validate_for_setting()?;
         let phrase = RecoveryPhrase::generate(word_count)?;
         let (envelope, dek) = Envelope::create(password, &phrase, params)?;
-        write_new_file(&path, &envelope.to_bytes()).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                VaultError::AlreadyExists
-            } else {
-                VaultError::Io
-            }
-        })?;
-        sync_parent(&path)?;
+        write_vault_file(
+            &path,
+            &envelope.to_bytes(),
+            PublishMode::Create,
+            File::sync_all,
+        )?;
         let vault = Self {
             path,
             dek: Mutex::new(Some(dek)),
@@ -293,9 +291,26 @@ fn read_envelope(path: &Path) -> Result<Envelope, VaultError> {
     Envelope::parse(&bytes)
 }
 
-/// Atomic replace: private temp file in the same directory, flushed, renamed
-/// over the vault, then the directory entry flushed.
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    write_vault_file(path, bytes, PublishMode::Replace, File::sync_all)
+}
+
+enum PublishMode {
+    Create,
+    Replace,
+}
+
+fn write_vault_file(
+    path: &Path,
+    bytes: &[u8],
+    mode: PublishMode,
+    sync_directory: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<(), VaultError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory = File::open(parent).map_err(|_| VaultError::Io)?;
     let suffix: String = random_array::<8>()?
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -303,29 +318,66 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let mut temp = path.as_os_str().to_owned();
     temp.push(format!(".tmp-{suffix}"));
     let temp = PathBuf::from(temp);
-    let result = write_new_file(&temp, bytes)
-        .and_then(|()| fs::rename(&temp, path))
-        .map_err(|_| VaultError::Io)
-        .and_then(|()| sync_parent(path));
-    if result.is_err() {
-        // Best effort: the original error is what the caller needs.
+    write_new_file(&temp, bytes).map_err(|_| VaultError::Io)?;
+    let published = match mode {
+        PublishMode::Create => publish_new_file(&temp, path),
+        PublishMode::Replace => fs::rename(&temp, path),
+    };
+    if let Err(error) = published {
         let _ = fs::remove_file(&temp);
+        return Err(match mode {
+            PublishMode::Create if error.kind() == io::ErrorKind::AlreadyExists => {
+                VaultError::AlreadyExists
+            }
+            _ => VaultError::Io,
+        });
     }
-    result
+    if let Err(error) = sync_directory(&directory) {
+        eprintln!(
+            "vault file published; directory sync failed ({:?})",
+            error.kind()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "redox"
+))]
+fn publish_new_file(temp: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, temp, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+#[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "redox"
+)))]
+fn publish_new_file(temp: &Path, path: &Path) -> io::Result<()> {
+    fs::hard_link(temp, path)?;
+    fs::remove_file(temp)
 }
 
 /// Creates `path` (never replacing), owner read/write only, and flushes it.
 /// A partial file is removed on failure.
 #[cfg(unix)]
 fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    let result = file
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all());
     if result.is_err() {
         let _ = fs::remove_file(path);
     }
@@ -339,16 +391,6 @@ fn write_new_file(_path: &Path, _bytes: &[u8]) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
-fn sync_parent(path: &Path) -> Result<(), VaultError> {
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| VaultError::Io)
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
@@ -358,6 +400,40 @@ mod tests {
     use super::*;
 
     const MATERIAL: &[u8] = b"material-0123456789";
+
+    #[test]
+    fn post_publish_sync_failure_keeps_the_acknowledged_vault_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("vault");
+        let failed_sync = |_: &File| Err(io::Error::other("fixture sync failure"));
+        write_vault_file(
+            &path,
+            b"complete initial envelope",
+            PublishMode::Create,
+            failed_sync,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete initial envelope");
+        assert_eq!(
+            write_vault_file(
+                &path,
+                b"must not overwrite",
+                PublishMode::Create,
+                File::sync_all
+            ),
+            Err(VaultError::AlreadyExists)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"complete initial envelope");
+        write_vault_file(
+            &path,
+            b"complete replacement",
+            PublishMode::Replace,
+            failed_sync,
+        )
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"complete replacement");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     fn password(value: &str) -> Password {
         Password::new(value.to_owned()).unwrap()

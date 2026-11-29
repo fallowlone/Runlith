@@ -3,13 +3,13 @@ import { api } from "../lib/api";
 import { BRANCH, COMMITS, CRITERIA, FILES, PLAN_ROWS, SCOPE } from "../lib/demo";
 import type { Route, Tab } from "../lib/router";
 import { useResource } from "../lib/useResource";
-import { Empty, ErrorState, SourceChip, StateLabel, VerdictLabel } from "../components/Feedback";
+import { Empty, ErrorState, SkeletonRows, SourceChip, StateLabel, VerdictLabel } from "../components/Feedback";
 import { Icon, type IconName } from "../components/Icon";
 import { CrumbBar } from "../components/TopBar";
 
 type Props = {
   taskId: string;
-  task: TaskDto | undefined;
+  connected: boolean;
   tab: Tab;
   navigate: (route: Route) => void;
   onAskFile: (path: string) => void;
@@ -28,7 +28,9 @@ const FILE_WORDS: Partial<Record<Intl.LDMLPluralRule, string>> = { one: "фай�
 const FILES_NOTE = `${FILES.length} ${FILE_WORDS[new Intl.PluralRules("ru").select(FILES.length)] ?? "файлов"}`;
 const VERIFIED_NOTE = `${CRITERIA.filter(([verdict]) => verdict === "verified").length} из ${CRITERIA.length} проверено`;
 
-export function TaskWorkspace({ taskId, task, tab, navigate, onAskFile }: Props) {
+export function TaskWorkspace({ taskId, connected, tab, navigate, onAskFile }: Props) {
+  const [result, reload] = useResource(() => api.task(taskId), `task:${taskId}:${connected}`);
+  const task = result.status === "ok" ? result.data : undefined;
   const toTab = (next: Tab) => navigate({ name: "task", id: taskId, tab: next });
   return (
     <main className="tile">
@@ -54,33 +56,31 @@ export function TaskWorkspace({ taskId, task, tab, navigate, onAskFile }: Props)
             </a>
           ))}
         </nav>
-        {tab === "overview" && <OverviewTab taskId={taskId} task={task} navigate={navigate} />}
-        {tab === "plan" && <PlanTab />}
-        {tab === "changes" && <ChangesTab onAskFile={onAskFile} />}
-        {tab === "evidence" && <EvidenceTab />}
-        {tab === "history" && <HistoryTab />}
+        {result.status === "loading" && <SkeletonRows label="Задача загружается" />}
+        {result.status === "error" && <ErrorState error={result.error} onRetry={reload} />}
+        {task && tab === "overview" && <OverviewTab task={task} navigate={navigate} />}
+        {task && tab === "plan" && <PlanTab />}
+        {task && tab === "changes" && <ChangesTab onAskFile={onAskFile} />}
+        {task && tab === "evidence" && <EvidenceTab />}
+        {task && tab === "history" && <HistoryTab />}
       </div>
     </main>
   );
 }
 
-function OverviewTab({ taskId, task, navigate }: { taskId: string; task: TaskDto | undefined; navigate: (route: Route) => void }) {
-  const [deps, reload] = useResource(() => api.dependencies(taskId), taskId);
+function OverviewTab({ task, navigate }: { task: TaskDto; navigate: (route: Route) => void }) {
+  const [deps, reload] = useResource(() => api.dependencies(task.id), task.id);
   return (
     <>
       <div className="bento bento-2">
         <section className="card reveal" aria-labelledby="t-title">
-          <div className="card-head"><h2 id="t-title" className="title-4">Задача</h2><span className="spacer" />{task && <span className="chip chip-live">agentd</span>}</div>
-          {task ? (
-            <dl className="stack" style={{ margin: 0, gap: 8 }}>
-              <div className="row"><dt className="caption-5 muted" style={{ width: 96 }}>ID</dt><dd className="mono" style={{ margin: 0 }}>{task.id}</dd></div>
-              <div className="row"><dt className="caption-5 muted" style={{ width: 96 }}>Проект</dt><dd className="mono" style={{ margin: 0 }}>{task.projectId}</dd></div>
-              <div className="row"><dt className="caption-5 muted" style={{ width: 96 }}>Состояние</dt><dd style={{ margin: 0 }}><StateLabel state={task.state} /> <span className="mono muted">{task.state}</span></dd></div>
-              <div className="row" style={{ alignItems: "flex-start" }}><dt className="caption-5 muted" style={{ width: 96, flex: "none" }}>Цель</dt><dd className="body-6" style={{ margin: 0 }}>{task.objective}</dd></div>
-            </dl>
-          ) : (
-            <p className="caption-5 muted">Задача не найдена в текущем списке проекта.</p>
-          )}
+          <div className="card-head"><h2 id="t-title" className="title-4">Задача</h2><span className="spacer" /><span className="chip chip-live">agentd</span></div>
+          <dl className="stack" style={{ margin: 0, gap: 8 }}>
+            <div className="row"><dt className="caption-5 muted" style={{ width: 96 }}>ID</dt><dd className="mono" style={{ margin: 0 }}>{task.id}</dd></div>
+            <div className="row"><dt className="caption-5 muted" style={{ width: 96 }}>Проект</dt><dd className="mono" style={{ margin: 0 }}>{task.projectId}</dd></div>
+            <div className="row"><dt className="caption-5 muted" style={{ width: 96 }}>Состояние</dt><dd style={{ margin: 0 }}><StateLabel state={task.state} /> <span className="mono muted">{task.state}</span></dd></div>
+            <div className="row" style={{ alignItems: "flex-start" }}><dt className="caption-5 muted" style={{ width: 96, flex: "none" }}>Цель</dt><dd className="body-6" style={{ margin: 0 }}>{task.objective}</dd></div>
+          </dl>
         </section>
         <section className="card list reveal" aria-labelledby="d-title" style={{ ["--i" as string]: 1 }}>
           <div className="card-head"><h2 id="d-title" className="title-4">Зависит от</h2><span className="spacer" />{deps.status === "ok" && <SourceChip source={deps.source} />}</div>

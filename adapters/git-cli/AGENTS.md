@@ -22,6 +22,10 @@ Derived navigation under [adapters](../AGENTS.md); canonical policy: [AGENT.md](
 - [Repository boundary validation](src/runner.rs) walks to the discovered `.git`, validates linked
   worktree backreferences and compares canonical common-directory identity with `TrustedCommonGit`.
   This validation runs at operation time, including status, diff and cleanup.
+- [Discovery parity](src/runner.rs) accounts for both worktree metadata and bare repositories.
+  It validates the configuration of the discovered repository and refuses an ambiguous boundary.
+- [Status and diff](src/observe.rs) pass `--ignore-submodules=all`, so Git never spawns a child `git status`
+  inside a gitlink directory whose embedded-repository config was not scanned.
 - [Config admission](src/runner.rs) scans local and enabled per-worktree config without includes;
   executable filters/diff drivers, includes and selected core redirections fail closed.
 - [Runner bounds](src/runner.rs) cap each output stream at 1 MiB and child runtime at 30 seconds;

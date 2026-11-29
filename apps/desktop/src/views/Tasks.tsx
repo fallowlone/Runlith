@@ -54,9 +54,9 @@ function inFilter(task: TaskDto, filter: Filter): boolean {
 function DependsCell({ task, blockedBy }: { task: TaskDto; blockedBy: string[] }) {
   const waits = blockedBy.length > 0 && !["closed", "active"].includes(presentState(task.state).group);
   return (
-    <span role="cell" className="mono muted ellip" title={task.dependsOn.join(", ")}>
-      {task.dependsOn.length === 0 ? "—" : task.dependsOn.join(", ")}
-      {waits && <span className="state wait"> · ждёт зависимости</span>}
+    <span role="cell" className="task-dependencies" title={task.dependsOn.join(", ")}>
+      {waits && <span className="state wait">ждёт зависимости</span>}
+      <span className="mono muted ellip">{task.dependsOn.length === 0 ? "—" : task.dependsOn.join(", ")}</span>
     </span>
   );
 }
@@ -143,25 +143,29 @@ export function Tasks({ tasks, reload, navigate, query, onQuery, hasProject }: P
                 <span role="columnheader">Цель</span>
                 <span role="columnheader">Зависит от</span>
               </div>
-              {visible.map((task) => (
-                <a
-                  key={task.id}
-                  className={`tr cols-task-list${filter === "all" && presentState(task.state).group === "ready" ? " tr-next" : ""}`}
-                  role="row"
-                  href="#"
-                  tabIndex={task.id === tabStopId ? 0 : -1}
-                  onFocus={() => setActiveId(task.id)}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    navigate({ name: "task", id: task.id, tab: "overview" });
-                  }}
-                >
-                  <span role="cell"><StateLabel state={task.state} /></span>
-                  <span role="cell" className="mono muted ellip">{task.id}</span>
-                  <span role="cell" className="ellip">{task.objective}</span>
-                  <DependsCell task={task} blockedBy={openDependencies(task, byId)} />
-                </a>
-              ))}
+              {visible.map((task) => {
+                const blockedBy = openDependencies(task, byId);
+                const isNext = filter === "all" && presentState(task.state).group === "ready" && blockedBy.length === 0;
+                return (
+                  <a
+                    key={task.id}
+                    className={`tr cols-task-list${isNext ? " tr-next" : ""}`}
+                    role="row"
+                    href="#"
+                    tabIndex={task.id === tabStopId ? 0 : -1}
+                    onFocus={() => setActiveId(task.id)}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      navigate({ name: "task", id: task.id, tab: "overview" });
+                    }}
+                  >
+                    <span role="cell"><StateLabel state={task.state} /></span>
+                    <span role="cell" className="mono muted ellip">{task.id}</span>
+                    <span role="cell" className="ellip">{task.objective}</span>
+                    <DependsCell task={task} blockedBy={blockedBy} />
+                  </a>
+                );
+              })}
             </div>
           )}
           {visible.length > 0 && (

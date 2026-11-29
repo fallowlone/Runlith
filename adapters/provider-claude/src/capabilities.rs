@@ -9,10 +9,10 @@
 //! the resulting booleans, never CLI versions or flag spellings.
 
 use std::ffi::OsStr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::bounded_detail;
-use crate::detect::CliVersion;
+use crate::detect::{capture_probe, find_on_path, probe_command, CliVersion};
 
 /// Timeout for the `--help` probe (local, non-interactive, no quota).
 const HELP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,7 +96,15 @@ impl ClaudeCapabilities {
 /// `None` when detection could not parse one).
 #[must_use]
 pub fn probe_capabilities(executable: &OsStr, version: Option<CliVersion>) -> ClaudeCapabilities {
-    let help = match probe_help(executable) {
+    probe_capabilities_with_cancel(executable, version, None)
+}
+
+pub fn probe_capabilities_with_cancel(
+    executable: &OsStr,
+    version: Option<CliVersion>,
+    cancel: Option<&crate::CancelFlag>,
+) -> ClaudeCapabilities {
+    let help = match probe_help(executable, cancel) {
         Some(help) => help,
         None => {
             return ClaudeCapabilities::degraded(bounded_detail(
@@ -104,6 +112,10 @@ pub fn probe_capabilities(executable: &OsStr, version: Option<CliVersion>) -> Cl
             ));
         }
     };
+    capabilities_from_help(&help, version)
+}
+
+fn capabilities_from_help(help: &str, version: Option<CliVersion>) -> ClaudeCapabilities {
     let structured_json = help.contains("--output-format") && help.contains("json");
     ClaudeCapabilities {
         non_interactive: help.contains("--print") || help.contains(" -p"),
@@ -114,7 +126,7 @@ pub fn probe_capabilities(executable: &OsStr, version: Option<CliVersion>) -> Cl
         permission_modes: help.contains("--permission-mode"),
         safe_mode: help.contains("--safe-mode"),
         tool_restriction: help.contains("--tools"),
-        mcp_tool_denial: help.contains("--disallowedTools") || help.contains("--disallowed-tools"),
+        mcp_tool_denial: help.contains("--disallowedTools"),
         system_prompt_override: help.contains("--system-prompt"),
         structured_answers: help.contains("--json-schema"),
         workspace_execution: true,
@@ -127,52 +139,17 @@ pub fn probe_capabilities(executable: &OsStr, version: Option<CliVersion>) -> Cl
 
 /// Runs `claude --help` with a short timeout and bounded capture.
 /// `None` on any transport failure (spawn, timeout, over-bound output).
-fn probe_help(executable: &OsStr) -> Option<String> {
-    let resolved = crate::detect::find_on_path(executable)?;
-    let mut child = crate::detect::probe_command(resolved.as_os_str(), "--help")
-        .spawn()
-        .ok()?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let stdout = child.stdout.take()?;
-                let mut buf = Vec::new();
-                use std::io::Read;
-                stdout
-                    .take((HELP_MAX_BYTES + 1) as u64)
-                    .read_to_end(&mut buf)
-                    .ok()?;
-                let _ = child.wait();
-                if buf.len() > HELP_MAX_BYTES {
-                    return None;
-                }
-                return Some(String::from_utf8_lossy(&buf).into_owned());
-            }
-            Ok(None) => {
-                if start.elapsed() > HELP_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => return None,
-        }
-    }
+fn probe_help(executable: &OsStr, cancel: Option<&crate::CancelFlag>) -> Option<String> {
+    let resolved = find_on_path(executable)?;
+    let (_, output) = capture_probe(
+        &mut probe_command(resolved.as_os_str(), "--help"),
+        HELP_TIMEOUT,
+        HELP_MAX_BYTES,
+        cancel,
+    )
+    .ok()?;
+    Some(String::from_utf8_lossy(&output).into_owned())
 }
-
-/// The exact argv flags [`crate::build_argv`] may emit, for the probe
-/// contract test below: capability discovery must cover every flag the
-/// adapter can pass, so no flag is ever emitted unproven.
-#[cfg(test)]
-pub(crate) const EMITTED_FLAGS: &[&str] = &[
-    "-p",
-    "--safe-mode",
-    "--output-format",
-    "--permission-mode",
-    "--resume",
-];
 
 #[cfg(test)]
 mod tests {
@@ -180,20 +157,37 @@ mod tests {
 
     #[test]
     fn every_emitted_flag_has_a_capability_probe() {
-        // If argv ever gains a flag, this test forces the capability
-        // struct (and the help probe) to account for it.
-        let covered = [
-            ("-p", "non_interactive"),
-            ("--safe-mode", "safe_mode"),
-            ("--output-format", "structured_json"),
-            ("--permission-mode", "permission_modes"),
-            ("--resume", "session_resume"),
-        ];
-        for flag in EMITTED_FLAGS {
-            assert!(
-                covered.iter().any(|(f, _)| f == flag),
-                "emitted flag {flag:?} has no capability probe"
-            );
+        let config = crate::ClaudeConfig::default()
+            .proposal_only()
+            .with_system_prompt("role")
+            .unwrap()
+            .with_json_schema("{}")
+            .unwrap()
+            .with_permission_mode("plan")
+            .unwrap()
+            .with_resume_session("session-1")
+            .unwrap();
+        let argv = crate::build_argv(&config, "objective");
+        for flag in argv
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .take_while(|arg| *arg != "--")
+            .filter(|arg| arg.starts_with('-'))
+        {
+            let capability = capabilities_from_help(&format!("  {flag} <value> (json)"), None);
+            let detected = match flag {
+                "-p" => capability.non_interactive,
+                "--safe-mode" => capability.safe_mode,
+                "--output-format" => capability.structured_json,
+                "--tools" => capability.tool_restriction,
+                "--disallowedTools" => capability.mcp_tool_denial,
+                "--system-prompt" => capability.system_prompt_override,
+                "--json-schema" => capability.structured_answers,
+                "--permission-mode" => capability.permission_modes,
+                "--resume" => capability.session_resume,
+                _ => false,
+            };
+            assert!(detected, "emitted flag {flag:?} has no capability probe");
         }
     }
 
@@ -209,6 +203,28 @@ mod tests {
         // Adapter-implemented mechanics survive: they need no CLI.
         assert!(caps.workspace_execution);
         assert!(caps.cancellation);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn help_larger_than_a_pipe_buffer_still_yields_capabilities() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("runlith-help-buffer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("fake-claude");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\ndd if=/dev/zero bs=1024 count=192 2>/dev/null\nprintf '%s\\n' '--print --output-format json'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let caps = probe_capabilities(stub.as_os_str(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert!(caps.non_interactive);
+        assert!(caps.structured_json);
     }
 
     #[test]

@@ -56,7 +56,12 @@ impl Guard {
         };
         match guard.read_state() {
             Ok(_) => {}
-            Err(error) if created && error.kind() == io::ErrorKind::NotFound => {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && (created
+                        || fs::symlink_metadata(vault)
+                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)) =>
+            {
                 guard.save(State::default())?
             }
             Err(_) => return Err(unavailable()),

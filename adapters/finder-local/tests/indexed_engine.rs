@@ -85,6 +85,62 @@ fn indexed_engine() -> IndexedFinder {
     IndexedFinder::new(Arc::new(StubRevision))
 }
 
+#[test]
+fn dirty_worktree_paging_refuses_a_reordered_result_set_at_the_same_revision() {
+    let repo = ScratchRepo::with_files(&[("b.txt", b"needle b"), ("c.txt", b"needle c")]);
+    let revision = Arc::new(MutableRevision {
+        rev: Mutex::new("stubrev".to_owned()),
+        dirty: Mutex::new(true),
+    });
+    let search = IndexedFinder::new(revision);
+    let query = FinderQuery::new("needle", 1).unwrap();
+    let first = search.search(repo.root(), &query).unwrap();
+    let next = query
+        .clone()
+        .with_continuation(first.hits.continuation.unwrap());
+    assert_eq!(
+        search.search(repo.root(), &next).unwrap().hits.hits[0].path,
+        PathBuf::from("c.txt")
+    );
+    std::fs::write(repo.dir.join("a.txt"), b"needle a").unwrap();
+    assert!(matches!(
+        search.search(repo.root(), &next),
+        Err(FinderError::InvalidContinuation { .. })
+    ));
+    assert_eq!(
+        search.search(repo.root(), &query).unwrap().hits.hits[0].path,
+        PathBuf::from("a.txt")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_root_uses_the_same_revision_and_matches_as_the_real_directory() {
+    let repo = ScratchRepo::with_files(&[("repo/entry.txt", b"exact search word\n")]);
+    let real = RepoRoot::new(repo.dir.join("repo")).unwrap();
+    let link = repo.dir.join("alias");
+    std::os::unix::fs::symlink(real.as_path(), &link).unwrap();
+    let alias = RepoRoot::new(link).unwrap();
+    let query = FinderQuery::new("exact search", 10).unwrap();
+    let scan = scan_engine();
+    let indexed = indexed_engine();
+
+    let expected = scan.search(&real, &query).unwrap();
+    assert_eq!(expected.hits.total_hits, 1);
+    let aliased_scan = scan.search(&alias, &query).unwrap();
+    let aliased_index = indexed.search(&alias, &query).unwrap();
+    let aliased_fallback = indexed_engine()
+        .with_max_snapshot_bytes(0)
+        .search(&alias, &query)
+        .unwrap();
+    assert_eq!(expected.provenance.root, real);
+    for outcome in [aliased_scan, aliased_index, aliased_fallback] {
+        assert_outcomes_equal(&expected, &outcome);
+        assert_eq!(outcome.provenance.root, alias);
+        assert_eq!(outcome.provenance.revision, expected.provenance.revision);
+    }
+}
+
 /// Outcomes must match field-for-field (provenance rev aside: both
 /// bind `stubrev` here anyway).
 fn assert_outcomes_equal(scan: &SearchOutcome, indexed: &SearchOutcome) {

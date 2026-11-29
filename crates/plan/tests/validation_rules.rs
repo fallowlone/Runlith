@@ -245,6 +245,28 @@ fn v2_referential_integrity_rejects_unknown_update_target() {
 }
 
 #[test]
+fn repeated_updates_to_one_node_are_refused() {
+    let graph = base_graph();
+    let mut cs = valid_changeset();
+    cs.node_updates = vec![
+        NodeUpdate {
+            target: nid("a"),
+            scope: None,
+            risk_class: None,
+            required_gate: Some(GateUpdate::Clear),
+        },
+        NodeUpdate {
+            target: nid("a"),
+            scope: None,
+            risk_class: Some(RiskClass::High),
+            required_gate: Some(GateUpdate::Set(GateRef::new("human-review").unwrap())),
+        },
+    ];
+    cs.proposal_hash = compute_proposal_hash(&cs);
+    assert_eq!(refusal_code(&graph, &cs, &ctx()), "MALFORMED_PROPOSAL");
+}
+
+#[test]
 fn v2_referential_integrity_rejects_update_of_node_removed_by_same_changeset() {
     let graph = base_graph();
     let mut cs = valid_changeset();
@@ -1513,6 +1535,9 @@ fn criterion_statement_is_bounded_and_bound_into_proposal_hash() {
         "a\u{2028}b",
         "a\u{202E}b",
         "a\u{2067}b",
+        "a\u{200E}b",
+        "a\u{200F}b",
+        "a\u{061C}b",
         &"x".repeat(plan_domain::MAX_CRITERION_STATEMENT_BYTES + 1),
     ] {
         assert!(base.clone().with_statement(bad).is_err(), "{bad:?}");

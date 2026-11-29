@@ -6,6 +6,10 @@
 use crate::error::{DomainError, DomainResult};
 use crate::id::ProjectId;
 
+/// Upper bound in bytes on one Project name at admission (see
+/// [`crate::MAX_TASK_OBJECTIVE_BYTES`] for why stored text is bounded).
+pub const MAX_PROJECT_NAME_BYTES: usize = 4096;
+
 /// A durable unit of work ownership grouping related tasks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
@@ -26,6 +30,18 @@ impl Project {
         })
     }
 
+    /// Admission check for a Project about to be persisted: the name must
+    /// stay within [`MAX_PROJECT_NAME_BYTES`]. Separate from [`Project::new`]
+    /// so stored rows keep loading.
+    pub fn ensure_admissible_size(&self) -> DomainResult<()> {
+        if self.name.len() > MAX_PROJECT_NAME_BYTES {
+            return Err(DomainError::input(format!(
+                "project name exceeds {MAX_PROJECT_NAME_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+
     /// Project identity.
     #[must_use]
     pub fn id(&self) -> &ProjectId {
@@ -42,6 +58,18 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_limits_the_name_but_new_still_restores_larger_stored_rows() {
+        let id = ProjectId::new("P-1").unwrap();
+        let at_limit = Project::new(id.clone(), "n".repeat(MAX_PROJECT_NAME_BYTES)).unwrap();
+        assert!(at_limit.ensure_admissible_size().is_ok());
+        let over = Project::new(id, "n".repeat(MAX_PROJECT_NAME_BYTES + 1)).unwrap();
+        assert!(matches!(
+            over.ensure_admissible_size(),
+            Err(DomainError::InvalidInput(_))
+        ));
+    }
 
     #[test]
     fn project_holds_id_and_name() {

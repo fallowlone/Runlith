@@ -29,12 +29,27 @@ type Props = {
 
 const UNDO_MS = 8000;
 const NOTE_MS = 4000;
+const MAX_WIDGETS = 24;
 const STOCK_BLOCKS: Record<string, string> = {
   summary: "Сводка", states: "Состояния задач", graph: "Граф зависимостей", commits: "Коммиты по неделям", branch: "Ветка", attention: "Требует внимания",
 };
 
 const widgetName = (widget: Widget): string =>
   widget.kind === "metric" ? sourceMeta(widget.source.type).title : STOCK_BLOCKS[widget.block] ?? widget.block;
+
+function restoreWithNewSpans(before: Widget[], stock: Widget[], current: Widget[]): Widget[] {
+  const stockSpans = new Map(stock.map((widget) => [widget.id, widget.span]));
+  const resized = new Map(current
+    .filter((widget) => stockSpans.has(widget.id) && stockSpans.get(widget.id) !== widget.span)
+    .map((widget) => [widget.id, widget]));
+  const restored = before.map((widget) => {
+    const update = resized.get(widget.id);
+    if (!update) return widget;
+    resized.delete(widget.id);
+    return { ...widget, span: update.span };
+  });
+  return [...restored, ...resized.values()];
+}
 
 /** `undo` works on the current list, so a change made after the removal survives. */
 type Toast = { text: string; undo?: (current: Widget[]) => Widget[] };
@@ -50,6 +65,7 @@ export function Overview({ projectName, tasks, decisions, reload, navigate, quer
   const focusAfter = useRef<string | null>(null);
   const flip = useFlip(grid);
   const layout = dashboard.layout;
+  const atCapacity = (layout?.widgets.length ?? 0) >= MAX_WIDGETS;
 
   useEffect(() => {
     if (!toast) return undefined;
@@ -96,7 +112,7 @@ export function Overview({ projectName, tasks, decisions, reload, navigate, quer
     api.dashboardStock().then(
       ({ data }) => {
         change(data.widgets);
-        setToast({ text: "Главная сброшена", undo: () => before });
+        setToast({ text: "Главная сброшена", undo: (current) => restoreWithNewSpans(before, data.widgets, current) });
       },
       (error: unknown) => setToast({ text: `Не удалось вернуть главную: ${toUiError(error).message}` }),
     );
@@ -104,19 +120,25 @@ export function Overview({ projectName, tasks, decisions, reload, navigate, quer
 
   const undo = (): void => {
     if (!layout || !toast?.undo) return;
-    change(toast.undo(layout.widgets));
+    const restored = toast.undo(layout.widgets);
+    if (restored.length > MAX_WIDGETS) {
+      heading.current?.focus();
+      setToast({ text: "Отмена сброса превысит лимит виджетов." });
+      return;
+    }
+    change(restored);
     setToast(null);
     heading.current?.focus();
   };
 
   const add = (widget: Widget): void => {
-    if (!layout) return;
+    if (!layout || atCapacity) return;
     focusAfter.current = widget.id;
     flip(() => {
       dashboard.commit({ ...layout, widgets: [...layout.widgets, widget] });
       setDraftSpan(null);
     });
-    setToast({ text: "Виджет добавлен и сохранён" });
+    setToast({ text: "Виджет добавлен" });
   };
 
   const lastRepo = [...(layout?.widgets ?? [])].reverse().find((widget) => widget.kind === "metric");
@@ -170,6 +192,9 @@ export function Overview({ projectName, tasks, decisions, reload, navigate, quer
             <p className="caption-5"><b>Раскладка не сохранена.</b> {dashboard.saveError.message}</p>
           </div>
         )}
+        {isEditing && atCapacity && (
+          <p className="caption-5 muted" role="status">На главной уже {MAX_WIDGETS} виджета. Удалите один, чтобы добавить новый.</p>
+        )}
 
         {layout && (
           <div ref={grid} className="widget-grid">
@@ -191,7 +216,7 @@ export function Overview({ projectName, tasks, decisions, reload, navigate, quer
               </div>
             ))}
 
-            {draftSpan !== null && (
+            {!atCapacity && draftSpan !== null && (
               <div className={`widget-cell${draftSpan === 2 ? " widget-span-2" : ""}`} data-widget-id="draft">
                 <WidgetAuthor
                   span={draftSpan}
@@ -205,7 +230,7 @@ export function Overview({ projectName, tasks, decisions, reload, navigate, quer
                 />
               </div>
             )}
-            {draftSpan === null && (isEditing || layout.widgets.length === 0) && (
+            {!atCapacity && draftSpan === null && (isEditing || layout.widgets.length === 0) && (
               <div className="widget-cell" data-widget-id="add">
                 <button className="widget-add" type="button" onClick={() => flip(() => { setEditing(true); setDraftSpan(1); })}>
                   <Icon name="plus" small />

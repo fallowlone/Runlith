@@ -103,16 +103,20 @@ pub use review_service::{
 pub use runtime_service::{AppliedExecution, PlannedExecution, RuntimeService};
 pub use secret_redaction::{redact_line, redact_lines, REDACTED};
 pub use security_service::{
-    G6Authorization, G6SecurityError, G6SecurityService, PrivilegedOperation, ProcessSecuritySpec,
+    G6Authorization, G6SecurityError, G6SecurityService, PrivilegedOperation,
+    ProcessOperationOutcome, ProcessSecuritySpec,
 };
 pub use takeover::{
     AuthoredField, HandoffPacket, TakeoverAdmission, TakeoverRecordId, TakeoverStatus,
 };
-pub use task_service::{AppliedTransition, PlannedTransition, ReconcileReport, TaskService};
+pub use task_service::{
+    AppliedTransition, InterruptedAttemptReport, PlannedTransition, ReconcileReport, TaskService,
+};
 pub use verification_execution::{
-    default_resolve_verification_program, validate_plan_commands, ExecutableResolver, PlanRefusal,
-    VerificationExecutionError, VerificationExecutionRequest, VerificationRunner, VerifiedCommand,
-    DEFAULT_STREAM_CAP_BYTES, DEFAULT_VERIFICATION_TIMEOUT_SECS, VERIFICATION_RUNNER_REF,
+    default_resolve_verification_program, validate_plan_commands, CancelCheck, ExecutableResolver,
+    PlanRefusal, VerificationExecutionError, VerificationExecutionRequest, VerificationRunner,
+    VerifiedCommand, DEFAULT_STREAM_CAP_BYTES, DEFAULT_VERIFICATION_TIMEOUT_SECS,
+    VERIFICATION_RUNNER_REF,
 };
 pub use verification_levels::{
     derive_commands, detect_ecosystem, plan_verification, required_kinds_for_level,

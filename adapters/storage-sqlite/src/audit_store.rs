@@ -1,6 +1,6 @@
 //! Append-oriented Security Audit persistence (TASK-0066).
 
-use rusqlite::{params, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use security_audit::{
     AuditCapability, NewSecurityAuditRecord, SecurityAuditAuthor, SecurityAuditError,
     SecurityAuditEvent, SecurityAuditId, SecurityAuditOutcome, SecurityAuditRecord,
@@ -27,7 +27,8 @@ impl SqliteStore {
     }
 
     pub fn list_security_audit_ordered(&self) -> StorageResult<Vec<SecurityAuditRecord>> {
-        let mut statement = self.connection().prepare(
+        let transaction = self.connection().unchecked_transaction()?;
+        let mut statement = transaction.prepare(
             "SELECT seq, record_version, event_type, author, outcome, occurred_at_ms,
                     correlation_id, causation_id, operation_id, task_id, execution_id,
                     attempt_id, subject_kind, subject_id, policy_fingerprint, rule_id,
@@ -76,7 +77,7 @@ impl SqliteStore {
                     raw.seq
                 )));
             }
-            let fact = raw.to_fact(self)?;
+            let fact = raw.to_fact(&transaction)?;
             let expected_hash = hash_record(raw.seq, &raw.previous_hash, &fact);
             if raw.record_hash != expected_hash {
                 return Err(StorageError::Corrupt(format!(
@@ -93,7 +94,7 @@ impl SqliteStore {
                 record_hash: raw.record_hash,
             });
         }
-        let (head_seq, head_hash): (i64, String) = self.connection().query_row(
+        let (head_seq, head_hash): (i64, String) = transaction.query_row(
             "SELECT seq, record_hash FROM security_audit_head WHERE singleton = 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -107,6 +108,7 @@ impl SqliteStore {
                 "security audit head does not match persisted chain".to_owned(),
             ));
         }
+        transaction.commit()?;
         Ok(records)
     }
 
@@ -244,7 +246,7 @@ struct RawAuditRow {
 }
 
 impl RawAuditRow {
-    fn to_fact(&self, store: &SqliteStore) -> StorageResult<NewSecurityAuditRecord> {
+    fn to_fact(&self, connection: &Connection) -> StorageResult<NewSecurityAuditRecord> {
         if self.occurred_at_ms < 0 {
             return Err(StorageError::Corrupt(
                 "negative security audit timestamp".to_owned(),
@@ -262,7 +264,7 @@ impl RawAuditRow {
                 ))
             }
         };
-        let mut statement = store.connection().prepare(
+        let mut statement = connection.prepare(
             "SELECT capability_kind, workspace, scope
              FROM security_audit_capabilities WHERE audit_seq = ?1 ORDER BY position",
         )?;

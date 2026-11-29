@@ -17,9 +17,9 @@ use plan_domain::{
     VerificationMethod,
 };
 use storage_sqlite::{
-    ChildTaskMaterialization, CommitPlanRevisionRequest, EventType, NewHumanDecisionRequest,
-    NewJournalEvent, PlanCommitJournalEvidence, PlanRevisionLineage, SqliteStore, StorageError,
-    CHILD_TASK_MATERIALIZATION_PROVENANCE, SUPPORTED_SCHEMA_VERSION,
+    ApprovedPlanProposal, ChildTaskMaterialization, CommitPlanRevisionRequest, EventType,
+    NewHumanDecisionRequest, NewJournalEvent, PlanCommitJournalEvidence, PlanRevisionLineage,
+    SqliteStore, StorageError, CHILD_TASK_MATERIALIZATION_PROVENANCE, SUPPORTED_SCHEMA_VERSION,
 };
 use task_domain::{
     EvidenceRequirement, Project, ProjectId, RequirementKind, RequirementParam, SubjectBinding,
@@ -168,6 +168,72 @@ fn planning_input_policy_match_binds_full_requirement_shape() {
             "policy:outer"
         )
         .unwrap());
+}
+
+#[test]
+fn planning_input_policy_match_holds_for_criteria_whose_id_lengths_disagree_with_id_order() {
+    let db = TestDb::new("planning-input-criteria-order");
+    let mut store = db.open();
+    let criterion = |id: &str| plan_domain::AffectedParentCriterion {
+        id: cid(id),
+        method: VerificationMethod::AutomatedTest,
+        requirement: None,
+    };
+    // Snapshot order is by id: ["Docs updated", "Tests pass", "aa", "b"]. The
+    // length-prefixed identities ("1:b..", "2:aa..", "10:Tests..", "12:Docs..")
+    // sort differently as strings.
+    let criteria = vec![
+        criterion("b"),
+        criterion("Tests pass"),
+        criterion("aa"),
+        criterion("Docs updated"),
+    ];
+    let snapshot = PlanningInputSnapshot::new(
+        PlanBranchId::new("multi-criteria").unwrap(),
+        "task-root".to_owned(),
+        0,
+        ScopeBound::new(vec!["repo:src".to_owned()]).unwrap(),
+        RiskClass::Low,
+        criteria.clone(),
+        vec![evidence("multi-criteria")],
+        vec![],
+        None,
+        "policy:outer".to_owned(),
+    )
+    .unwrap();
+    store
+        .start_planning_run(
+            &snapshot,
+            &planning_evidence_key(&snapshot.triggering_evidence),
+            1,
+        )
+        .unwrap();
+
+    let matches = |candidate: &[plan_domain::AffectedParentCriterion]| {
+        store
+            .planning_input_policy_matches(
+                &snapshot.id,
+                "task-root",
+                &snapshot.scope_bound,
+                RiskClass::Low,
+                candidate,
+                &[],
+                None,
+                "policy:outer",
+            )
+            .unwrap()
+    };
+    assert!(
+        matches(&criteria),
+        "unchanged policy must match its snapshot"
+    );
+    let mut reversed = criteria.clone();
+    reversed.reverse();
+    assert!(matches(&reversed), "caller order must not matter");
+    assert!(
+        !matches(&criteria[..3]),
+        "a dropped criterion must still be reported as changed"
+    );
 }
 
 fn identity() -> PlannerIdentity {
@@ -1677,27 +1743,43 @@ fn risk_decision_consumption_rolls_back_when_plan_commit_fails_then_consumes_on_
         .unwrap();
 
     let expires_at = created_at + 60_000;
+    let request = NewHumanDecisionRequest {
+        task_id: task_id.clone(),
+        plan_branch_id: branch.clone(),
+        reason: HumanDecisionReason::RiskEscalation,
+        risk: RiskClass::High,
+        affected_scope: ScopeBound::new(vec!["repo:src/worker".to_owned()]).unwrap(),
+        options: vec![HumanContinuation::Resume],
+        recommendation: Some(HumanContinuation::Resume),
+        evidence: trigger.clone(),
+        proposal_hash: Some(changeset.proposal_hash.clone()),
+        approved_proposal: None,
+        plan_head: 0,
+        planning_input_snapshot_id: old_snapshot.id.clone(),
+        planning_input_fingerprint: old_snapshot.input_fingerprint.clone(),
+        policy_fingerprint: policy_fingerprint.clone(),
+        expires_at_ms: Some(expires_at),
+    };
+    let mut without_expiry = request.clone();
+    without_expiry.expires_at_ms = None;
+    assert!(matches!(
+        store.create_human_decision_request(without_expiry, created_at - 2),
+        Err(StorageError::ConstraintViolation(detail)) if detail.contains("requires an expiry")
+    ));
+    let mut mismatched = request.clone();
+    let mut other_proposal = changeset.clone();
+    other_proposal.reason = "different proposal".to_owned();
+    other_proposal.proposal_hash = plan_domain::compute_proposal_hash(&other_proposal);
+    mismatched.approved_proposal = Some(ApprovedPlanProposal {
+        changeset: other_proposal,
+        receipt_ref: PlanningCostReceiptRef::new("receipt-mismatched").unwrap(),
+    });
+    assert!(matches!(
+        store.create_human_decision_request(mismatched, created_at - 2),
+        Err(StorageError::ConstraintViolation(detail)) if detail.contains("hash must match")
+    ));
     let decision = store
-        .create_human_decision_request(
-            NewHumanDecisionRequest {
-                task_id: task_id.clone(),
-                plan_branch_id: branch.clone(),
-                reason: HumanDecisionReason::RiskEscalation,
-                risk: RiskClass::High,
-                affected_scope: ScopeBound::new(vec!["repo:src/worker".to_owned()]).unwrap(),
-                options: vec![HumanContinuation::Resume],
-                recommendation: Some(HumanContinuation::Resume),
-                evidence: trigger.clone(),
-                proposal_hash: Some(changeset.proposal_hash.clone()),
-                approved_proposal: None,
-                plan_head: 0,
-                planning_input_snapshot_id: old_snapshot.id.clone(),
-                planning_input_fingerprint: old_snapshot.input_fingerprint.clone(),
-                policy_fingerprint: policy_fingerprint.clone(),
-                expires_at_ms: Some(expires_at),
-            },
-            created_at - 2,
-        )
+        .create_human_decision_request(request, created_at - 2)
         .unwrap();
     store
         .resolve_human_decision(
@@ -2351,7 +2433,13 @@ fn child_materialization_commits_ready_children_and_reuses_them_on_exact_retry()
     let mut store = db.open();
     seed_child_parent(&mut store);
     let changeset = changeset(0, "materialize worker", &[evidence("child-attempt")]);
-    let child = materialized_child("worker", &changeset);
+    let mut child = materialized_child("worker", &changeset);
+    let mut snapshot = child.task.snapshot();
+    snapshot.prerequisites.push(
+        task_domain::Prerequisite::new(task_domain::PrerequisiteKind::CommandOnPath, "cargo")
+            .unwrap(),
+    );
+    child.task = Task::restore(snapshot).unwrap();
 
     commit_with_children(
         &mut store,

@@ -12,6 +12,43 @@ fn binary() -> std::path::PathBuf {
 }
 
 #[test]
+fn failed_keygen_write_can_be_retried_without_replacing_an_existing_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for kind in ["worker", "org"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generated.key");
+        let failure = Command::new("/bin/sh")
+            .args(["-c", "trap '' XFSZ && ulimit -f 0 && exec \"$@\"", "keygen"])
+            .arg(binary())
+            .args([kind, "keygen", "--secret-out"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(failure.status.code(), Some(1));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+
+        let keygen = || {
+            Command::new(binary())
+                .args([kind, "keygen", "--secret-out"])
+                .arg(&path)
+                .output()
+                .unwrap()
+        };
+        assert!(keygen().status.success());
+        let key = std::fs::read(&path).unwrap();
+        assert_eq!(key.len(), 64);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!keygen().status.success());
+        assert_eq!(std::fs::read(&path).unwrap(), key);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn worker_sign_accepts_private_file_and_stdin_and_rejects_raw_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("worker.key");

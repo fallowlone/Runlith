@@ -1,6 +1,6 @@
 use org::model::{
     AccountId, AccountRecord, EnvelopeId, MembershipId, MembershipRecord, OrgError, OrgPolicy,
-    OrganizationId, OrganizationRecord, SyncEnvelope, TeamId, TeamRecord, UsageEntry,
+    OrganizationId, OrganizationRecord, Role, SyncEnvelope, TeamId, TeamRecord, UsageEntry,
 };
 use org::port::OrgStorePort;
 use org_contract::run_org_store_contract;
@@ -53,6 +53,31 @@ impl OrgStorePort for InMemory {
         o.revalidate()?;
         let mut g = self.inner.lock().unwrap();
         put_new(&mut g.organizations, o.id.clone(), o, o.id.as_str())
+    }
+    fn put_organization_with_owner(
+        &mut self,
+        org: &OrganizationRecord,
+        owner: &MembershipRecord,
+    ) -> Result<(), OrgError> {
+        org.revalidate()?;
+        owner.revalidate()?;
+        if owner.org_id != org.id
+            || owner.role != Role::Owner
+            || owner.team_id.is_some()
+            || !owner.is_active()
+        {
+            return Err(OrgError::InvalidInput(
+                "initial owner must belong to the organization".to_owned(),
+            ));
+        }
+        let mut g = self.inner.lock().unwrap();
+        let mut organizations = g.organizations.clone();
+        let mut memberships = g.memberships.clone();
+        put_new(&mut organizations, org.id.clone(), org, org.id.as_str())?;
+        put_new(&mut memberships, owner.id.clone(), owner, owner.id.as_str())?;
+        g.organizations = organizations;
+        g.memberships = memberships;
+        Ok(())
     }
     fn load_organization(
         &self,

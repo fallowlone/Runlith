@@ -1,6 +1,7 @@
 //! Routine IPC dispatch (TASK-0193, G11): RoutineCoreRequest in,
 //! RoutineCoreResponse out over BackgroundService (ADR-0045).
 use app_services::background_service::{BackgroundService, DefineRequest};
+use app_services::{Clock, SystemClock};
 use background::model::{
     BackgroundError, CapabilityScope, RoutineDefinition, RoutineId, RoutineRun,
 };
@@ -95,6 +96,7 @@ pub fn dispatch<S: RoutineStorePort>(
     service: &mut BackgroundService<S>,
     request: RoutineCoreRequest,
 ) -> RoutineCoreResponse {
+    let now = SystemClock.now_millis();
     match request.payload {
         Some(routine_core_request::Payload::Define(define)) => {
             let scope = match CapabilityScope::parse(&define.capability_scope) {
@@ -110,7 +112,7 @@ pub fn dispatch<S: RoutineStorePort>(
                     budget_max_runs: define.budget_max_runs,
                     author_ref: define.author_ref,
                 },
-                define.now_millis,
+                now,
             ) {
                 Ok(def) => RoutineCoreResponse {
                     payload: Some(routine_core_response::Payload::Record(record_response(
@@ -125,7 +127,7 @@ pub fn dispatch<S: RoutineStorePort>(
                 Ok(v) => v,
                 Err(e) => return map_error(&e),
             };
-            match service.authorize(&id, &auth.authorizer_ref, auth.now_millis) {
+            match service.authorize(&id, &auth.authorizer_ref, now) {
                 Ok(def) => RoutineCoreResponse {
                     payload: Some(routine_core_response::Payload::Record(record_response(
                         &def,
@@ -167,15 +169,15 @@ pub fn dispatch<S: RoutineStorePort>(
                 Ok(v) => v,
                 Err(e) => return map_error(&e),
             };
-            match service.run_now(&id, req.now_millis, &req.evidence_ref) {
+            match service.run_now(&id, now, &req.evidence_ref) {
                 Ok(run) => RoutineCoreResponse {
                     payload: Some(routine_core_response::Payload::Run(run_response(&run))),
                 },
                 Err(e) => map_error(&e),
             }
         }
-        Some(routine_core_request::Payload::Tick(req)) => {
-            match service.tick_blocked(req.now_millis, crate::user_presence::REQUIRED_CAUSE) {
+        Some(routine_core_request::Payload::Tick(_)) => {
+            match service.tick_blocked(now, crate::user_presence::REQUIRED_CAUSE) {
                 Ok(runs) => RoutineCoreResponse {
                     payload: Some(routine_core_response::Payload::List(RoutineListResponse {
                         routines: Vec::new(),

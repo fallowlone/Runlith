@@ -146,7 +146,7 @@ mod macos {
     }
 
     fn seal_directories(dir: &File) -> Result<(), evaluation::EffectError> {
-        for name in read_directory_names(dir, b".", None)? {
+        for name in read_directory_names(dir, b".", None, usize::MAX)? {
             let name = name
                 .to_str()
                 .ok_or_else(|| failed("snapshot path is not supported"))?;
@@ -209,6 +209,7 @@ mod macos {
             directories: &mut directories,
             allow_root_git_pointer: false,
             require_sealed: true,
+            remaining_entries: MAX_CANDIDATE_ENTRIES,
             git_pointer: &mut git_pointer,
             total: &mut total,
             authorize: &mut |_, _| Ok(()),
@@ -246,7 +247,7 @@ mod macos {
         directory
             .set_permissions(Permissions::from_mode(0o700))
             .map_err(|_| failed("candidate snapshot directory removal refused"))?;
-        for name in read_directory_names(directory, b".", None)? {
+        for name in read_directory_names(directory, b".", None, usize::MAX)? {
             let component_text = name
                 .to_str()
                 .ok_or_else(|| failed("candidate snapshot entry name is unsupported"))?;
@@ -318,6 +319,7 @@ mod macos {
             directories: &mut directories,
             allow_root_git_pointer: true,
             require_sealed: false,
+            remaining_entries: MAX_CANDIDATE_ENTRIES + 1,
             git_pointer: &mut git_pointer,
             total: &mut total,
             authorize,
@@ -424,7 +426,10 @@ mod macos {
             authorize(&prefix, DescriptorReadOperation::OpenDirectory)?;
             let name = std::str::from_utf8(part)
                 .map_err(|_| failed("linked metadata path is unsupported"))?;
-            current = open_child_directory(&current, name)?;
+            let Some(next) = open_child_directory_if_present(&current, name)? else {
+                return Ok(None);
+            };
+            current = next;
             authorize(&prefix, DescriptorReadOperation::Metadata)?;
             if !current
                 .metadata()
@@ -481,6 +486,7 @@ mod macos {
         directories: &'a mut Vec<Vec<u8>>,
         allow_root_git_pointer: bool,
         require_sealed: bool,
+        remaining_entries: usize,
         git_pointer: &'a mut Option<Vec<u8>>,
         total: &'a mut u64,
         authorize: &'a mut ReadAuthorizer<'a>,
@@ -493,13 +499,17 @@ mod macos {
             prefix: &mut Vec<u8>,
             depth: usize,
         ) -> Result<(), evaluation::EffectError> {
-            if depth > evaluation::MAX_CANDIDATE_TREE_DEPTH
-                || self.files.len() > MAX_CANDIDATE_ENTRIES
-            {
+            if depth > evaluation::MAX_CANDIDATE_TREE_DEPTH {
                 return Err(failed("candidate snapshot exceeded bound"));
             }
             (self.authorize)(prefix, DescriptorReadOperation::ReadDirectory)?;
-            let mut entries = read_directory_names(directory, prefix, Some(self.authorize))?;
+            let mut entries = read_directory_names(
+                directory,
+                prefix,
+                Some(self.authorize),
+                self.remaining_entries,
+            )?;
+            self.remaining_entries -= entries.len();
             entries.sort();
             for name in entries {
                 let raw_name = name.as_bytes();
@@ -624,9 +634,6 @@ mod macos {
                         bytes,
                     });
                 }
-                if self.files.len() > MAX_CANDIDATE_ENTRIES {
-                    return Err(failed("candidate snapshot exceeded entry bound"));
-                }
             }
             Ok(())
         }
@@ -636,6 +643,7 @@ mod macos {
         directory: &File,
         path: &[u8],
         mut authorize: Option<&mut ReadAuthorizer<'_>>,
+        limit: usize,
     ) -> Result<Vec<OsString>, evaluation::EffectError> {
         let duplicate = unsafe { dup(directory.as_raw_fd()) };
         if duplicate < 0 {
@@ -680,6 +688,9 @@ mod macos {
             let bytes =
                 unsafe { std::slice::from_raw_parts(entry.name.as_ptr().cast::<u8>(), length) };
             if bytes != b"." && bytes != b".." {
+                if names.len() == limit {
+                    break Err(failed("candidate snapshot exceeded entry bound"));
+                }
                 names.push(OsString::from_vec(bytes.to_vec()));
             }
         };
@@ -792,18 +803,28 @@ mod macos {
     }
 
     fn open_child_directory(parent: &File, name: &str) -> Result<File, evaluation::EffectError> {
+        open_child_directory_if_present(parent, name)?
+            .ok_or_else(|| failed("snapshot path contains an unsupported entry"))
+    }
+
+    fn open_child_directory_if_present(
+        parent: &File,
+        name: &str,
+    ) -> Result<Option<File>, evaluation::EffectError> {
+        use rustix::fs::{openat, Mode, OFlags};
+        use rustix::io::Errno;
+
         let name = component(name)?;
-        let fd = unsafe {
-            openat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return Err(failed("snapshot path contains an unsupported entry"));
+        let flags = OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::NOFOLLOW
+            | OFlags::CLOEXEC
+            | OFlags::NONBLOCK;
+        match openat(parent, name.as_c_str(), flags, Mode::empty()) {
+            Ok(fd) => Ok(Some(File::from(fd))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(_) => Err(failed("snapshot path contains an unsupported entry")),
         }
-        Ok(unsafe { File::from_raw_fd(fd) })
     }
 
     fn component(value: &str) -> Result<CString, evaluation::EffectError> {
@@ -817,6 +838,51 @@ mod macos {
 
     fn failed(reason: &'static str) -> evaluation::EffectError {
         evaluation::EffectError::CaptureFailed(reason)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn directory_entries_count_against_one_walk_budget() {
+        let path = std::env::temp_dir().join(format!(
+            "runlith-candidate-entry-budget-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::create_dir_all(path.join("a/child")).unwrap();
+        std::fs::create_dir(path.join("b")).unwrap();
+        let scan = |limit| {
+            let root = open_directory(&path).unwrap();
+            let mut directories = Vec::new();
+            let mut authorize = |_: &[u8], _: DescriptorReadOperation| Ok(());
+            WalkState {
+                files: &mut Vec::new(),
+                directories: &mut directories,
+                allow_root_git_pointer: false,
+                require_sealed: false,
+                remaining_entries: limit,
+                git_pointer: &mut None,
+                total: &mut 0,
+                authorize: &mut authorize,
+            }
+            .walk(&root, &mut Vec::new(), 0)?;
+            Ok(directories)
+        };
+        let too_wide = scan(1);
+        let too_many = scan(2);
+        let all = scan(3);
+        std::fs::remove_dir_all(&path).unwrap();
+        for result in [too_wide, too_many] {
+            assert!(matches!(
+                result,
+                Err(evaluation::EffectError::CaptureFailed(
+                    "candidate snapshot exceeded entry bound"
+                ))
+            ));
+        }
+        assert_eq!(
+            all.unwrap(),
+            [b"a".to_vec(), b"a/child".to_vec(), b"b".to_vec()]
+        );
     }
 }
 

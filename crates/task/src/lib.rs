@@ -33,12 +33,13 @@ pub use dependency::validate_acyclic;
 pub use error::DomainError;
 pub use id::{ProjectId, TaskId};
 pub use prerequisite::{Prerequisite, PrerequisiteKind};
-pub use project::Project;
+pub use project::{Project, MAX_PROJECT_NAME_BYTES};
 pub use requirement::{
     EvidenceRequirement, RequirementKind, RequirementParam, SubjectBinding, MAX_EVIDENCE_PARAMETERS,
 };
 pub use state::{can_transition, TaskState, ACCEPTED_TRANSITIONS};
 pub use task::{
     Task, TaskSnapshot, TransitionCommand, MAX_ACCEPTANCE_STATEMENT_BYTES, MAX_TASK_ACCEPTANCE,
-    MAX_TASK_ALLOWED_PATHS, MAX_TASK_METADATA_ITEM_LEN, MAX_TASK_PREREQUISITES,
+    MAX_TASK_ALLOWED_PATHS, MAX_TASK_METADATA_ITEM_LEN, MAX_TASK_OBJECTIVE_BYTES,
+    MAX_TASK_PREREQUISITES,
 };

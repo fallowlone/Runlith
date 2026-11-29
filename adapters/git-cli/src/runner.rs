@@ -155,9 +155,17 @@ pub(crate) fn validate_repository_boundary(
     path: &Path,
     expected: &TrustedCommonGit,
 ) -> Result<(), WorkspaceFailure> {
-    if validate_repository_metadata(path)? {
-        validate_repository_config_extensions(executable, path)?;
-        validate_trusted_anchor(path, expected)?;
+    match validate_repository_metadata(path)? {
+        RepositoryShape::None => {}
+        // Git would use this bare-style directory itself. It can never be
+        // the trusted common directory of a working repository, so only its
+        // executable config is vetted here; callers then classify it as bare
+        // or non-repository through Git facts.
+        RepositoryShape::BareStyle => validate_repository_config_extensions(executable, path)?,
+        RepositoryShape::DotGit => {
+            validate_repository_config_extensions(executable, path)?;
+            validate_trusted_anchor(path, expected)?;
+        }
     }
     Ok(())
 }
@@ -169,10 +177,12 @@ pub(crate) fn validate_repository_boundary_for_capture(
     executable: &OsStr,
     path: &Path,
 ) -> Result<(), WorkspaceFailure> {
-    if validate_repository_metadata(path)? {
-        validate_repository_config_extensions(executable, path)?;
+    match validate_repository_metadata(path)? {
+        RepositoryShape::None => Ok(()),
+        RepositoryShape::BareStyle | RepositoryShape::DotGit => {
+            validate_repository_config_extensions(executable, path)
+        }
     }
-    Ok(())
 }
 
 /// Binds the observed canonical commondir to the trusted anchor.
@@ -203,36 +213,15 @@ fn validate_trusted_anchor(
 }
 
 /// Observes the canonical commondir for the repository Git would discover
-/// from `path`. Returns `None` when no `.git` entry exists on the ancestor
-/// chain (non-repository shape; caller maps to typed errors).
+/// from `path`. Returns `None` when Git would not discover a `.git` entry
+/// (non-repository shape, or a bare-style directory that has no
+/// linked-worktree identity; caller maps to typed errors).
 pub(crate) fn observe_canonical_commondir(
     path: &Path,
 ) -> Result<Option<PathBuf>, WorkspaceFailure> {
-    let mut cursor = match fs::canonicalize(path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(backend_failure(format!(
-                "git-cli: cannot canonicalize repository path {}: {e}",
-                path.display()
-            )));
-        }
-    };
-    let git_path = loop {
-        let candidate = cursor.join(".git");
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => break candidate,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(backend_failure(format!(
-                    "git-cli: cannot inspect repository metadata {}: {e}",
-                    candidate.display()
-                )));
-            }
-        }
-        if !cursor.pop() {
-            return Ok(None);
-        }
+    let git_path = match discover_repository_entry(path)? {
+        DiscoveredEntry::DotGit(git_path) => git_path,
+        DiscoveredEntry::None | DiscoveredEntry::BareStyle { .. } => return Ok(None),
     };
     let meta = fs::symlink_metadata(&git_path).map_err(|e| {
         backend_failure(format!(
@@ -278,23 +267,62 @@ pub(crate) fn observe_canonical_commondir(
     Ok(Some(canonical))
 }
 
-/// Validates the nearest `.git` entry Git would discover from `path`.
-///
-/// Repository-scoped APIs accept paths below the repository root, and Git
-/// walks ancestors while discovering repository metadata. The security
-/// boundary must therefore follow the same shape instead of checking only
-/// `<path>/.git`; otherwise a nested path can bypass validation of a hostile
-/// root `.git` pointer. The starting directory is canonicalized so a symlink
-/// in the caller path cannot make our discovery walk differ from the actual
-/// directory Git enters via `current_dir`.
-///
-/// Returns `true` when a `.git` entry was found and validated. A missing
-/// entry is not itself an error because `classify_repository` still needs to
-/// distinguish ordinary directories from unsupported bare repositories.
-fn validate_repository_metadata(path: &Path) -> Result<bool, WorkspaceFailure> {
+/// Repository shape Git would discover from a path.
+enum RepositoryShape {
+    /// Neither a `.git` entry nor a bare-style directory on the ancestor chain.
+    None,
+    /// A validated `.git` entry is the nearest discovery result.
+    DotGit,
+    /// The path (or an ancestor) is itself laid out as a git directory.
+    BareStyle,
+}
+
+/// Result of replaying Git's upward discovery walk without running Git.
+enum DiscoveredEntry {
+    None,
+    DotGit(PathBuf),
+    BareStyle { shadows_dot_git: bool },
+}
+
+/// Whether `dir` is laid out like a git directory (`HEAD`, `objects/`,
+/// `refs/`), the shape from which Git treats the directory itself as the
+/// repository (a bare repository) when no `.git` entry sits at that level.
+fn looks_like_git_dir(dir: &Path) -> Result<bool, WorkspaceFailure> {
+    let probe = |path: PathBuf, follow: bool| -> Result<Option<fs::Metadata>, WorkspaceFailure> {
+        let result = if follow {
+            fs::metadata(&path)
+        } else {
+            fs::symlink_metadata(&path)
+        };
+        match result {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(backend_failure(format!(
+                "git-cli: cannot inspect repository layout {}: {e}",
+                path.display()
+            ))),
+        }
+    };
+    // `objects` and `refs` must be directories (symlinks followed, as Git's
+    // access checks do). `HEAD` may be a file or a symlink, so a dangling
+    // symlink still counts as present.
+    let is_dir = |meta: Option<fs::Metadata>| meta.is_some_and(|m| m.is_dir());
+    Ok(is_dir(probe(dir.join("objects"), true)?)
+        && is_dir(probe(dir.join("refs"), true)?)
+        && probe(dir.join("HEAD"), false)?.is_some())
+}
+
+/// Replays Git's discovery order from the canonical `path` upward. At every
+/// level Git first looks for a `.git` entry and only then considers the
+/// directory itself as a git directory, before ascending. Tracking both keeps
+/// validation on the repository Git will actually interpret: a directory
+/// below an ancestor `.git` that looks like a bare git directory wins in Git,
+/// so such a layout is reported (and shadowing an ancestor `.git` is flagged)
+/// instead of silently validating the ancestor.
+fn discover_repository_entry(path: &Path) -> Result<DiscoveredEntry, WorkspaceFailure> {
     let mut cursor = match fs::canonicalize(path) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DiscoveredEntry::None),
         Err(e) => {
             return Err(backend_failure(format!(
                 "git-cli: cannot canonicalize repository path {}: {e}",
@@ -302,11 +330,19 @@ fn validate_repository_metadata(path: &Path) -> Result<bool, WorkspaceFailure> {
             )));
         }
     };
-
-    let git_path = loop {
+    let mut bare_style_below = false;
+    loop {
         let candidate = cursor.join(".git");
         match fs::symlink_metadata(&candidate) {
-            Ok(_) => break candidate,
+            Ok(_) => {
+                return Ok(if bare_style_below {
+                    DiscoveredEntry::BareStyle {
+                        shadows_dot_git: true,
+                    }
+                } else {
+                    DiscoveredEntry::DotGit(candidate)
+                });
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(backend_failure(format!(
@@ -315,14 +351,58 @@ fn validate_repository_metadata(path: &Path) -> Result<bool, WorkspaceFailure> {
                 )));
             }
         }
-        if !cursor.pop() {
-            return Ok(false);
+        if !bare_style_below && looks_like_git_dir(&cursor)? {
+            bare_style_below = true;
         }
+        if !cursor.pop() {
+            return Ok(if bare_style_below {
+                DiscoveredEntry::BareStyle {
+                    shadows_dot_git: false,
+                }
+            } else {
+                DiscoveredEntry::None
+            });
+        }
+    }
+}
+
+/// Validates the repository entry Git would discover from `path`.
+///
+/// Repository-scoped APIs accept paths below the repository root, and Git
+/// walks ancestors while discovering repository metadata. The security
+/// boundary must therefore follow the same shape instead of checking only
+/// `<path>/.git`; otherwise a nested path can bypass validation of a hostile
+/// root `.git` pointer. The starting directory is canonicalized so a symlink
+/// in the caller path cannot make our discovery walk differ from the actual
+/// directory Git enters via `current_dir`. Bare repositories can be
+/// discovered before Git reaches an ancestor worktree's metadata.
+///
+/// A missing entry is not itself an error because `classify_repository`
+/// still needs to distinguish ordinary directories from unsupported bare
+/// repositories. A bare-style directory that shadows an ancestor `.git`
+/// makes the discovered repository ambiguous and fails closed.
+fn validate_repository_metadata(path: &Path) -> Result<RepositoryShape, WorkspaceFailure> {
+    let git_path = match discover_repository_entry(path)? {
+        DiscoveredEntry::None => return Ok(RepositoryShape::None),
+        DiscoveredEntry::BareStyle {
+            shadows_dot_git: false,
+        } => return Ok(RepositoryShape::BareStyle),
+        DiscoveredEntry::BareStyle {
+            shadows_dot_git: true,
+        } => {
+            return Err(backend_failure(
+                "git-cli: bare-style repository layout shadows an ancestor .git entry; \
+                 refusing ambiguous repository discovery",
+            ));
+        }
+        DiscoveredEntry::DotGit(git_path) => git_path,
     };
 
     let metadata = match fs::symlink_metadata(&git_path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RepositoryShape::None)
+        }
         Err(e) => {
             return Err(backend_failure(format!(
                 "git-cli: cannot inspect repository metadata {}: {e}",
@@ -358,7 +438,7 @@ fn validate_repository_metadata(path: &Path) -> Result<bool, WorkspaceFailure> {
         validate_linked_worktree_backreference(&git_path, &resolved)?;
     }
 
-    Ok(true)
+    Ok(RepositoryShape::DotGit)
 }
 
 /// Refuses repository-local configuration that can make a read-only Git
@@ -634,6 +714,10 @@ fn run_git_with_timeout<A: AsRef<OsStr>>(
             OsStr::new("core.pager=cat"),
             OsStr::new("-c"),
             OsStr::new("pager.status=false"),
+            // Never let a repository-selected setting recurse into
+            // submodule or nested-repository directories.
+            OsStr::new("-c"),
+            OsStr::new("submodule.recurse=false"),
         ])
         .args(args)
         .current_dir(cwd)

@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, ACCEPT, ETAG, IF_NONE_MATCH, LINK, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 /// GitHub asks for at least a minute after a secondary limit without a header.
 const DEFAULT_LIMIT_WAIT_SECONDS: u64 = 60;
 /// Timers drift: a poll a moment early must still count as due.
-const INTERVAL_SLACK_MS: u64 = 5_000;
+const INTERVAL_SLACK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +54,8 @@ pub struct MetricDto {
     pub state: MetricState,
     #[ts(type = "number | null")]
     pub retry_at_ms: Option<u64>,
+    #[ts(type = "number | null")]
+    pub retry_after_ms: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -190,8 +192,8 @@ struct State {
     loaded: bool,
     values: HashMap<String, Cached>,
     /// When each source was last asked, and how that went.
-    last_asked: HashMap<String, (u64, MetricState)>,
-    blocked_until_ms: u64,
+    last_asked: HashMap<String, (Instant, MetricState)>,
+    rate_limit: Option<(Instant, Duration)>,
 }
 
 /// One per app: the lock is what keeps requests serial.
@@ -242,30 +244,37 @@ impl LiveMetrics {
         source: &MetricSource,
         every: RefreshSeconds,
         now_ms: u64,
+        now: Instant,
     ) -> MetricDto {
         let key = format!("{}:{}", source.kind.as_wire(), source.repo.as_str());
         let mut outbound = None;
         loop {
             let mut state = self.state.lock().await;
-            self.load_once(&mut state, now_ms);
+            self.load_once(&mut state, now_ms, now);
 
-            let answer = |state: &State, status: MetricState, retry_at_ms: Option<u64>| {
+            let answer = |state: &State, status: MetricState, wait: Duration| {
                 let cached = state.values.get(&key);
+                let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
                 MetricDto {
                     value: cached.map(|c| c.value),
                     fetched_at_ms: cached.map(|c| c.fetched_at_ms),
                     state: status,
-                    retry_at_ms,
+                    retry_at_ms: Some(now_ms.saturating_add(wait_ms)),
+                    retry_after_ms: Some(wait_ms),
                 }
             };
-            if state.blocked_until_ms > now_ms {
-                let until = state.blocked_until_ms;
-                return answer(&state, MetricState::RateLimited, Some(until));
+            if let Some((limited_at, delay)) = state.rate_limit {
+                let remaining = delay.saturating_sub(now.saturating_duration_since(limited_at));
+                if !remaining.is_zero() {
+                    return answer(&state, MetricState::RateLimited, remaining);
+                }
+                state.rate_limit = None;
             }
-            let interval_ms = u64::from(every.get()) * 1000;
+            let interval = Duration::from_secs(u64::from(every.get()));
             if let Some((asked_at, status)) = state.last_asked.get(&key).copied() {
-                if now_ms.saturating_sub(asked_at) + INTERVAL_SLACK_MS < interval_ms {
-                    return answer(&state, status, Some(asked_at + interval_ms));
+                let remaining = interval.saturating_sub(now.saturating_duration_since(asked_at));
+                if remaining > INTERVAL_SLACK {
+                    return answer(&state, status, remaining);
                 }
             }
 
@@ -310,15 +319,14 @@ impl LiveMetrics {
                     MetricState::NotFound
                 }
                 Fetched::RateLimited { wait_seconds } => {
-                    state.blocked_until_ms =
-                        now_ms.saturating_add(wait_seconds.saturating_mul(1000));
-                    let until = state.blocked_until_ms;
-                    return answer(&state, MetricState::RateLimited, Some(until));
+                    let delay = Duration::from_secs(wait_seconds);
+                    state.rate_limit = Some((now, delay));
+                    return answer(&state, MetricState::RateLimited, delay);
                 }
                 Fetched::Unreachable => MetricState::Offline,
             };
-            state.last_asked.insert(key.clone(), (now_ms, status));
-            let response = answer(&state, status, Some(now_ms.saturating_add(interval_ms)));
+            state.last_asked.insert(key.clone(), (now, status));
+            let response = answer(&state, status, interval);
             let values = persist.then(|| state.values.clone());
             drop(state);
             if let Some(values) = values {
@@ -328,7 +336,7 @@ impl LiveMetrics {
         }
     }
 
-    fn load_once(&self, state: &mut State, now_ms: u64) {
+    fn load_once(&self, state: &mut State, now_ms: u64, now: Instant) {
         if std::mem::replace(&mut state.loaded, true) {
             return;
         }
@@ -357,8 +365,11 @@ impl LiveMetrics {
             // means the clock moved, so it does not count as having asked.
             state.last_asked = values
                 .iter()
-                .filter(|(_, cached)| cached.fetched_at_ms <= now_ms)
-                .map(|(key, cached)| (key.clone(), (cached.fetched_at_ms, MetricState::Fresh)))
+                .filter_map(|(key, cached)| {
+                    let age = Duration::from_millis(now_ms.checked_sub(cached.fetched_at_ms)?);
+                    let asked_at = now.checked_sub(age)?;
+                    Some((key.clone(), (asked_at, MetricState::Fresh)))
+                })
                 .collect();
             state.values = values;
         }
@@ -400,6 +411,11 @@ mod tests {
 
     fn every(seconds: u32) -> RefreshSeconds {
         seconds.try_into().expect("refresh")
+    }
+
+    fn instant_at(elapsed_ms: u64) -> Instant {
+        static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+        *START + Duration::from_millis(elapsed_ms)
     }
 
     /// Answers each request with the next canned response and records requests.
@@ -519,7 +535,10 @@ mod tests {
         let metrics = Arc::new(metrics(base));
         let cached = source(SourceType::GithubRepoStars, "cached/repo");
         assert_eq!(
-            metrics.read(&cached, every(300), 1_000_000).await.value,
+            metrics
+                .read(&cached, every(300), 1_000_000, instant_at(1_000_000))
+                .await
+                .value,
             Some(7)
         );
         let pending = {
@@ -530,6 +549,7 @@ mod tests {
                         &source(SourceType::GithubRepoStars, "new/repo"),
                         every(300),
                         1_000_001,
+                        instant_at(1_000_001),
                     )
                     .await
             })
@@ -537,7 +557,7 @@ mod tests {
         started_rx.await.unwrap();
         let answer = tokio::time::timeout(
             Duration::from_millis(200),
-            metrics.read(&cached, every(300), 1_000_002),
+            metrics.read(&cached, every(300), 1_000_002, instant_at(1_000_002)),
         )
         .await;
         release_tx.send(()).unwrap();
@@ -563,7 +583,7 @@ mod tests {
             ..metrics("http://127.0.0.1".to_owned())
         };
         let mut state = State::default();
-        metrics.load_once(&mut state, 1000);
+        metrics.load_once(&mut state, 1000, instant_at(1000));
         assert!(state.loaded && state.values.is_empty() && state.last_asked.is_empty());
     }
 
@@ -575,16 +595,22 @@ mod tests {
         ]);
         let metrics = metrics(base);
         let stars = source(SourceType::GithubRepoStars, "cli/cli");
-        let first = metrics.read(&stars, every(300), 1_000_000).await;
+        let first = metrics
+            .read(&stars, every(300), 1_000_000, instant_at(1_000_000))
+            .await;
         assert_eq!((first.value, first.state), (Some(10), MetricState::Fresh));
-        let early = metrics.read(&stars, every(300), 1_100_000).await;
+        let early = metrics
+            .read(&stars, every(300), 1_100_000, instant_at(1_100_000))
+            .await;
         assert_eq!(early.value, Some(10));
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
             "no request inside the interval"
         );
-        let due = metrics.read(&stars, every(300), 1_300_000).await;
+        let due = metrics
+            .read(&stars, every(300), 300_000, instant_at(1_300_000))
+            .await;
         assert_eq!(due.value, Some(11));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
@@ -597,8 +623,12 @@ mod tests {
         ]);
         let metrics = metrics(base);
         let stars = source(SourceType::GithubRepoStars, "cli/cli");
-        metrics.read(&stars, every(300), 1_000_000).await;
-        let again = metrics.read(&stars, every(300), 1_400_000).await;
+        metrics
+            .read(&stars, every(300), 1_000_000, instant_at(1_000_000))
+            .await;
+        let again = metrics
+            .read(&stars, every(300), 1_400_000, instant_at(1_400_000))
+            .await;
         assert_eq!((again.value, again.state), (Some(7), MetricState::Fresh));
         assert_eq!(again.fetched_at_ms, Some(1_400_000));
         let requests = seen.lock().expect("seen");
@@ -609,24 +639,37 @@ mod tests {
 
     #[tokio::test]
     async fn a_rate_limit_stops_every_source_until_it_resets() {
-        let (base, hits, _) = server(vec![http(
-            "403 Forbidden",
-            "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 2000\r\n",
-            "{}",
-        )]);
+        let (base, hits, _) = server(vec![
+            http(
+                "403 Forbidden",
+                "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 2000\r\n",
+                "{}",
+            ),
+            http("200 OK", "", r#"{"stargazers_count":11}"#),
+        ]);
         let metrics = metrics(base);
         let stars = source(SourceType::GithubRepoStars, "cli/cli");
-        let limited = metrics.read(&stars, every(300), 1_000_000).await;
+        let limited = metrics
+            .read(&stars, every(300), 1_000_000, instant_at(1_000_000))
+            .await;
         assert_eq!(limited.state, MetricState::RateLimited);
         assert_eq!(limited.retry_at_ms, Some(2_000_000));
         let prs = source(SourceType::GithubRepoOpenPrs, "cli/cli");
-        let other = metrics.read(&prs, every(300), 1_500_000).await;
+        let other = metrics
+            .read(&prs, every(300), 200_000, instant_at(1_500_000))
+            .await;
         assert_eq!(other.state, MetricState::RateLimited);
+        assert_eq!(other.retry_after_ms, Some(500_000));
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
             "the limit stops all sources"
         );
+        let due = metrics
+            .read(&stars, every(300), 700_000, instant_at(2_000_000))
+            .await;
+        assert_eq!(due.value, Some(11));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -637,8 +680,12 @@ mod tests {
         ]);
         let metrics = metrics(base);
         let stars = source(SourceType::GithubRepoStars, "cli/gone");
-        metrics.read(&stars, every(300), 1_000_000).await;
-        let gone = metrics.read(&stars, every(300), 1_400_000).await;
+        metrics
+            .read(&stars, every(300), 1_000_000, instant_at(1_000_000))
+            .await;
+        let gone = metrics
+            .read(&stars, every(300), 1_400_000, instant_at(1_400_000))
+            .await;
         assert_eq!((gone.value, gone.state), (None, MetricState::NotFound));
     }
 
@@ -647,9 +694,13 @@ mod tests {
         let (base, _, _) = server(vec![http("200 OK", "", r#"{"stargazers_count":9}"#)]);
         let metrics = metrics(base);
         let stars = source(SourceType::GithubRepoStars, "cli/cli");
-        let first = metrics.read(&stars, every(300), 1_000_000).await;
+        let first = metrics
+            .read(&stars, every(300), 1_000_000, instant_at(1_000_000))
+            .await;
         assert_eq!(first.value, Some(9));
-        let offline = metrics.read(&stars, every(300), 1_400_000).await;
+        let offline = metrics
+            .read(&stars, every(300), 1_400_000, instant_at(1_400_000))
+            .await;
         assert_eq!(offline.state, MetricState::Offline);
         assert_eq!(offline.value, Some(9));
         assert_eq!(offline.fetched_at_ms, Some(1_000_000));
@@ -660,7 +711,9 @@ mod tests {
         let (base, _, _) = server(vec![http("200 OK", "", "<html>oops</html>")]);
         let metrics = metrics(base);
         let stars = source(SourceType::GithubRepoStars, "cli/cli");
-        let read = metrics.read(&stars, every(300), 1_000_000).await;
+        let read = metrics
+            .read(&stars, every(300), 1_000_000, instant_at(1_000_000))
+            .await;
         assert_eq!((read.value, read.state), (None, MetricState::Offline));
     }
 
@@ -674,13 +727,17 @@ mod tests {
             ..metrics(base)
         };
         let stars = source(SourceType::GithubRepoStars, "cli/cli");
-        first.read(&stars, every(300), 1_000_000).await;
+        first
+            .read(&stars, every(300), 1_000_000, instant_at(1_000_000))
+            .await;
         // A new process with no network still shows the last value.
         let second = LiveMetrics {
             cache_path: Some(path),
             ..metrics("http://127.0.0.1:9".to_owned())
         };
-        let read = second.read(&stars, every(300), 1_400_000).await;
+        let read = second
+            .read(&stars, every(300), 1_400_000, instant_at(1_400_000))
+            .await;
         assert_eq!((read.value, read.state), (Some(3), MetricState::Offline));
     }
 
@@ -697,13 +754,17 @@ mod tests {
             cache_path: Some(path.clone()),
             ..metrics(base.clone())
         };
-        first.read(&stars, every(300), 1_000_000).await;
+        first
+            .read(&stars, every(300), 1_000_000, instant_at(1_000_000))
+            .await;
 
         let restarted = LiveMetrics {
             cache_path: Some(path.clone()),
             ..metrics(base.clone())
         };
-        let read = restarted.read(&stars, every(300), 1_100_000).await;
+        let read = restarted
+            .read(&stars, every(300), 1_100_000, instant_at(1_100_000))
+            .await;
         assert_eq!((read.value, read.state), (Some(3), MetricState::Fresh));
         assert_eq!(read.retry_at_ms, Some(1_300_000));
         assert_eq!(
@@ -712,7 +773,9 @@ mod tests {
             "a restart is not a reason to ask"
         );
 
-        let due = restarted.read(&stars, every(300), 1_300_000).await;
+        let due = restarted
+            .read(&stars, every(300), 1_300_000, instant_at(1_300_000))
+            .await;
         assert_eq!(due.value, Some(4));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
@@ -730,13 +793,17 @@ mod tests {
             cache_path: Some(path.clone()),
             ..metrics(base.clone())
         };
-        first.read(&stars, every(300), 9_000_000).await;
+        first
+            .read(&stars, every(300), 9_000_000, instant_at(9_000_000))
+            .await;
         // The clock was set back between runs.
         let restarted = LiveMetrics {
             cache_path: Some(path),
             ..metrics(base)
         };
-        let read = restarted.read(&stars, every(300), 1_000_000).await;
+        let read = restarted
+            .read(&stars, every(300), 1_000_000, instant_at(1_000_000))
+            .await;
         assert_eq!(read.value, Some(4));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }

@@ -84,12 +84,16 @@ fn capture_refuses_secret_and_unbound_and_anchorless() {
 #[test]
 fn author_cannot_validate_own_memory() {
     let mut rec = record(10);
-    assert!(matches!(
-        rec.validate("agent-a", 2_000),
-        Err(MemoryError::UntrustedPromotion(_))
-    ));
+    for author in ["agent-a", " agent-a\t"] {
+        assert!(matches!(
+            rec.validate(author, 2_000),
+            Err(MemoryError::UntrustedPromotion(_))
+        ));
+    }
     rec.validate("reviewer", 2_000).unwrap();
     assert_eq!(rec.trust_state, TrustState::Confirmed);
+    assert_eq!(rec.last_verified_at, 2_000);
+    rec.validate("reviewer", 1_500).unwrap();
     assert_eq!(rec.last_verified_at, 2_000);
     assert!(rec.is_context_eligible(3_000));
 }
@@ -122,6 +126,38 @@ fn supersede_requires_confirmed_successor_naming_predecessor() {
         old.supersede_by(&new),
         Err(MemoryError::AlreadySuperseded(_))
     ));
+}
+
+#[test]
+fn a_memory_record_cannot_supersede_itself() {
+    let mut memory = record(17);
+    let captured = MemoryRecord::capture(
+        memory.id.clone(),
+        memory.kind,
+        memory.content.clone(),
+        memory.source_refs.clone(),
+        memory.confidence,
+        memory.sensitivity,
+        memory.anchors.clone(),
+        memory.author_ref.clone(),
+        1_000,
+        None,
+        Some(memory.id.clone()),
+    );
+    assert!(matches!(captured, Err(MemoryError::InvalidInput(_))));
+
+    memory.validate("reviewer", 2_000).unwrap();
+    let mut successor = memory.clone();
+    successor.supersedes = Some(memory.id.clone());
+    assert!(matches!(
+        successor.revalidate(),
+        Err(MemoryError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        memory.supersede_by(&successor),
+        Err(MemoryError::InvalidInput(_))
+    ));
+    assert_eq!(memory.trust_state, TrustState::Confirmed);
 }
 
 #[test]

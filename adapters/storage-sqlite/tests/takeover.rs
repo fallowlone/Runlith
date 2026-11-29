@@ -718,6 +718,30 @@ fn append_sets_authored_fields() {
 }
 
 #[test]
+fn a_blank_takeover_field_is_rejected_without_changing_the_record() {
+    let db = TestDb::new("append-blank");
+    let mut store = db.open();
+    let (_fixture, record) = admitted(&mut store);
+    let blank_ref = AuthoredField {
+        body: continuity::model::NoteBody::Ref(" \t\n".to_owned()),
+        sensitivity: context_engine::model::Sensitivity::Secret,
+    };
+
+    for field in [authored(" \t\n"), blank_ref] {
+        let result = store.append_takeover(AppendTakeover {
+            record_id: record.id.clone(),
+            actions: Some(authored("restart the workers")),
+            uncertainty: None,
+            question: Some(field),
+            resulting_revision: None,
+            now_ms: NOW + 100,
+        });
+        assert!(matches!(result, Err(StorageError::ConstraintViolation(_))));
+        assert_eq!(store.get_takeover(&record.id).unwrap().unwrap(), record);
+    }
+}
+
+#[test]
 fn append_accumulates_across_calls() {
     let db = TestDb::new("append-accumulates");
     let mut store = db.open();
@@ -1094,4 +1118,100 @@ fn resulting_revision_fk_rejects_unaccepted_revisions() {
         message.contains("FOREIGN KEY"),
         "FK violation, got {message}"
     );
+}
+
+/// Builds the next-state task and journal event for a generic
+/// BLOCKED to RUNNING lifecycle write (the path `TaskService::start` takes).
+fn generic_start(store: &SqliteStore, fixture: &Admissible) -> (Task, NewJournalEvent) {
+    let mut next = store.get_task(&fixture.task_id).unwrap().unwrap();
+    next.start().unwrap();
+    let mut event = unpark_event(
+        fixture,
+        &takeover::TakeoverRecordId::new("op-generic").unwrap(),
+        "op-generic-start",
+    );
+    event.provenance = "task-service/start".to_owned();
+    (next, event)
+}
+
+#[test]
+fn generic_lifecycle_start_is_refused_while_takeover_is_active() {
+    let db = TestDb::new("generic-start-fenced");
+    let mut store = db.open();
+    let (fixture, record) = admitted(&mut store);
+    let journal_before = store.list_events_for_task(&fixture.task_id).unwrap().len();
+    let (next, event) = generic_start(&store, &fixture);
+
+    let refusal = store
+        .apply_lifecycle_transition(&fixture.task_id, TaskState::Blocked, &next, &event)
+        .expect_err("generic START must not unpark a takeover-held task");
+
+    assert!(
+        matches!(
+            refusal,
+            StorageError::TakeoverActive { ref record_id, .. } if record_id == record.id.as_str()
+        ),
+        "typed TakeoverActive refusal, got {refusal:?}"
+    );
+    assert_eq!(
+        store.get_task(&fixture.task_id).unwrap().unwrap().state(),
+        TaskState::Blocked
+    );
+    assert_eq!(
+        store.list_events_for_task(&fixture.task_id).unwrap().len(),
+        journal_before,
+        "a refused write appends no journal event"
+    );
+    assert_eq!(
+        store.get_takeover(&record.id).unwrap().unwrap().status,
+        TakeoverStatus::Active
+    );
+}
+
+#[test]
+fn generic_lifecycle_start_resumes_a_task_blocked_without_takeover() {
+    let db = TestDb::new("generic-start-unfenced");
+    let mut store = db.open();
+    let fixture = seed_task(&mut store, TaskState::Blocked);
+    let (next, event) = generic_start(&store, &fixture);
+
+    store
+        .apply_lifecycle_transition(&fixture.task_id, TaskState::Blocked, &next, &event)
+        .expect("a task blocked for a non-takeover reason resumes through START");
+
+    assert_eq!(
+        store.get_task(&fixture.task_id).unwrap().unwrap().state(),
+        TaskState::Running
+    );
+}
+
+#[test]
+fn generic_lifecycle_start_is_allowed_again_once_the_takeover_returned() {
+    let db = TestDb::new("generic-start-after-return");
+    let mut store = db.open();
+    let (fixture, record) = admitted(&mut store);
+    store
+        .complete_takeover_return(CompleteTakeoverReturn {
+            record_id: record.id.clone(),
+            unpark_event: unpark_event(&fixture, &record.id, "trigger:return-test"),
+            now_ms: NOW + 100,
+        })
+        .unwrap();
+    // The return unparked the task; park it again for a non-takeover reason
+    // and prove a COMPLETED record no longer fences generic START.
+    let mut blocked = store.get_task(&fixture.task_id).unwrap().unwrap();
+    blocked.block("prerequisite").unwrap();
+    let mut block_event = unpark_event(&fixture, &record.id, "op-generic-block");
+    block_event.event_type = EventType::Blocked;
+    block_event.from_state = Some(TaskState::Running);
+    block_event.to_state = Some(TaskState::Blocked);
+    block_event.reason = Some("prerequisite".to_owned());
+    store
+        .apply_lifecycle_transition(&fixture.task_id, TaskState::Running, &blocked, &block_event)
+        .unwrap();
+    let (next, event) = generic_start(&store, &fixture);
+
+    store
+        .apply_lifecycle_transition(&fixture.task_id, TaskState::Blocked, &next, &event)
+        .expect("a COMPLETED takeover record must not fence generic START");
 }

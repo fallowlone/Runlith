@@ -94,19 +94,6 @@ pub fn admit(inputs: &SelectionInputs) -> Result<(ContextPlan, RetrievalTrace), 
         candidate.item.validate()?;
     }
 
-    let superseded: BTreeSet<String> = inputs
-        .candidates
-        .iter()
-        .filter_map(|c| {
-            c.item
-                .provenance
-                .supersession
-                .as_ref()
-                .map(|s| s.supersedes.as_str().to_owned())
-        })
-        .filter(|id| seen.contains(id))
-        .collect();
-
     let mut required: Vec<&Candidate> = Vec::new();
     let mut optional: Vec<&Candidate> = Vec::new();
     let mut decisions: BTreeMap<String, TraceDecision> = BTreeMap::new();
@@ -164,37 +151,27 @@ pub fn admit(inputs: &SelectionInputs) -> Result<(ContextPlan, RetrievalTrace), 
         })
         .map(|c| c.item.id.as_str().to_owned())
         .collect();
-    for id in &required_ids {
-        // Freshness re-check is a traced step (CX-5): required items
-        // stay selected but carry the stale marker in their rule.
-        let rule = if stale_ids.contains(id.as_str()) {
-            "required-stale"
-        } else if superseded.contains(id.as_str()) {
-            "required-over-superseded"
-        } else {
-            "required"
-        };
-        decisions.insert(
-            id.as_str().to_owned(),
-            TraceDecision {
-                item_id: id.clone(),
-                outcome: DecisionOutcome::Selected,
-                reason: None,
-                rule: rule.to_owned(),
-            },
-        );
-    }
-
     optional.sort_by(|a, b| {
         b.item
             .priority
             .cmp(&a.item.priority)
             .then_with(|| a.item.id.cmp(&b.item.id))
     });
+    let edges = acyclic_supersessions(
+        required
+            .iter()
+            .chain(&optional)
+            .copied()
+            .filter(|candidate| !stale_ids.contains(candidate.item.id.as_str())),
+    );
+    let mut superseded: BTreeSet<&str> = required_ids
+        .iter()
+        .filter_map(|id| edges.get(id.as_str()).copied())
+        .collect();
     let mut running = required_cost;
     let mut selected_ids = Vec::new();
     let mut deferred = Vec::new();
-    for candidate in optional {
+    for candidate in superseders_first(&optional, &edges) {
         let id = candidate.item.id.clone();
         if stale_ids.contains(id.as_str()) {
             deferred.push((id.clone(), ReasonCode::StaleSource));
@@ -222,8 +199,14 @@ pub fn admit(inputs: &SelectionInputs) -> Result<(ContextPlan, RetrievalTrace), 
             );
             continue;
         }
-        if running + candidate.estimated_tokens <= inputs.budget.soft_tokens {
-            running += candidate.estimated_tokens;
+        if let Some(next) = running
+            .checked_add(candidate.estimated_tokens)
+            .filter(|next| *next <= inputs.budget.soft_tokens)
+        {
+            running = next;
+            if let Some(target) = edges.get(id.as_str()) {
+                superseded.insert(target);
+            }
             selected_ids.push(id.clone());
             decisions.insert(
                 id.as_str().to_owned(),
@@ -246,6 +229,24 @@ pub fn admit(inputs: &SelectionInputs) -> Result<(ContextPlan, RetrievalTrace), 
                 },
             );
         }
+    }
+    for id in &required_ids {
+        let rule = if stale_ids.contains(id.as_str()) {
+            "required-stale"
+        } else if superseded.contains(id.as_str()) {
+            "required-over-superseded"
+        } else {
+            "required"
+        };
+        decisions.insert(
+            id.as_str().to_owned(),
+            TraceDecision {
+                item_id: id.clone(),
+                outcome: DecisionOutcome::Selected,
+                reason: None,
+                rule: rule.to_owned(),
+            },
+        );
     }
     selected_ids.sort();
     deferred.sort();
@@ -329,6 +330,85 @@ pub fn verify_replay(
         ));
     }
     Ok(())
+}
+
+fn acyclic_supersessions<'a>(
+    eligible: impl Iterator<Item = &'a Candidate>,
+) -> BTreeMap<&'a str, &'a str> {
+    let candidates: BTreeMap<_, _> = eligible
+        .map(|candidate| (candidate.item.id.as_str(), candidate))
+        .collect();
+    let edges: BTreeMap<_, _> = candidates
+        .iter()
+        .filter_map(|(&id, candidate)| {
+            let target = candidate
+                .item
+                .provenance
+                .supersession
+                .as_ref()?
+                .supersedes
+                .as_str();
+            candidates.contains_key(target).then_some((id, target))
+        })
+        .collect();
+    let mut incoming: BTreeMap<_, usize> = candidates.keys().map(|&id| (id, 0)).collect();
+    for target in edges.values() {
+        *incoming.get_mut(target).expect("eligible target") += 1;
+    }
+    let mut ready: Vec<_> = incoming
+        .iter()
+        .filter_map(|(&id, &count)| (count == 0).then_some(id))
+        .collect();
+    let mut acyclic = BTreeMap::new();
+    while let Some(id) = ready.pop() {
+        if let Some(&target) = edges.get(id) {
+            acyclic.insert(id, target);
+            let count = incoming.get_mut(target).expect("eligible target");
+            *count -= 1;
+            if *count == 0 {
+                ready.push(target);
+            }
+        }
+    }
+    acyclic
+}
+
+fn superseders_first<'a>(
+    by_priority: &[&'a Candidate],
+    edges: &BTreeMap<&str, &str>,
+) -> Vec<&'a Candidate> {
+    let positions: BTreeMap<_, _> = by_priority
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| (candidate.item.id.as_str(), index))
+        .collect();
+    let targets: Vec<_> = by_priority
+        .iter()
+        .map(|candidate| {
+            let target = edges.get(candidate.item.id.as_str())?;
+            positions.get(target).copied()
+        })
+        .collect();
+    let mut incoming = vec![0; by_priority.len()];
+    for &target in targets.iter().flatten() {
+        incoming[target] += 1;
+    }
+    let mut ready: BTreeSet<_> = incoming
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &count)| (count == 0).then_some(index))
+        .collect();
+    let mut ordered = Vec::with_capacity(by_priority.len());
+    while let Some(index) = ready.pop_first() {
+        ordered.push(by_priority[index]);
+        if let Some(target) = targets[index] {
+            incoming[target] -= 1;
+            if incoming[target] == 0 {
+                ready.insert(target);
+            }
+        }
+    }
+    ordered
 }
 
 #[cfg(test)]
@@ -517,6 +597,37 @@ mod tests {
             vec![(old.id.clone(), ReasonCode::Superseded)]
         );
         assert_eq!(plan.selected, vec![new.id.clone()]);
+    }
+
+    #[test]
+    fn an_unselected_superseder_leaves_the_original_eligible() {
+        let old = item(1, 50, false, Sensitivity::Public);
+        let mut new = item(2, 90, false, Sensitivity::Public);
+        new.provenance.supersession = Some(Supersession {
+            supersedes: old.id.clone(),
+            reason: "fresher".to_owned(),
+        });
+        let (plan, _) = admit(&inputs(vec![(old.clone(), 10), (new.clone(), 1_000)])).unwrap();
+        assert_eq!(plan.selected, vec![old.id.clone()]);
+        new.sensitivity = Sensitivity::Secret;
+        let (plan, _) = admit(&inputs(vec![(old.clone(), 10), (new, 10)])).unwrap();
+        assert_eq!(plan.selected, vec![old.id]);
+    }
+
+    #[test]
+    fn cyclic_supersession_does_not_remove_either_candidate() {
+        let mut first = item(1, 50, false, Sensitivity::Public);
+        let mut second = item(2, 50, false, Sensitivity::Public);
+        first.provenance.supersession = Some(Supersession {
+            supersedes: second.id.clone(),
+            reason: "first".to_owned(),
+        });
+        second.provenance.supersession = Some(Supersession {
+            supersedes: first.id.clone(),
+            reason: "second".to_owned(),
+        });
+        let (plan, _) = admit(&inputs(vec![(second.clone(), 10), (first.clone(), 10)])).unwrap();
+        assert_eq!(plan.selected, vec![first.id, second.id]);
     }
 
     #[test]

@@ -27,6 +27,11 @@ fn deny(msg: String) -> TransportError {
     TransportError::EndpointSecurity(msg)
 }
 
+pub(super) enum EndpointPermissions {
+    Ready,
+    NeedsSocketProtection,
+}
+
 /// Checks runtime dir (real dir, owner, exactly 0700) and socket node
 /// (real socket, owner, no group/other access) with `symlink_metadata`.
 /// An absent node is not an error here: `connect` reports unavailability.
@@ -34,9 +39,9 @@ pub(super) fn verify_endpoint_nodes(
     runtime_dir: &Path,
     socket_path: &Path,
     expected_uid: u32,
-) -> TransportResult<()> {
+) -> TransportResult<EndpointPermissions> {
     let dir = match fs::symlink_metadata(runtime_dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(EndpointPermissions::Ready),
         Err(e) => return Err(TransportError::Io(e)),
         Ok(m) => m,
     };
@@ -59,7 +64,7 @@ pub(super) fn verify_endpoint_nodes(
         )));
     }
     let sock = match fs::symlink_metadata(socket_path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(EndpointPermissions::Ready),
         Err(e) => return Err(TransportError::Io(e)),
         Ok(m) => m,
     };
@@ -76,12 +81,9 @@ pub(super) fn verify_endpoint_nodes(
         )));
     }
     if sock.mode() & 0o077 != 0 {
-        return Err(deny(format!(
-            "endpoint {} must not be accessible by group/other",
-            socket_path.display()
-        )));
+        return Ok(EndpointPermissions::NeedsSocketProtection);
     }
-    Ok(())
+    Ok(EndpointPermissions::Ready)
 }
 
 #[cfg(test)]
@@ -144,6 +146,23 @@ mod tests {
             connect(&ep).await,
             Err(TransportError::EndpointSecurity(_))
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn connector_waits_for_the_new_socket_to_be_protected() {
+        let (root, ep) = sandbox("protection-race");
+        let listener = bind_server(&ep).unwrap();
+        fs::set_permissions(&ep.socket_path, fs::Permissions::from_mode(0o666)).unwrap();
+        let target = ep.clone();
+        let client = tokio::spawn(async move { connect(&target).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(15), listener.accept())
+                .await
+                .is_err()
+        );
+        fs::set_permissions(&ep.socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+        client.await.unwrap().unwrap();
         let _ = fs::remove_dir_all(root);
     }
 

@@ -59,7 +59,6 @@ pub struct PlannedExecution {
 pub struct RuntimeService<C: Clock = SystemClock> {
     store: SqliteStore,
     clock: C,
-    op_counter: u64,
 }
 
 impl<C: Clock> RuntimeService<C> {
@@ -71,11 +70,7 @@ impl<C: Clock> RuntimeService<C> {
     /// Wraps an already-open store. The store must be migrated, which
     /// [`SqliteStore::open`] guarantees.
     pub fn attach(store: SqliteStore, clock: C) -> Self {
-        Self {
-            store,
-            clock,
-            op_counter: 0,
-        }
+        Self { store, clock }
     }
 
     /// Read access to the underlying store (current-state and journal
@@ -282,27 +277,55 @@ impl<C: Clock> RuntimeService<C> {
         op: &str,
     ) -> NewJournalEvent {
         let now = self.clock.now_millis();
-        self.op_counter += 1;
-        NewJournalEvent {
+        runtime_event_at(
+            now,
             event_type,
-            task_id: Some(task_id),
-            project_id: Some(project_id),
-            // Task lifecycle columns stay Task-only: always null here.
-            from_state: None,
-            to_state: None,
-            reason: None,
-            correlation_id: crate::op_id::correlation_id(now, self.op_counter),
-            causation_id: crate::op_id::causation_id(now, self.op_counter),
-            occurred_at: format_rfc3339(now),
-            provenance: format!("{PROVENANCE_SERVICE}/{op}"),
+            task_id,
+            project_id,
             execution_id,
             attempt_id,
-            attempt_outcome: attempt_outcome.map(storage_sqlite::AttemptOutcome::from),
-            // Runtime facts never carry workspace scope.
-            workspace_id: None,
-            from_workspace_state: None,
-            to_workspace_state: None,
-            plan_revision: None,
-        }
+            attempt_outcome,
+            op,
+        )
+    }
+}
+
+/// Mints one runtime journal record at `now_millis`. The single spelling of
+/// runtime-fact provenance and scope, shared by [`RuntimeService`] and the
+/// startup reconciler that concludes attempts a dead daemon left open (it
+/// holds a task store, not a runtime service, but must mint the very same
+/// fact).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn runtime_event_at(
+    now_millis: u64,
+    event_type: EventType,
+    task_id: TaskId,
+    project_id: task_domain::ProjectId,
+    execution_id: Option<ExecutionId>,
+    attempt_id: Option<AttemptId>,
+    attempt_outcome: Option<AttemptOutcome>,
+    op: &str,
+) -> NewJournalEvent {
+    let (correlation_id, causation_id) = crate::op_id::journal_ids(now_millis);
+    NewJournalEvent {
+        event_type,
+        task_id: Some(task_id),
+        project_id: Some(project_id),
+        // Task lifecycle columns stay Task-only: always null here.
+        from_state: None,
+        to_state: None,
+        reason: None,
+        correlation_id,
+        causation_id,
+        occurred_at: format_rfc3339(now_millis),
+        provenance: format!("{PROVENANCE_SERVICE}/{op}"),
+        execution_id,
+        attempt_id,
+        attempt_outcome: attempt_outcome.map(storage_sqlite::AttemptOutcome::from),
+        // Runtime facts never carry workspace scope.
+        workspace_id: None,
+        from_workspace_state: None,
+        to_workspace_state: None,
+        plan_revision: None,
     }
 }

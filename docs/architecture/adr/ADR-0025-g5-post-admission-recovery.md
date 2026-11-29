@@ -215,3 +215,69 @@ through ordinary legacy reconciliation; mixed or corrupt evidence fails
 closed. This does not widen the branch-only recovery class above.
 
 Evidence: `docs/development/G5_BRANCH_ONLY_MATERIALIZATION_RECOVERY.md`.
+
+## Amendment (audit R085/R077/R129): startup concludes attempts a dead daemon left open
+
+§4 and the "Bounded conclusion of stranded OPEN attempts" alternative
+deferred open-attempt recovery to G11. The audit showed the deferral left
+a reachable, permanent dead end: after a SIGKILL, crash or power loss
+mid-run the task stays `RUNNING` with an attempt whose outcome is NULL,
+and every operator path refuses (`cancel` answers `NO_LIVE_RUN`, `resume`
+requires zero attempts, takeover refuses `TAKEOVER_OPEN_ATTEMPT`, no new
+attempt is allowed while one is open). G11 has since fixed the daemon
+restart contract (ADR-0045 B-9: work left `RUNNING` by a dead daemon
+becomes `INTERRUPTED`, never silently re-executed), so this amendment
+adopts the same posture for execution attempts and replaces the rejected
+alternative's two objections with their answers:
+
+- **No fabricated terminal fact.** The recorded outcome is `Failed`
+  ("the try failed", the documented crash bucket) with a static reason
+  stating only what is known: the daemon stopped while the attempt was
+  open and no provider result was recorded. No evidence is invented, no
+  result is submitted, no verdict is produced, and the attempt cannot
+  later be re-concluded as success (history is immutable).
+- **Orphaned provider.** Nothing is started or re-run. Every spawned
+  provider process group carries an out-of-process orphan guard
+  (`runner::OrphanGuard`, a sentinel holding a pipe only the daemon owns)
+  that kills the group when the daemon dies without winding down, and the
+  daemon winds down on SIGTERM/SIGHUP/SIGINT, so a restart normally finds
+  no live provider. A death that takes the guard too (or a guard that
+  could not start, which refuses the spawn) still leaves the process state
+  unknown, which the reason names. The workspace lease and worktree are
+  left untouched and the task is parked `BLOCKED`, so no new
+  attempt can start until an operator decides. The in-process live-owner
+  registry is empty after a restart and the single-instance data-directory
+  lock guarantees no other daemon owns the database, so no live in-daemon
+  owner is bypassed.
+
+Decision: `TaskService::reconcile_stranded`, which already runs once at
+daemon startup before serving, finds every attempt with outcome NULL whose
+task is `RUNNING`. For each such task, one transaction concludes every
+open attempt `Failed` (journaling `attempt.concluded`) and moves the task
+`RUNNING -> BLOCKED` (journaling the accepted Reconciler `Block`
+transition with a bounded reason). The two writes are atomic: a crash in
+the middle leaves either the old state (the next startup retries) or the
+new one. The sweep is idempotent and fail-closed: a storage error aborts
+startup like every other sweep failure. No new task state, edge, event
+type or schema change. Operator exits afterwards are the existing ones:
+`BLOCKED -> RUNNING`, then takeover (which no longer refuses on an open
+attempt), or inspection of the preserved workspace. Pre-attempt strands
+(zero attempts) are unchanged: still explicit `resume`.
+
+A fully automatic retry on a fresh attempt remains out of scope: it needs
+retry-budget and side-effect semantics (ADR-0031) that G11 routines, not
+this sweep, own.
+
+## Amendment (audit chunk:16@3050-6250#2): preflight the deterministic background setup
+
+§3 required deterministic failures to refuse before admission. Three setup
+steps of the background half were not covered: the provider executable
+canonicalization, the provider environment base and, for a task the
+candidate-input evaluator verifies, the pinned candidate Git. (Filesystem
+preparation of the candidate snapshot root stays in the background.) `run`
+and `resume` now preflight them through
+`background_setup_preflight` before the entry commits or the live-owner
+claim, so an unusable candidate Git refuses synchronously instead of
+stranding every candidate-input run. Races after the preflight remain the
+documented pre-attempt strand: reported at startup and recovered by
+explicit `resume`.

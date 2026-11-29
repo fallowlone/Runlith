@@ -46,10 +46,14 @@ mod tracker;
 mod usage;
 
 pub use argv::build_argv;
-pub use authentication::{probe_authentication, Authentication, AuthenticationState};
-pub use capabilities::{probe_capabilities, ClaudeCapabilities};
+pub use authentication::{
+    probe_authentication, probe_authentication_with_cancel, Authentication, AuthenticationState,
+};
+pub use capabilities::{probe_capabilities, probe_capabilities_with_cancel, ClaudeCapabilities};
 pub use config::{bounded_detail, ClaudeConfig};
-pub use detect::{detect, find_on_path, CliVersion, Detection, ProviderAvailability};
+pub use detect::{
+    detect, detect_with_cancel, find_on_path, CliVersion, Detection, ProviderAvailability,
+};
 pub use environment::ProviderEnvironment;
 pub use executor::ClaudeExecutor;
 pub use failure::{is_credential_rejected, ClaudeFailure};

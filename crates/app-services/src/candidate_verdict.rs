@@ -22,8 +22,7 @@
 
 use agent_runtime::{AttemptId, ExecutionId};
 use evaluation::{
-    requirement_revision, ClaimVerdict, ClaimVerification, ClaimedOutcome, ClaimedSubject,
-    EvidenceRefs, TRUSTED_VERIFIER_IDENTITY,
+    requirement_revision, ClaimVerification, EvidenceRefs, TRUSTED_VERIFIER_IDENTITY,
 };
 use storage_sqlite::{SqliteStore, StorageError};
 use task_domain::{RequirementKind, TaskId};
@@ -92,54 +91,24 @@ pub fn mint_candidate_verdicts(
     if bound.is_empty() {
         return Ok(Vec::new());
     }
-    let claims = store.list_agent_claims_for_task(task_id)?;
-    let verdicts = store.list_claim_verifications_for_task(task_id)?;
-    let already_verified = |criterion: &str, kind: &RequirementKind, revision: &str| {
-        verdicts.iter().any(|verdict| {
-            verdict.verdict == ClaimVerdict::Verified
-                && verdict.superseded_by.is_none()
-                && verdict.requirement_kind == *kind
-                && verdict.subject_fingerprint == current
-                && verdict.requirement_revision == revision
-                && claims.iter().any(|claim| {
-                    claim.claim_id == verdict.claim_id
-                        && claim.criterion_id == criterion
-                        && claim.asserted_by != verdict.verifier
-                })
-        })
-    };
     let basis = EvidenceRefs::new(Vec::new(), bound, Vec::new()).map_err(|error| {
         ServiceError::Storage(StorageError::ConstraintViolation(error.to_string()))
     })?;
     let mut minted = Vec::new();
-    for (criterion, kind, policy, revision) in &pending {
-        if already_verified(criterion, kind, revision) {
-            continue;
-        }
-        let claim = store.append_agent_claim(
+    for (criterion, kind, policy, revision) in pending {
+        if let Some(verdict) = store.append_verified_candidate_claim(
             task_id,
-            criterion,
-            ClaimedOutcome::Satisfied,
-            ClaimedSubject {
-                subject_ref: format!("subject:{criterion}"),
-                subject_fingerprint: current.clone(),
-            },
-            EvidenceRefs::default(),
+            &criterion,
+            kind,
+            current.clone(),
+            revision,
+            policy,
+            basis.clone(),
             asserter,
             now,
-        )?;
-        let verdict = store.append_claim_verification(
-            &claim.claim_id,
-            *kind,
-            current.clone(),
-            revision.clone(),
-            policy.clone(),
-            ClaimVerdict::Verified,
-            basis.clone(),
-            None,
-            now,
-        )?;
-        minted.push(verdict);
+        )? {
+            minted.push(verdict);
+        }
     }
     Ok(minted)
 }

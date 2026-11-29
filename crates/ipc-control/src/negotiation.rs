@@ -362,13 +362,10 @@ pub fn evaluate_handshake(
 #[must_use]
 pub fn rejection_for(fault: &ControlError, daemon_versions: &[u32]) -> HandshakeRejected {
     let reason = match fault {
-        ControlError::UnknownClientKind(kind) => {
-            format!("unknown client_kind '{kind}'; G1 accepts 'tauri-host' and 'agentctl'")
+        ControlError::UnknownClientKind(_) => {
+            "unknown client_kind; G1 accepts 'tauri-host' and 'agentctl'".to_owned()
         }
-        ControlError::IncompatibleProtocol { client, daemon } => format!(
-            "no common protocol version (client {client:?}, daemon {daemon:?}); \
-             negotiated version governs compatibility"
-        ),
+        ControlError::IncompatibleProtocol { .. } => "no common protocol version".to_owned(),
         ControlError::InvalidHandshake(detail) => format!("invalid handshake: {detail}"),
         other => format!("handshake rejected: {other}"),
     };
@@ -1065,5 +1062,20 @@ mod tests {
         let rejected = rejection_for(&fault, &[0]);
         assert!(!rejected.reason.is_empty());
         assert_eq!(rejected.daemon_supported_protocol_versions, vec![0]);
+    }
+
+    #[test]
+    fn rejection_diagnostics_do_not_repeat_client_fields() {
+        let kind = ControlError::UnknownClientKind("Unregistered Client".to_owned());
+        let versions = ControlError::IncompatibleProtocol {
+            client: vec![2026, 2027, 2028],
+            daemon: vec![0],
+        };
+        let kind_reason = rejection_for(&kind, &[0]).reason;
+        let version_reason = rejection_for(&versions, &[0]).reason;
+        assert!(kind_reason.contains("unknown client_kind"));
+        assert!(!kind_reason.contains("Unregistered Client"));
+        assert!(version_reason.contains("no common protocol version"));
+        assert!(!version_reason.contains("2026"));
     }
 }

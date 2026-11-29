@@ -1,6 +1,7 @@
 //! Org IPC dispatch (TASK-0211, G13): OrgCoreRequest in,
 //! OrgCoreResponse out over OrgService (ADR-0047).
 use app_services::org_service::{OrgService, PolicyRequest, UsageRequest};
+use app_services::{Clock, SystemClock};
 use ipc_contracts::proto::{
     org_core_request, org_core_response, OrgAccountResponse, OrgCoreRequest, OrgCoreResponse,
     OrgErrorResponse, OrgHeadResponse, OrgListResponse, OrgMembershipResponse,
@@ -165,13 +166,14 @@ pub fn dispatch<S: OrgStorePort>(
     service: &mut OrgService<S>,
     request: OrgCoreRequest,
 ) -> OrgCoreResponse {
+    let now = SystemClock.now_millis();
     match request.payload {
         Some(org_core_request::Payload::RegisterAccount(req)) => {
             let public = match hex_decode::<32>(&req.public_key_hex, "public_key") {
                 Ok(v) => v,
                 Err(e) => return map_error(&e),
             };
-            match service.register_account(&req.display_name, &public, req.now_millis) {
+            match service.register_account(&req.display_name, &public, now) {
                 Ok(a) => OrgCoreResponse {
                     payload: Some(org_core_response::Payload::Account(account_response(&a))),
                 },
@@ -189,7 +191,7 @@ pub fn dispatch<S: OrgStorePort>(
         }
         Some(org_core_request::Payload::CreateOrg(req)) => {
             let creator = id_or_err!(req.creator_account_id, AccountId);
-            match service.create_organization(&creator, &req.name, req.now_millis) {
+            match service.create_organization(&creator, &req.name, now) {
                 Ok((org, owner)) => OrgCoreResponse {
                     payload: Some(org_core_response::Payload::Organization(org_response(
                         &org,
@@ -210,10 +212,22 @@ pub fn dispatch<S: OrgStorePort>(
                 Err(e) => map_error(&e),
             }
         }
+        Some(org_core_request::Payload::ArchiveOrg(req)) => {
+            let actor = id_or_err!(req.actor_membership_id, MembershipId);
+            let id = id_or_err!(req.org_id, OrganizationId);
+            match service.archive_organization(&actor, &id) {
+                Ok(org) => OrgCoreResponse {
+                    payload: Some(org_core_response::Payload::Organization(org_response(
+                        &org, "",
+                    ))),
+                },
+                Err(error) => map_error(&error),
+            }
+        }
         Some(org_core_request::Payload::CreateTeam(req)) => {
             let actor = id_or_err!(req.actor_membership_id, MembershipId);
             let org_id = id_or_err!(req.org_id, OrganizationId);
-            match service.create_team(&actor, &org_id, &req.name, req.now_millis) {
+            match service.create_team(&actor, &org_id, &req.name, now) {
                 Ok(t) => OrgCoreResponse {
                     payload: Some(org_core_response::Payload::Team(team_response(&t))),
                 },
@@ -246,7 +260,7 @@ pub fn dispatch<S: OrgStorePort>(
                 Ok(v) => v,
                 Err(e) => return map_error(&e),
             };
-            match service.add_member(&actor, &org_id, &account, team, role, req.now_millis) {
+            match service.add_member(&actor, &org_id, &account, team, role, now) {
                 Ok(m) => OrgCoreResponse {
                     payload: Some(org_core_response::Payload::Membership(membership_response(
                         &m,
@@ -316,7 +330,7 @@ pub fn dispatch<S: OrgStorePort>(
                     quota_max_cost_microusd: req.quota_max_cost_microusd,
                     quota_window_seconds: req.quota_window_seconds,
                 },
-                req.now_millis,
+                now,
             ) {
                 Ok(p) => OrgCoreResponse {
                     payload: Some(org_core_response::Payload::Policy(policy_response(&p))),
@@ -354,7 +368,7 @@ pub fn dispatch<S: OrgStorePort>(
                     cost_microusd: req.cost_microusd,
                     idempotency_key: req.idempotency_key,
                 },
-                req.now_millis,
+                now,
             ) {
                 Ok(u) => OrgCoreResponse {
                     payload: Some(org_core_response::Payload::Usage(usage_response(&u))),
@@ -377,7 +391,7 @@ pub fn dispatch<S: OrgStorePort>(
         }
         Some(org_core_request::Payload::CheckQuota(req)) => {
             let org_id = id_or_err!(req.org_id, OrganizationId);
-            match service.check_quota(&org_id, req.requested_estimate, req.now_millis) {
+            match service.check_quota(&org_id, req.requested_estimate, now) {
                 Ok(()) => OrgCoreResponse {
                     payload: Some(org_core_response::Payload::Quota(
                         ipc_contracts::proto::OrgQuotaResponse {
@@ -452,6 +466,64 @@ fn build_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_registration_uses_daemon_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = OrgService::new(
+            storage_sqlite::SqliteStore::open(dir.path().join("state.sqlite3")).unwrap(),
+        );
+        let (_, public) = org::model::keypair_from_secret(&[9; 32]).unwrap();
+        let before = SystemClock.now_millis();
+        let reply = dispatch(
+            &mut service,
+            OrgCoreRequest {
+                payload: Some(org_core_request::Payload::RegisterAccount(
+                    ipc_contracts::proto::OrgRegisterAccountRequest {
+                        display_name: "operator".to_owned(),
+                        public_key_hex: hex_encode(&public),
+                        now_millis: u64::MAX,
+                    },
+                )),
+            },
+        );
+        let Some(org_core_response::Payload::Account(account)) = reply.payload else {
+            panic!("account registration refused");
+        };
+        let stored = service
+            .get_account(&AccountId::new(account.account_id).unwrap())
+            .unwrap();
+        assert!((before..=SystemClock.now_millis()).contains(&stored.created_at));
+    }
+
+    #[test]
+    fn archive_dispatch_round_trips_an_archived_organization() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut service = OrgService::new(
+            storage_sqlite::SqliteStore::open(directory.path().join("state.sqlite3")).unwrap(),
+        );
+        let (_, public) = org::model::keypair_from_secret(&[9; 32]).unwrap();
+        let account = service.register_account("operator", &public, 10).unwrap();
+        let (org, owner) = service
+            .create_organization(&account.id, "fixture", 10)
+            .unwrap();
+        let reply = dispatch(
+            &mut service,
+            OrgCoreRequest {
+                payload: Some(org_core_request::Payload::ArchiveOrg(
+                    ipc_contracts::proto::OrgArchiveRequest {
+                        actor_membership_id: owner.id.to_string(),
+                        org_id: org.id.to_string(),
+                    },
+                )),
+            },
+        );
+        let Some(org_core_response::Payload::Organization(archived)) = reply.payload else {
+            panic!("archive request did not reach the organization service");
+        };
+        assert_eq!(archived.org_id, org.id.as_str());
+        assert_eq!(archived.state, "ARCHIVED");
+    }
 
     #[test]
     fn non_ascii_wire_hex_is_an_error_without_panicking() {

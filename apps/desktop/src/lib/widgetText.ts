@@ -1,5 +1,6 @@
 import type { IconName } from "../components/Icon";
 import type { SourceType } from "./bindings/SourceType";
+import type { UiError } from "./bindings/UiError";
 
 const META: Record<SourceType, { title: string; icon: IconName }> = {
   "github.repo.stars": { title: "Звёзды на GitHub", icon: "star" },
@@ -18,8 +19,8 @@ export function everyText(seconds: number): string {
 const MIN_READ_WAIT_MS = 1000;
 
 /** Waits until the host will really ask GitHub, including past a rate limit. */
-export function nextReadDelay(retryAtMs: number | null, everySeconds: number, now: number): number {
-  return retryAtMs === null ? everySeconds * 1000 : Math.max(MIN_READ_WAIT_MS, retryAtMs - now);
+export function nextReadDelay(retryAfterMs: number | null, everySeconds: number): number {
+  return Math.min(2_147_483_647, Math.max(MIN_READ_WAIT_MS, retryAfterMs ?? everySeconds * 1000));
 }
 
 /** Same rule as `RepoName` in widget-spec, which has the final word on save. */
@@ -56,4 +57,21 @@ export function failureText(code: string | null, detail: string | null): string 
     return `Нет доступа к Claude. ${reason?.[1] ?? "Войдите в claude CLI и попробуйте снова."}`;
   }
   return FAILURE_TEXT[code ?? ""] ?? "Claude завершился с ошибкой. Попробуйте ещё раз.";
+}
+
+export function draftStartErrorText(error: UiError): string {
+  if (error.kind !== "business") return error.message;
+  switch (error.message) {
+    case "user_presence_required":
+    case "user_presence_denied":
+      return "Создание виджета не подтверждено. Подтвердите запрос в системном окне и попробуйте снова.";
+    case "user_presence_unavailable":
+      return "Системное подтверждение недоступно. Проверьте настройки входа в систему.";
+    case "user_presence_timed_out":
+      return "Время на системное подтверждение истекло. Попробуйте снова.";
+    case "user_presence_busy":
+      return "Системное подтверждение сейчас занято. Попробуйте через несколько секунд.";
+    default:
+      return error.message;
+  }
 }

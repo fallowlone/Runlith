@@ -37,6 +37,10 @@ pub use session::{
     ServerSession, HANDSHAKE_TIMEOUT, PING_TIMEOUT,
 };
 
+/// Client reply budget for requests that wait for the daemon's 30-second
+/// OS confirmation, with time left for dispatch and response framing.
+pub const USER_PRESENCE_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 #[cfg(test)]
 mod tests {
     use super::*;

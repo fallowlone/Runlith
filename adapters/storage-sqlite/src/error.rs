@@ -12,7 +12,10 @@ pub enum StorageError {
     Migration(String),
     /// Database schema is newer than this adapter supports. Fail closed:
     /// never guess at a newer layout.
-    UnsupportedSchemaVersion { found: u32, supported: u32 },
+    UnsupportedSchemaVersion {
+        found: u32,
+        supported: u32,
+    },
     /// Requested project/task/edge does not exist.
     NotFound(String),
     /// Identity or edge already exists.
@@ -65,14 +68,38 @@ pub enum StorageError {
     },
     /// A HumanDecisionRequest no longer describes the canonical state the
     /// human saw. Continuation always fails closed before mutation.
-    HumanDecisionStale { request_id: String, reason: String },
+    HumanDecisionStale {
+        request_id: String,
+        reason: String,
+    },
     /// A HumanDecisionRequest is durable but its lifecycle does not permit
     /// the requested resolve/consume transition (including replay).
-    HumanDecisionState { request_id: String, state: String },
+    HumanDecisionState {
+        request_id: String,
+        state: String,
+    },
+    ApprovalAlreadyDecided {
+        request_id: String,
+        state: String,
+    },
+    ApprovalExpired {
+        request_id: String,
+    },
     /// A takeover return found live workspace bindings that no longer
     /// match the anchors captured at admission. Fail closed: the scope
     /// stays Blocked. The service maps this to `GitBackendFailure`.
-    TakeoverAnchorMismatch { record_id: String, detail: String },
+    TakeoverAnchorMismatch {
+        record_id: String,
+        detail: String,
+    },
+    /// A generic lifecycle write tried to move a task that an ACTIVE
+    /// takeover record holds BLOCKED. Only the takeover return and
+    /// abandonment paths unpark such a task (ADR-0027 TASK-0169
+    /// amendment), so the write is refused with no state change.
+    TakeoverActive {
+        task: String,
+        record_id: String,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -136,9 +163,17 @@ impl fmt::Display for StorageError {
                 f,
                 "human decision {request_id} cannot transition from {state}"
             ),
+            Self::ApprovalAlreadyDecided { request_id, state } => {
+                write!(f, "approval {request_id} is already {state}")
+            }
+            Self::ApprovalExpired { request_id } => write!(f, "approval {request_id} is expired"),
             Self::TakeoverAnchorMismatch { record_id, detail } => write!(
                 f,
                 "takeover {record_id} workspace anchor mismatch: {detail}"
+            ),
+            Self::TakeoverActive { task, record_id } => write!(
+                f,
+                "task {task} is held BLOCKED by ACTIVE takeover {record_id}; only takeover return or abandonment may resume it"
             ),
         }
     }

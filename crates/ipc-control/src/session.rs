@@ -17,7 +17,7 @@ use bytes::Bytes;
 use ipc_contracts::proto::{
     control_request, control_response, handshake_response, ControlRequest, ControlResponse,
     HandshakeAccepted, HandshakeRequest, HandshakeResponse, PingRequest, PingResponse,
-    ShutdownResponse,
+    ShutdownDeniedResponse, ShutdownResponse,
 };
 use ipc_transport::FramedTransport;
 use prost::Message;
@@ -858,9 +858,11 @@ where
         self.require_ready()?;
         let frame = Bytes::from(
             ControlResponse {
-                payload: Some(control_response::Payload::Shutdown(ShutdownResponse {
-                    denial_reason: Some(reason.to_owned()),
-                })),
+                payload: Some(control_response::Payload::ShutdownDenied(
+                    ShutdownDeniedResponse {
+                        reason: reason.to_owned(),
+                    },
+                )),
             }
             .encode_to_vec(),
         );
@@ -1795,6 +1797,46 @@ mod tests {
             !server.is_ready(),
             "protocol use of the connection ends here"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_denial_cannot_decode_as_an_ack_on_an_old_client() {
+        #[derive(Message)]
+        struct LegacyResponse {
+            #[prost(message, optional, tag = "3")]
+            shutdown: Option<LegacyShutdownAck>,
+        }
+        #[derive(Message)]
+        struct LegacyShutdownAck {}
+
+        let (mut raw_client, raw_server) = raw_pair();
+        let mut server = ServerSession::new(raw_server, ServerConfig::g1_default());
+        raw_client
+            .write_frame(handshake_request_frame(valid_handshake_request()))
+            .await
+            .unwrap();
+        server.run_handshake().await.unwrap();
+        raw_client.read_frame().await.unwrap();
+        server
+            .respond_shutdown_denied("user_presence_denied")
+            .await
+            .unwrap();
+        let denied = raw_client.read_frame().await.unwrap();
+        assert!(LegacyResponse::decode(denied.as_ref())
+            .unwrap()
+            .shutdown
+            .is_none());
+        assert!(matches!(
+            decode_response(&denied).unwrap().payload,
+            Some(control_response::Payload::ShutdownDenied(reply)) if reply.reason == "user_presence_denied"
+        ));
+        assert!(server.is_ready());
+        server.respond_shutdown().await.unwrap();
+        let acknowledged = raw_client.read_frame().await.unwrap();
+        assert!(LegacyResponse::decode(acknowledged.as_ref())
+            .unwrap()
+            .shutdown
+            .is_some());
     }
 
     #[test]

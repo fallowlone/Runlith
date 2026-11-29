@@ -78,6 +78,42 @@ test("generation can be cancelled by button and by Escape", async ({ page }) => 
   await expect(page.getByRole("region", { name: "Новый виджет" })).toBeVisible();
 });
 
+for (const refusal of [false, true]) {
+  test(refusal ? "a presence refusal explains what to do" : "a transient status failure retains the running draft", async ({ page }) => {
+    await page.addInitScript((denyPresence) => {
+      let checks = 0;
+      Object.defineProperty(window, "__TAURI_INTERNALS__", {
+        value: {
+          metadata: { currentWindow: { label: "main" } },
+          invoke: async (command: string) => {
+            switch (command) {
+              case "connection_status": return { state: "connected", protocol: 12, daemonBuild: "fixture", clientBuild: "fixture", detail: null };
+              case "dashboard_load": return { layout: { version: 1, widgets: [] }, recoveredCopy: null };
+              case "widget_draft_start":
+                if (denyPresence) throw { kind: "business", message: "user_presence_denied" };
+                return { jobId: "draft-fixture", state: "running" };
+              case "widget_draft_status":
+                if (checks++ === 0) throw { kind: "ambiguous", message: "agentd did not answer" };
+                return { jobId: "draft-fixture", state: "proposed", source: "github.repo.stars", repo: "cli/cli" };
+              default: return [];
+            }
+          },
+        },
+      });
+    }, refusal);
+    await openAuthor(page);
+    await describeWidget(page, "сколько звёзд у cli/cli");
+    const author = page.getByRole("region", { name: "Новый виджет" });
+    if (refusal) {
+      await expect(author.getByRole("alert")).toContainText("Подтвердите запрос в системном окне");
+      await expect(author.getByRole("alert")).not.toContainText("user_presence_denied");
+    } else {
+      await expect(author.getByLabel("Репозиторий")).toHaveValue("cli/cli");
+      await expect(author.getByRole("alert")).toHaveCount(0);
+    }
+  });
+}
+
 for (const [scenario, text] of [
   ["draft-missing", "Не найден claude CLI"],
   ["draft-incompatible", "claude CLI слишком старый"],
@@ -139,6 +175,20 @@ test("undo keeps a change made after the removal", async ({ page }) => {
   await page.getByRole("group", { name: "Ширина: Сводка" }).getByRole("button", { name: "2 места" }).click();
   await page.getByRole("button", { name: "Вернуть", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Состояния задач" })).toBeVisible();
+  await expect(page.locator('[data-widget-id="summary"]')).toHaveClass(/widget-span-2/);
+});
+
+test("undo of a reset restores the old layout and keeps a new width", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Настроить виджеты" }).click();
+  await page.getByRole("button", { name: "Удалить: Состояния задач" }).click();
+  await page.getByRole("button", { name: "Вернуть как было" }).click();
+  await expect(page.getByRole("heading", { name: "Состояния задач" })).toBeVisible();
+  await page.getByRole("group", { name: "Ширина: Сводка" }).getByRole("button", { name: "2 места" }).click();
+  await page.getByRole("button", { name: "Вернуть", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Состояния задач" })).toHaveCount(0);
+  await expect(page.locator('[data-widget-id="summary"]')).toHaveClass(/widget-span-2/);
+  await page.reload();
   await expect(page.locator('[data-widget-id="summary"]')).toHaveClass(/widget-span-2/);
 });
 
@@ -208,6 +258,22 @@ test("a failed save says so and keeps the change on screen", async ({ page }) =>
   await page.getByRole("button", { name: "Удалить: Состояния задач" }).click();
   await expect(page.getByRole("alert")).toContainText("Раскладка не сохранена");
   await expect(page.getByRole("heading", { name: "Состояния задач" })).toHaveCount(0);
+});
+
+test("the dashboard opens the widget editor only below its capacity", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("runlith.dashboard.demo.v1", JSON.stringify({
+    version: 1,
+    widgets: Array.from({ length: 24 }, (_, index) => ({ id: `summary-${index}`, kind: "builtin", block: "summary", span: 1 })),
+  })));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Настроить виджеты" }).click();
+  const add = page.getByRole("button", { name: "Добавить виджет" });
+  await expect(add).toHaveCount(0);
+  await expect(page.getByRole("status").filter({ hasText: "На главной уже 24 виджета" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Удалить: Сводка" }).first().click();
+  await add.click();
+  await expect(page.getByLabel(ASK)).toBeFocused();
 });
 
 test("a changed value rolls and shows its delta", async ({ page }) => {

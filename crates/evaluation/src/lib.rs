@@ -36,6 +36,7 @@ pub use candidate::{
 pub use capture::{
     CaptureRequest, CapturedObservation, EffectCapturePort, ProcessExitObservation,
     ProcessExitObservationSink, SubjectMaterial, MAX_CAPTURE_PATH, MAX_CAPTURE_SUBJECT,
+    VERIFICATION_RUNNER_REF,
 };
 pub use claim_verification::{
     evaluate_admission, AdmissionContext, AdmissionDecision, AdmissionId, AdmissionReport,

@@ -413,6 +413,9 @@ fn invalidation_is_sticky_and_deletes_refuse() {
     store
         .invalidate_review_record("review-x", "superseded-policy", 1_700_000_100_000)
         .unwrap();
+    store
+        .invalidate_review_record("review-x", "superseded-policy", 1_700_000_200_000)
+        .unwrap();
     let state = store
         .review_record_state("review-x")
         .unwrap()
@@ -421,6 +424,19 @@ fn invalidation_is_sticky_and_deletes_refuse() {
         state.invalidation_code.as_deref(),
         Some("superseded-policy")
     );
+    assert_eq!(state.invalidated_at_ms, Some(1_700_000_100_000));
+    for (id, parent) in [("review-y", "review-x"), ("review-self", "review-self")] {
+        let rejected = sample_record(id, Some(parent.to_owned()));
+        assert!(matches!(
+            store.record_review_with_presence(
+                &rejected,
+                &format!("b1-review:record={id}"),
+                1_700_000_200_000,
+            ),
+            Err(storage_sqlite::StorageError::ConstraintViolation(_)),
+        ));
+        assert!(store.get_review_record(id).unwrap().is_none());
+    }
     assert!(store
         .invalidate_review_record("review-x", "other", 1_700_000_200_000)
         .is_err());

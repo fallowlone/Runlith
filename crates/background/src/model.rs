@@ -315,8 +315,10 @@ impl RoutineRun {
     }
 
     pub fn complete(&mut self, evidence: &str, now: u64) -> Result<(), BackgroundError> {
-        self.evidence_ref = Some(bounded(evidence, "evidence_ref", MAX_TEXT_CHARS)?);
-        self.finish(RunStatus::Completed, now)
+        let evidence_ref = bounded(evidence, "evidence_ref", MAX_TEXT_CHARS)?;
+        self.finish(RunStatus::Completed, now)?;
+        self.evidence_ref = Some(evidence_ref);
+        Ok(())
     }
 
     pub fn fail(&mut self, now: u64) -> Result<(), BackgroundError> {
@@ -329,8 +331,10 @@ impl RoutineRun {
 
     /// Blocked with a machine-readable reason kept in `evidence_ref`.
     pub fn block_with_reason(&mut self, reason: &str, now: u64) -> Result<(), BackgroundError> {
-        self.evidence_ref = Some(bounded(reason, "evidence_ref", MAX_TEXT_CHARS)?);
-        self.finish(RunStatus::Blocked, now)
+        let evidence_ref = bounded(reason, "evidence_ref", MAX_TEXT_CHARS)?;
+        self.finish(RunStatus::Blocked, now)?;
+        self.evidence_ref = Some(evidence_ref);
+        Ok(())
     }
 
     /// Restart reconciliation: `Running -> Interrupted` (B-9).

@@ -356,7 +356,6 @@ pub(crate) fn migrate(connection: &mut Connection) -> StorageResult<u32> {
             StorageError::Migration(format!("0037_organizations.sql failed: {error}"))
         })?;
     }
-    guard::verify_integrity(&transaction, fk_baseline)?;
     if current < 38 {
         transaction.execute_batch(MIGRATION_0038).map_err(|error| {
             StorageError::Migration(format!(
@@ -376,7 +375,8 @@ pub(crate) fn migrate(connection: &mut Connection) -> StorageResult<u32> {
             StorageError::Migration(format!("0040_requirement_statement.sql failed: {error}"))
         })?;
     }
-    transaction.execute_batch("PRAGMA user_version = 40")?;
+    guard::verify_integrity(&transaction, fk_baseline)?;
+    transaction.pragma_update(None, "user_version", SUPPORTED_SCHEMA_VERSION)?;
     transaction.commit()?;
     Ok(SUPPORTED_SCHEMA_VERSION)
 }

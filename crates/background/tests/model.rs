@@ -87,6 +87,21 @@ fn run_lifecycle_and_interrupt() {
 }
 
 #[test]
+fn rejected_run_transitions_preserve_evidence() {
+    let mut run = RoutineRun::start(mint_run_id(1_000, 3), definition(5).id, 1_500).unwrap();
+    let running = run.clone();
+    assert!(run.complete("evidence:early", 1_499).is_err());
+    assert_eq!(run, running);
+
+    run.complete("evidence:done", 2_000).unwrap();
+    let completed = run.clone();
+    assert!(run.complete("evidence:late", 2_001).is_err());
+    assert_eq!(run, completed);
+    assert!(run.block_with_reason("reason:late", 2_002).is_err());
+    assert_eq!(run, completed);
+}
+
+#[test]
 fn disabled_routine_is_not_due() {
     let mut def = definition(6);
     def.authorize("operator", 1_000).unwrap();

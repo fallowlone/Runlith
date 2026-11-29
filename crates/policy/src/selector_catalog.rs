@@ -219,9 +219,9 @@ fn validate_candidate_path(path: &str) -> Result<(), SelectorCatalogError> {
 }
 
 fn validate_candidate_literal(literal: &str) -> Result<(), SelectorCatalogError> {
-    if literal.trim().is_empty() {
+    if literal.is_empty() || literal != literal.trim() {
         return Err(SelectorCatalogError(
-            "candidate literal must not be blank".into(),
+            "candidate literal must be nonempty and have no surrounding whitespace".into(),
         ));
     }
     if literal.len() > MAX_CANDIDATE_LITERAL_LEN {

@@ -9,7 +9,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use ipc_contracts::proto::WidgetCoreResponse;
+use ipc_contracts::proto::{widget_core_response, WidgetCoreResponse, WidgetDraftState};
 use ipc_transport::platform::unix::{UnixEndpoint, SOCKET_FILE_NAME};
 
 const SLOW_PROVIDER: &[u8] = b"#!/bin/sh\nsleep 8\necho '2.1.316 (Claude Code)'\n";
@@ -94,6 +94,27 @@ async fn connection_status_stays_quick_during_a_long_draft() {
         agentctl::widget_is_running(&still),
         "the draft ended early: {still:?}"
     );
+
+    let Some(widget_core_response::Payload::Status(job)) = still.payload else {
+        panic!("missing running draft status");
+    };
+    request(&endpoint, &["cancel", &job.job_id]).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let reply = request(&endpoint, &["status", &job.job_id]).await;
+            if let Some(widget_core_response::Payload::Status(status)) = reply.payload {
+                if status.state() == WidgetDraftState::WidgetDraftCancelled {
+                    break;
+                }
+                assert_eq!(status.state(), WidgetDraftState::WidgetDraftRunning);
+            } else {
+                panic!("missing cancellation status");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cancellation must stop the blocked probe before its timeout");
 
     daemon.abort();
     let _ = std::fs::remove_dir_all(&root);

@@ -1,19 +1,27 @@
 -- 0030: TAKEOVER continuation (TASK-0172, TASK-0169 amendment).
 --
 -- Widens the HumanDecisionRequest continuation vocabularies with
--- 'TAKEOVER' by rebuilding the request parent and the options child
--- together (the 0016 technique: build the replacement pair, copy both,
--- drop the old child before the old parent, rename; SQLite retargets
--- the replacement child's FK when the new parent takes the canonical
--- name). Existing rows carry no TAKEOVER value, so the copy is
--- CHECK-clean. Scope-root and evidence children dangle by name while
--- the parent is dropped and resolve again after the rename; no DML
--- touches them in between.
+-- 'TAKEOVER' by rebuilding the request parent together with every table
+-- that references it: the options, scope-root and evidence children
+-- (the 0016 technique: build the replacement tables, copy them all,
+-- drop the old children before the old parent, rename; SQLite retargets
+-- the replacement children's FKs when the new parent takes the
+-- canonical name). Existing rows carry no TAKEOVER value, so the copy
+-- is CHECK-clean.
+--
+-- Foreign-key enforcement is ON while migrations run, and DROP TABLE
+-- performs an implicit DELETE that fails on any surviving child row.
+-- Every child of the old parent must therefore be dropped before it, or
+-- a database holding any human decision cannot leave version 29.
+-- Editing this file in place is safe for databases already at version
+-- 30 or later: migrations are never re-applied (the version is
+-- `PRAGMA user_version`, there is no per-migration checksum) and the
+-- resulting schema is identical to the one previously shipped.
 --
 -- Plus the TakeoverAdmission evidence record with its per-execution
 -- workspace-anchor snapshots. The record status (ACTIVE/COMPLETED/
 -- EXPIRED) is the durable marker distinguishing takeover-Blocked from
--- other Blocked causes — never journal text.
+-- other Blocked causes - never journal text.
 
 CREATE TABLE human_decision_requests_v30 (
     seq                         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,6 +75,22 @@ CREATE TABLE human_decision_options_v30 (
     UNIQUE (request_id, continuation)
 );
 
+CREATE TABLE human_decision_scope_roots_v30 (
+    request_id TEXT NOT NULL REFERENCES human_decision_requests_v30(request_id),
+    position   INTEGER NOT NULL CHECK (position >= 0),
+    scope_root TEXT NOT NULL CHECK (length(trim(scope_root)) > 0),
+    PRIMARY KEY (request_id, position),
+    UNIQUE (request_id, scope_root)
+);
+
+CREATE TABLE human_decision_evidence_v30 (
+    request_id  TEXT NOT NULL REFERENCES human_decision_requests_v30(request_id),
+    position    INTEGER NOT NULL CHECK (position >= 0),
+    evidence_ref TEXT NOT NULL CHECK (length(trim(evidence_ref)) > 0),
+    PRIMARY KEY (request_id, position),
+    UNIQUE (request_id, evidence_ref)
+);
+
 INSERT INTO human_decision_requests_v30 (
     seq, request_id, request_version, task_id, plan_branch_id, reason,
     risk_class, recommendation, proposal_hash, status,
@@ -90,11 +114,25 @@ SELECT request_id, position, continuation
 FROM human_decision_options
 ORDER BY request_id, position;
 
+INSERT INTO human_decision_scope_roots_v30 (request_id, position, scope_root)
+SELECT request_id, position, scope_root
+FROM human_decision_scope_roots
+ORDER BY request_id, position;
+
+INSERT INTO human_decision_evidence_v30 (request_id, position, evidence_ref)
+SELECT request_id, position, evidence_ref
+FROM human_decision_evidence
+ORDER BY request_id, position;
+
 DROP TABLE human_decision_options;
+DROP TABLE human_decision_scope_roots;
+DROP TABLE human_decision_evidence;
 DROP TABLE human_decision_requests;
 
 ALTER TABLE human_decision_requests_v30 RENAME TO human_decision_requests;
 ALTER TABLE human_decision_options_v30 RENAME TO human_decision_options;
+ALTER TABLE human_decision_scope_roots_v30 RENAME TO human_decision_scope_roots;
+ALTER TABLE human_decision_evidence_v30 RENAME TO human_decision_evidence;
 
 CREATE INDEX human_decision_owner_state
     ON human_decision_requests(task_id, plan_branch_id, status, seq);

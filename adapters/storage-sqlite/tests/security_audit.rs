@@ -365,6 +365,34 @@ fn schema_v16_accepts_human_decision_audit_vocabulary_and_preserves_append_only_
 }
 
 #[test]
+fn security_audit_listing_reads_a_consistent_snapshot_during_appends() {
+    use std::sync::Barrier;
+
+    let db = TestDb::new("concurrent-list");
+    let mut writer = db.open();
+    let reader = db.open();
+    let fact = secret_access("concurrent-append");
+    for _ in 0..100 {
+        writer.append_security_audit(&fact).unwrap();
+    }
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..100 {
+                writer.append_security_audit(&fact).unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..20 {
+            let records = reader.list_security_audit_ordered().unwrap();
+            assert!((100..=200).contains(&records.len()));
+        }
+    });
+    assert_eq!(reader.list_security_audit_ordered().unwrap().len(), 200);
+}
+
+#[test]
 fn audit_survives_restart_and_preserves_stable_identity_and_chain() {
     let db = TestDb::new("restart");
     let first_hash;

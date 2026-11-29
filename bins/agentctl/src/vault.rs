@@ -314,9 +314,9 @@ fn trim_ascii(mut value: Vec<u8>) -> Vec<u8> {
 
 #[cfg(unix)]
 mod terminal {
-    use std::io::{self, BufRead, Write};
+    use std::io::{self, Write};
 
-    use rustix::termios::{self, LocalModes, OptionalActions};
+    use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex};
     use zeroize::Zeroizing;
 
     /// Room for any expected secret, so the line buffer never reallocates
@@ -327,10 +327,6 @@ mod terminal {
         termios::isatty(stream)
     }
 
-    /// Reads one line from the terminal with echo off and returns its bytes
-    /// without the line ending. The terminal mode is restored on every
-    /// return; a signal that kills the process mid-read leaves echo off
-    /// (`stty echo` repairs it).
     pub fn read_secret(prompt: &str) -> Result<Vec<u8>, String> {
         read_hidden(prompt).map_err(|error| format!("terminal input failed: {error}"))
     }
@@ -339,18 +335,43 @@ mod terminal {
         let stdin = io::stdin();
         let original = termios::tcgetattr(&stdin)?;
         let mut hidden = original.clone();
-        hidden.local_modes.remove(LocalModes::ECHO);
-        hidden.local_modes.insert(LocalModes::ECHONL);
+        let interrupt = match original.special_codes[SpecialCodeIndex::VINTR] {
+            0 | u8::MAX => 3,
+            byte => byte,
+        };
+        hidden
+            .local_modes
+            .remove(LocalModes::ECHO | LocalModes::ISIG);
+        hidden
+            .local_modes
+            .insert(LocalModes::ECHONL | LocalModes::ICANON);
+        hidden.special_codes[SpecialCodeIndex::VEOL] = interrupt;
         eprint!("{prompt}");
         io::stderr().flush()?;
         termios::tcsetattr(&stdin, OptionalActions::Flush, &hidden)?;
-        let mut line = Zeroizing::new(String::with_capacity(LINE_CAPACITY));
-        let read = stdin.lock().read_line(&mut line);
+        let mut line = Zeroizing::new(vec![0_u8; LINE_CAPACITY]);
+        let read = rustix::io::read(&stdin, line.as_mut_slice());
         termios::tcsetattr(&stdin, OptionalActions::Now, &original)?;
-        read?;
-        let end = line.trim_end_matches(['\r', '\n']).len();
+        let count = read?;
+        if line[..count].last() == Some(&interrupt) {
+            eprintln!();
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled by the operator",
+            ));
+        }
+        if count == LINE_CAPACITY && !line[..count].ends_with(b"\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "terminal input is too long",
+            ));
+        }
+        let end = std::str::from_utf8(&line[..count])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+            .trim_end_matches(['\r', '\n'])
+            .len();
         line.truncate(end);
-        Ok(std::mem::take(&mut *line).into_bytes())
+        Ok(std::mem::take(&mut *line))
     }
 }
 

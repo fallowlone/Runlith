@@ -227,7 +227,6 @@ pub struct WorkspaceService<G: GitPort, C: Clock = SystemClock> {
     git: G,
     root: ManagedWorkspaceRoot,
     clock: C,
-    op_counter: u64,
 }
 
 impl<G: GitPort, C: Clock> WorkspaceService<G, C> {
@@ -307,7 +306,6 @@ impl<G: GitPort, C: Clock> WorkspaceService<G, C> {
             git,
             root,
             clock,
-            op_counter: 0,
         }
     }
 
@@ -1069,7 +1067,6 @@ impl<G: GitPort, C: Clock> WorkspaceService<G, C> {
             self.git
                 .resolve_revision(&request.repository_path, &request.base_revision, &anchor)?;
         let now = self.clock.now_millis();
-        self.op_counter += 1;
         let id = WorkspaceId::new(format!(
             "ws-{now}-{}-{}",
             std::process::id(),
@@ -2251,15 +2248,15 @@ impl<G: GitPort, C: Clock> WorkspaceService<G, C> {
         op: &str,
     ) -> WorkspaceJournalEvidence {
         let now = self.clock.now_millis();
-        self.op_counter += 1;
+        let (correlation_id, causation_id) = crate::op_id::journal_ids(now);
         WorkspaceJournalEvidence {
             kind,
             task_id: task_id.clone(),
             project_id: project_id.clone(),
             execution_id: execution.id().clone(),
             workspace_id: lease.id().clone(),
-            correlation_id: crate::op_id::correlation_id(now, self.op_counter),
-            causation_id: crate::op_id::causation_id(now, self.op_counter),
+            correlation_id,
+            causation_id,
             occurred_at: format_rfc3339(now),
             provenance: format!("{PROVENANCE_SERVICE}/{op}"),
         }

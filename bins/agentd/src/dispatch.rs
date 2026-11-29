@@ -26,6 +26,7 @@ use ipc_contracts::proto::{
     TaskAuthoringCoreResponse, TaskCoreRequest, TaskCoreResponse, TaskDto, TaskLifecycleOp,
     VaultCoreResponse,
 };
+use std::sync::Arc;
 use storage_sqlite::StorageError;
 use task_domain::{DomainError, Project, ProjectId, Task, TaskId};
 
@@ -38,13 +39,46 @@ const MAX_ERROR_MESSAGE_LEN: usize = 512;
 /// boundary; the trusted service re-validates non-blank where required).
 const MAX_REASON_LEN: usize = 4096;
 
+/// Derives the current planner policy fingerprint a business request needs
+/// (CV-7: `VerificationSucceeded` compares policy-derived requirements
+/// against it). Derivation spawns the provider CLI (`--version`, up to ten
+/// seconds), so the caller runs this BEFORE taking the business mutex and
+/// passes the result to [`dispatch`]. Every other request, a control-only
+/// daemon and a derivation failure yield `None`, which fails closed for
+/// policy-derived requirements and stays neutral for authored ones.
+pub async fn current_policy_fingerprint(
+    request: &TaskCoreRequest,
+    composition: Option<Arc<ExecutionComposition>>,
+) -> Option<String> {
+    let Some(task_core_request::Payload::Lifecycle(lifecycle)) = request.payload.as_ref() else {
+        return None;
+    };
+    if TaskLifecycleOp::try_from(lifecycle.op) != Ok(TaskLifecycleOp::VerificationSucceeded) {
+        return None;
+    }
+    let task_id = TaskId::new(lifecycle.task_id.clone()).ok()?;
+    let composition = composition?;
+    tokio::task::spawn_blocking(move || {
+        composition
+            .planning_policy_fingerprint(task_id.as_str())
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Dispatches one decoded business request through the trusted service.
 /// Total function for well-formed requests: every path yields exactly
 /// one success or typed-error response, never a transport failure.
+///
+/// `current_policy` is the output of [`current_policy_fingerprint`],
+/// computed by the caller outside the business mutex: dispatch itself never
+/// spawns a provider process.
 pub fn dispatch<C: app_services::Clock>(
     service: &mut TaskService<C>,
     request: TaskCoreRequest,
-    composition: Option<&ExecutionComposition>,
+    current_policy: Option<&str>,
 ) -> TaskCoreResponse {
     match request.payload {
         Some(task_core_request::Payload::CreateProject(req)) => {
@@ -139,7 +173,7 @@ pub fn dispatch<C: app_services::Clock>(
             }
         }
         Some(task_core_request::Payload::Lifecycle(req)) => {
-            dispatch_lifecycle(service, req, composition)
+            dispatch_lifecycle(service, req, current_policy)
         }
         None => internal("empty business request"),
     }
@@ -161,7 +195,7 @@ fn task_is_candidate_routed(task: &Task) -> bool {
 fn dispatch_lifecycle<C: app_services::Clock>(
     service: &mut TaskService<C>,
     req: ipc_contracts::proto::LifecycleRequest,
-    composition: Option<&ExecutionComposition>,
+    current_policy: Option<&str>,
 ) -> TaskCoreResponse {
     use std::convert::TryFrom;
     let task_id = match TaskId::new(req.task_id) {
@@ -201,18 +235,12 @@ fn dispatch_lifecycle<C: app_services::Clock>(
                 }
                 Ok(_) => {}
             }
-            // CV-7 current policy, derived from the same composition the
-            // planner stamped with. Derivation failure (or a control-only
-            // daemon, where nothing stamps) yields `None`, which fails
-            // closed for policy-derived requirements and stays neutral
-            // for authored ones.
-            let current_policy =
-                composition.and_then(|c| c.planning_policy_fingerprint(task_id.as_str()).ok());
-            service.verification_succeeded_under_policy(
-                &task_id,
-                req.reason,
-                current_policy.as_deref(),
-            )
+            // CV-7 current policy, derived by the caller from the same
+            // composition the planner stamped with (see
+            // `current_policy_fingerprint`); `None` fails closed for
+            // policy-derived requirements and stays neutral for authored
+            // ones.
+            service.verification_succeeded_under_policy(&task_id, req.reason, current_policy)
         }
     };
     match applied {
@@ -526,10 +554,26 @@ pub(crate) fn map_error(error: &ServiceError) -> (BusinessErrorCode, String) {
                     truncate_id(request_id)
                 ),
             ),
+            StorageError::ApprovalAlreadyDecided { request_id, state } => (
+                BusinessErrorCode::Conflict,
+                format!("approval {} is already {}", truncate_id(request_id), truncate_id(state)),
+            ),
+            StorageError::ApprovalExpired { request_id } => (
+                BusinessErrorCode::StaleState,
+                format!("approval {} is expired", truncate_id(request_id)),
+            ),
             StorageError::TakeoverAnchorMismatch { record_id, .. } => (
                 BusinessErrorCode::StaleState,
                 format!(
                     "takeover {} workspace anchor changed concurrently; reconcile and retry",
+                    truncate_id(record_id)
+                ),
+            ),
+            StorageError::TakeoverActive { task, record_id } => (
+                BusinessErrorCode::Conflict,
+                format!(
+                    "task {} is held by active takeover {}; resume it through the takeover return",
+                    truncate_id(task),
                     truncate_id(record_id)
                 ),
             ),

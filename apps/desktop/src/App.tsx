@@ -67,6 +67,7 @@ export function App() {
   const [query, setQuery] = useState("");
   const [projectId, setProjectId] = useState<string | null>(null);
   const [askFiles, setAskFiles] = useState<string[]>([]);
+  const [agentDraft, setAgentDraft] = useState("");
   const isConnected = connection?.state === "connected";
 
   const [projects, reloadProjects] = useResource(api.projects, `projects:${isConnected}`);
@@ -130,8 +131,6 @@ export function App() {
   };
 
   const showAgent = settings.agentOpen && !["map", "settings", "connection"].includes(route.name);
-  const taskList = tasks.status === "ok" ? tasks.data : [];
-  const decisionCount = decisions.status === "ok" ? decisions.data.length : null;
 
   let screen;
   switch (route.name) {
@@ -142,7 +141,7 @@ export function App() {
       screen = <Tasks tasks={tasksForProject} reload={reloadAll} navigate={navigate} query={query} onQuery={setQuery} hasProject={activeProject !== null} />;
       break;
     case "task":
-      screen = <TaskWorkspace key={route.id} taskId={route.id} task={taskList.find((task) => task.id === route.id)} tab={route.tab} navigate={navigate} onAskFile={askAboutFile} />;
+      screen = <TaskWorkspace key={route.id} taskId={route.id} connected={isConnected} tab={route.tab} navigate={navigate} onAskFile={askAboutFile} />;
       break;
     case "attention":
       screen = <Attention decisions={decisions} reload={reloadDecisions} navigate={navigate} query={query} onQuery={setQuery} />;
@@ -170,8 +169,8 @@ export function App() {
         <Sidebar
           route={route}
           navigate={navigate}
-          taskCount={tasks.status === "ok" ? taskList.length : null}
-          attentionCount={decisionCount}
+          taskCount={tasksForProject.status === "ok" ? tasksForProject.data.length : tasksForProject.status}
+          attentionCount={decisions.status === "ok" ? decisions.data.length : decisions.status}
           connection={connection}
           projects={projectList}
           projectId={activeProject?.id ?? null}
@@ -181,6 +180,8 @@ export function App() {
         {showAgent && (
           <AgentPanel
             context={agentContext(route)}
+            text={agentDraft}
+            onTextChange={setAgentDraft}
             onClose={() => update({ agentOpen: false })}
             files={askFiles}
             onRemoveFile={(path) => setAskFiles((current) => current.filter((item) => item !== path))}

@@ -9,8 +9,8 @@
 use context_engine::model::Sensitivity;
 use memory::mint::{mint_entity_id, mint_memory_id};
 use memory::model::{
-    AnchorFingerprint, AnchorKind, Entity, EntityLink, LinkKind, MemoryKind, MemoryRecord,
-    SourceRef, SourceRefKind, TrustState,
+    AnchorFingerprint, AnchorKind, Entity, EntityLink, LinkKind, MemoryError, MemoryKind,
+    MemoryRecord, SourceRef, SourceRefKind, TrustState,
 };
 use memory::port::MemoryStorePort;
 
@@ -64,6 +64,19 @@ fn assert_capture_dedup<S: MemoryStorePort>(store: &mut S) {
     let deduped = store.capture(&twin).unwrap();
     assert!(deduped.deduplicated);
     assert_eq!(deduped.record.id, rec.id);
+    let mut private = twin.clone();
+    private.sensitivity = Sensitivity::Private;
+    let mut reanchored = twin.clone();
+    reanchored.anchors = vec![fixtures::anchor("cd")];
+    let mut expiring = twin;
+    expiring.expires_at = Some(3_000);
+    for different in [private, reanchored, expiring] {
+        assert!(matches!(
+            store.capture(&different),
+            Err(MemoryError::Conflict(_))
+        ));
+        assert_eq!(store.load(&different.id).unwrap(), None);
+    }
     // Stored record round-trips and is findable by dedup key.
     assert_eq!(store.load(&rec.id).unwrap(), Some(rec.clone()));
     assert_eq!(

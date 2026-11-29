@@ -2,7 +2,7 @@
 //!
 //! [`LocalFinder`] implements the `repo-finder` seam over the local
 //! filesystem: literal case-sensitive substring matching, ignore
-//! files honored, symlinks never followed, binaries never
+//! files honored, symlinks inside the repository never followed, binaries never
 //! content-matched, every page bounded with an explicit continuation.
 //! Revision binding comes from an injected [`RepoRevisionPort`]
 //! (production: the `git-cli` backend); this crate never shells out
@@ -15,11 +15,6 @@
 //! token, +4 Rust definition line). Scores are adapter-local; the
 //! matched terms are the explanation.
 //!
-//! Continuation tokens are plain offsets (`off:<n>`) into the total
-//! ordered match list. They are NOT bound to a query or revision at
-//! this layer: binding tokens to query+revision is the service's job
-//! (a token replayed against another query pages that query's list).
-//!
 //! [`IndexedFinder`](index::IndexedFinder) serves the same seam from
 //! a revision-bound in-memory snapshot: identical outcomes without
 //! the per-query filesystem walk.
@@ -29,6 +24,7 @@ mod secure_read;
 
 pub use index::IndexedFinder;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -253,20 +249,36 @@ impl LocalFinder {
             .map(|(_, _, candidate)| candidate)
             .collect();
         let total_hits = candidates.len();
-        let offset = parse_offset(query.continuation())?;
+        let fingerprint =
+            (query.continuation().is_some() || total_hits > query.limit()).then(|| {
+                let mut hasher = DefaultHasher::new();
+                provenance.root.as_path().hash(&mut hasher);
+                provenance.revision.as_str().hash(&mut hasher);
+                query.text().hash(&mut hasher);
+                query.scope().hash(&mut hasher);
+                query.limit().hash(&mut hasher);
+                for candidate in &candidates {
+                    candidate.path.hash(&mut hasher);
+                    candidate.line_no.hash(&mut hasher);
+                    std::mem::discriminant(&candidate.field).hash(&mut hasher);
+                }
+                format!("{:016x}", hasher.finish())
+            });
+        let offset = match query.continuation() {
+            None => 0,
+            Some(token) => parse_offset(token, fingerprint.as_deref(), total_hits)?,
+        };
         let page: Vec<Candidate> = candidates
             .into_iter()
             .skip(offset)
             .take(query.limit())
             .collect();
-        let continuation = if offset + page.len() < total_hits {
-            Some(
-                ContinuationToken::new(format!("off:{}", offset + page.len()))
-                    .expect("offset token must build: bounded digits under a short prefix"),
-            )
-        } else {
-            None
-        };
+        let continuation = fingerprint
+            .filter(|_| offset + page.len() < total_hits)
+            .map(|fingerprint| {
+                ContinuationToken::new(format!("page:{fingerprint}:{}", offset + page.len()))
+                    .expect("page token has a fixed prefix and bounded digits")
+            });
         let mut hits = Vec::with_capacity(page.len());
         for candidate in page {
             let span = HitSpan::new(candidate.line_no, candidate.line_no)
@@ -556,19 +568,42 @@ fn defines_symbol(line: &str, term: &str) -> bool {
     false
 }
 
+fn resolve_repository(
+    root: &RepoRoot,
+    revision: &dyn RepoRevisionPort,
+) -> Result<(RepoRoot, RepoProvenance), FinderError> {
+    let path = root
+        .as_path()
+        .canonicalize()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                FinderError::NotARepository {
+                    root: root.as_path().to_path_buf(),
+                }
+            }
+            _ => FinderError::BackendFailure {
+                detail: bound_detail(&error.to_string()),
+            },
+        })?;
+    let canonical = RepoRoot::new(path)?;
+    let mut provenance = revision.resolve(&canonical)?;
+    if provenance.root != canonical {
+        return Err(FinderError::RevisionUnresolvable {
+            detail: "revision backend returned a different repository root".to_owned(),
+        });
+    }
+    provenance.root = root.clone();
+    Ok((canonical, provenance))
+}
+
 impl RepoSearchPort for LocalFinder {
     fn backend(&self) -> BackendId {
         Self::backend_id()
     }
 
     fn search(&self, root: &RepoRoot, query: &FinderQuery) -> Result<SearchOutcome, FinderError> {
-        let provenance = self.revision.resolve(root)?;
-        let root_path = root.as_path();
-        if root_path.symlink_metadata().is_err() {
-            return Err(FinderError::NotARepository {
-                root: root_path.to_path_buf(),
-            });
-        }
+        let (canonical, provenance) = resolve_repository(root, self.revision.as_ref())?;
+        let root_path = canonical.as_path();
         let terms: Vec<&str> = query.text().split_whitespace().collect();
         let mut files = Vec::new();
         self.walk(root_path, &mut files)?;
@@ -664,14 +699,9 @@ impl LocalFinder {
         root: &RepoRoot,
         evidence: &EvidenceParts,
     ) -> Result<(Vec<String>, RepoProvenance), FinderError> {
-        let provenance = self.revision.resolve(root)?;
-        let canonical_root =
-            root.as_path()
-                .canonicalize()
-                .map_err(|_| FinderError::NotARepository {
-                    root: root.as_path().to_path_buf(),
-                })?;
-        let full = root.as_path().join(&evidence.path);
+        let (canonical_root, provenance) = resolve_repository(root, self.revision.as_ref())?;
+        let canonical_root = canonical_root.as_path();
+        let full = canonical_root.join(&evidence.path);
         let file_type = std::fs::symlink_metadata(&full)
             .map_err(|_| FinderError::UnknownEvidence {
                 detail: "file cannot be read".to_string(),
@@ -692,12 +722,12 @@ impl LocalFinder {
             .map_err(|_| FinderError::UnknownEvidence {
                 detail: "file cannot be resolved".to_string(),
             })?;
-        if !canonical.starts_with(&canonical_root) {
+        if !canonical.starts_with(canonical_root) {
             return Err(FinderError::ScopeEscape {
                 detail: "path escapes repository scope".to_string(),
             });
         }
-        let file = secure_read::open_beneath(&canonical_root, std::path::Path::new(&evidence.path))
+        let file = secure_read::open_beneath(canonical_root, std::path::Path::new(&evidence.path))
             .map_err(|_| FinderError::UnknownEvidence {
                 detail: "file cannot be read".to_string(),
             })?;
@@ -733,15 +763,20 @@ fn bound_detail(detail: &str) -> String {
     detail.chars().take(repo_finder::MAX_DETAIL_CHARS).collect()
 }
 
-fn parse_offset(token: Option<&ContinuationToken>) -> Result<usize, FinderError> {
-    match token {
-        None => Ok(0),
-        Some(token) => token
-            .as_str()
-            .strip_prefix("off:")
-            .and_then(|digits| digits.parse::<usize>().ok())
-            .ok_or_else(|| FinderError::InvalidContinuation {
-                reason: "continuation must be `off:<n>`".to_string(),
-            }),
-    }
+fn parse_offset(
+    token: &ContinuationToken,
+    fingerprint: Option<&str>,
+    total_hits: usize,
+) -> Result<usize, FinderError> {
+    token
+        .as_str()
+        .strip_prefix("page:")
+        .and_then(|parts| parts.split_once(':'))
+        .filter(|(found, _)| Some(*found) == fingerprint)
+        .and_then(|(_, digits)| digits.parse::<usize>().ok())
+        .filter(|offset| *offset > 0 && *offset < total_hits)
+        .ok_or_else(|| FinderError::InvalidContinuation {
+            reason: "search results changed or continuation is invalid; restart the search"
+                .to_owned(),
+        })
 }

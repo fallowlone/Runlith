@@ -3,8 +3,7 @@
 //! one. A file that fails validation is moved aside, never overwritten, and the
 //! stock layout takes its place.
 
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use serde::Serialize;
@@ -29,21 +28,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("path has no parent"))?;
     std::fs::create_dir_all(dir)?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| io::Error::other("path has no file name"))?;
-    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temp)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temp, path)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|failure| failure.error)?;
     std::fs::File::open(dir)?.sync_all()
 }
 
@@ -53,17 +41,31 @@ pub fn load(dir: &Path, now_ms: u64) -> io::Result<DashboardDto> {
         layout: DashboardLayout::stock(),
         recovered_copy,
     };
-    let size = match std::fs::metadata(&path) {
-        Ok(metadata) => metadata.len(),
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(stock(None)),
         Err(error) => return Err(error),
     };
-    let parsed = if size > MAX_FILE_BYTES {
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dashboard path is not a file",
+        ));
+    }
+    let parsed = if metadata.len() > MAX_FILE_BYTES {
         None
     } else {
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| widget_spec::parse_layout(&text).ok())
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)?
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if u64::try_from(bytes.len()).map_or(true, |size| size > MAX_FILE_BYTES) {
+            None
+        } else {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| widget_spec::parse_layout(text).ok())
+        }
     };
     if let Some(layout) = parsed {
         return Ok(DashboardDto {
@@ -154,17 +156,31 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_leaves_the_old_file_in_place() {
+    fn a_read_error_does_not_move_the_destination_aside() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let layout = with_metric();
-        save(dir.path(), &layout).expect("save");
-        // A directory where the temp file belongs makes the write fail.
-        let temp = dir
-            .path()
-            .join(format!(".{FILE_NAME}.{}.tmp", std::process::id()));
-        std::fs::create_dir(&temp).expect("block temp");
+        let path = dir.path().join(FILE_NAME);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), b"original").unwrap();
+
+        assert!(load(dir.path(), 1).is_err());
+        assert_eq!(std::fs::read(path.join("keep")).unwrap(), b"original");
+        assert!(!dir.path().join("dashboard.corrupt-1.json").exists());
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_the_destination_and_removes_the_temporary_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(FILE_NAME);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), b"original").unwrap();
+
         assert!(save(dir.path(), &DashboardLayout::stock()).is_err());
-        assert_eq!(load(dir.path(), 1).expect("load").layout, layout);
+        assert_eq!(std::fs::read(path.join("keep")).unwrap(), b"original");
+        let entries = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [FILE_NAME]);
     }
 
     #[test]

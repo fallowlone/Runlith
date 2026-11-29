@@ -48,6 +48,12 @@ fn user_presence_blocks_scheduled_runs_without_consuming_budget() {
     assert!(service.tick_blocked(2_000, " ").is_err());
     assert_eq!(service.get(&definition.id).unwrap(), before);
     assert!(service.list_runs(&definition.id).unwrap().is_empty());
+    assert!(matches!(
+        service.tick_blocked(i64::MAX as u64, "user_presence_required"),
+        Err(BackgroundError::InvalidInput(_))
+    ));
+    assert_eq!(service.get(&definition.id).unwrap(), before);
+    assert!(service.list_runs(&definition.id).unwrap().is_empty());
     let runs = service
         .tick_blocked(2_000, "user_presence_required")
         .unwrap();
@@ -109,11 +115,20 @@ fn reconcile_interrupts_running_runs_and_draining_blocks_tick() {
     {
         use background::port::RoutineStorePort;
         svc.store_mut().start_run(&crashed).unwrap();
+        let future = background::model::RoutineRun::start(
+            background::mint::mint_run_id(1_600, 43),
+            def.id.clone(),
+            2_500,
+        )
+        .unwrap();
+        svc.store_mut().start_run(&future).unwrap();
     }
     assert_eq!(crashed.status, RunStatus::Running);
     let interrupted = svc.reconcile(2_000).unwrap();
-    assert_eq!(interrupted.len(), 1);
-    assert_eq!(interrupted[0].status, RunStatus::Interrupted);
+    assert_eq!(interrupted.len(), 2);
+    assert!(interrupted.iter().all(|run| {
+        run.status == RunStatus::Interrupted && run.finished_at == Some(2_000.max(run.started_at))
+    }));
     svc.begin_drain();
     assert!(matches!(
         svc.tick(9_999, "evidence:tick"),

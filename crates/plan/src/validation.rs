@@ -234,6 +234,14 @@ pub fn validate_proposal(
             detail: reason.to_string(),
         });
     }
+    let mut updated = BTreeSet::new();
+    for update in &changeset.node_updates {
+        if !updated.insert(update.target.as_str()) {
+            return ValidationOutcome::Refused(ValidationRefusal::Malformed {
+                detail: format!("duplicate node update {}", update.target.as_str()),
+            });
+        }
+    }
     if !verify_proposal_hash(changeset) {
         return ValidationOutcome::Refused(ValidationRefusal::Malformed {
             detail: "proposal_hash does not match canonical PlanChangeSet bytes".to_owned(),

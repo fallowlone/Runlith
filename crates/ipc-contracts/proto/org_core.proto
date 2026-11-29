@@ -26,6 +26,11 @@ message OrgCreateRequest {
 
 message OrgIdRequest { string org_id = 1; }
 
+message OrgArchiveRequest {
+  string actor_membership_id = 1;
+  string org_id = 2;
+}
+
 message OrgCreateTeamRequest {
   string actor_membership_id = 1;
   string org_id = 2;
@@ -118,6 +123,7 @@ message OrgCoreRequest {
     OrgCheckQuotaRequest check_quota = 15;
     OrgIdRequest sync_head = 16;
     OrgAcceptEnvelopeRequest accept_envelope = 17;
+    OrgArchiveRequest archive_org = 18;
   }
 }
 

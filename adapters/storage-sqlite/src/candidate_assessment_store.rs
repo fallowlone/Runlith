@@ -172,7 +172,8 @@ impl crate::SqliteStore {
         now_ms: u64,
     ) -> StorageResult<()> {
         let changed = self.connection().execute(
-            "UPDATE candidate_input_operations SET status = ?1, detail_code = ?2, updated_at_ms = ?3,
+            "UPDATE candidate_input_operations SET status = ?1, detail_code = ?2,
+                    updated_at_ms = MAX(updated_at_ms, ?3),
                     status_history = substr(status_history || char(10) || ?7, -8191)
              WHERE execution_id = ?4 AND attempt_id = ?5 AND status = ?6 AND invalidated_at_ms IS NULL",
             params![status, detail_code, now_ms.min(i64::MAX as u64) as i64, execution_id, attempt_id, expected, format!("{status}:{detail_code:?}:{}", now_ms)],
@@ -221,7 +222,7 @@ impl crate::SqliteStore {
             "UPDATE candidate_input_operations SET
                     status = CASE WHEN status IN ('RESULT_ADMITTED','COMPLETE') THEN status ELSE ?1 END,
                     detail_code = CASE WHEN status IN ('RESULT_ADMITTED','COMPLETE') THEN detail_code ELSE ?2 END,
-                    updated_at_ms = ?3,
+                    updated_at_ms = MAX(updated_at_ms, ?3),
                     status_history = substr(status_history || char(10) || ?6, -8191)
              WHERE execution_id = ?4 AND attempt_id = ?5",
             params![status, detail_code, now_ms, execution_id, attempt_id, format!("{status}:{detail_code}:{now_ms}")],
@@ -260,8 +261,8 @@ impl crate::SqliteStore {
             "UPDATE candidate_input_operations SET
                     status = CASE WHEN status IN ('RESULT_ADMITTED','COMPLETE') THEN status ELSE ?1 END,
                     detail_code = CASE WHEN status IN ('RESULT_ADMITTED','COMPLETE') THEN detail_code ELSE ?2 END,
-                    updated_at_ms = ?3,
-                    invalidated_at_ms = COALESCE(invalidated_at_ms, ?3),
+                    updated_at_ms = MAX(updated_at_ms, ?3),
+                    invalidated_at_ms = COALESCE(invalidated_at_ms, MAX(updated_at_ms, ?3)),
                     invalidation_code = COALESCE(invalidation_code, ?7),
                     status_history = substr(status_history || char(10) || ?6, -8191)
              WHERE execution_id = ?4 AND attempt_id = ?5",
@@ -547,89 +548,75 @@ impl crate::SqliteStore {
                     .to_owned(),
             ));
         }
-        // Check if the operation is invalidated before attempting to append checkpoint
-        if let Some((_, code)) = self.candidate_operation_invalidation(execution_id, attempt_id)? {
-            return Err(StorageError::ConstraintViolation(format!(
-                "candidate evidence invalidated: {code}"
-            )));
-        }
-        self.connection_mut().execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| {
-            let mut assessment = self
-                .get_candidate_integrity_assessment(execution_id, attempt_id)?
-                .ok_or_else(|| StorageError::Corrupt("candidate assessment is missing".into()))?;
-            let duplicate_phase = assessment
-                .checkpoints
-                .iter()
-                .find(|item| item.phase == checkpoint.phase);
-            if checkpoint.phase == CandidateCheckpointPhase::Completion {
-                if let Some(previous) = duplicate_phase {
-                    if assessment.outcome == CandidateIntegrityOutcome::Intact
-                        && previous.matched
-                        && previous.git_metadata_fingerprint == checkpoint.git_metadata_fingerprint
-                        && previous.live_worktree_manifest_sha256
-                            == checkpoint.live_worktree_manifest_sha256
-                    {
-                        return Ok(());
-                    }
-                    return Err(StorageError::ConstraintViolation(
-                        "repeated candidate completion does not match the durable subject".into(),
-                    ));
+        let tx = self
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut assessment = get_candidate_integrity_assessment_on(&tx, execution_id, attempt_id)?
+            .ok_or_else(|| StorageError::Corrupt("candidate assessment is missing".into()))?;
+        let duplicate_phase = assessment
+            .checkpoints
+            .iter()
+            .find(|item| item.phase == checkpoint.phase);
+        if checkpoint.phase == CandidateCheckpointPhase::Completion {
+            if let Some(previous) = duplicate_phase {
+                if assessment.outcome == CandidateIntegrityOutcome::Intact
+                    && previous.matched
+                    && previous.git_metadata_fingerprint == checkpoint.git_metadata_fingerprint
+                    && previous.live_worktree_manifest_sha256
+                        == checkpoint.live_worktree_manifest_sha256
+                {
+                    return Ok(());
                 }
+                return Err(StorageError::ConstraintViolation(
+                    "repeated candidate completion does not match the durable subject".into(),
+                ));
             }
-            let invalid_phase_order = match checkpoint.phase {
-                CandidateCheckpointPhase::Completion => [
-                    CandidateCheckpointPhase::Selection,
-                    CandidateCheckpointPhase::BeforeEvaluation,
-                    CandidateCheckpointPhase::AfterEvaluation,
-                    CandidateCheckpointPhase::ResultAdmission,
-                ]
-                .iter()
-                .any(|phase| {
-                    !assessment
-                        .checkpoints
-                        .iter()
-                        .any(|item| item.phase == *phase && item.matched)
-                }),
-                CandidateCheckpointPhase::RestartReuse => !assessment
+        }
+        let invalid_phase_order = match checkpoint.phase {
+            CandidateCheckpointPhase::Completion => [
+                CandidateCheckpointPhase::Selection,
+                CandidateCheckpointPhase::BeforeEvaluation,
+                CandidateCheckpointPhase::AfterEvaluation,
+                CandidateCheckpointPhase::ResultAdmission,
+            ]
+            .iter()
+            .any(|phase| {
+                !assessment
                     .checkpoints
                     .iter()
-                    .any(|item| item.phase == CandidateCheckpointPhase::Completion && item.matched),
-                _ => true,
-            };
-            if assessment.outcome != CandidateIntegrityOutcome::Intact || invalid_phase_order {
-                return Err(StorageError::ConstraintViolation(
-                    "candidate assessment phase transition is invalid".to_owned(),
-                ));
-            }
-            assessment.checkpoints.push(checkpoint.clone());
-            assessment
-                .validate()
-                .map_err(|error| StorageError::ConstraintViolation(error.to_string()))?;
-            let encoded = encode_checkpoints(&assessment.checkpoints);
-            let changed = self.connection().execute(
-                "UPDATE candidate_input_assessments SET checkpoints = ?1
-                 WHERE execution_id = ?2 AND attempt_id = ?3 AND effect_id = (
-                     SELECT effect_id FROM candidate_input_assessments
-                     WHERE execution_id = ?2 AND attempt_id = ?3
-                     ORDER BY completed_at_ms DESC, assessment_id DESC LIMIT 1
-                 )",
-                params![encoded, execution_id, attempt_id],
-            )?;
-            if changed != 1 {
-                return Err(StorageError::Corrupt(
-                    "candidate assessment disappeared during checkpoint append".to_owned(),
-                ));
-            }
-            Ok(())
-        })();
-        match result {
-            Ok(()) => self.connection_mut().execute_batch("COMMIT")?,
-            Err(error) => {
-                let _ = self.connection_mut().execute_batch("ROLLBACK");
-                return Err(error);
-            }
+                    .any(|item| item.phase == *phase && item.matched)
+            }),
+            CandidateCheckpointPhase::RestartReuse => !assessment
+                .checkpoints
+                .iter()
+                .any(|item| item.phase == CandidateCheckpointPhase::Completion && item.matched),
+            _ => true,
+        };
+        if assessment.outcome != CandidateIntegrityOutcome::Intact || invalid_phase_order {
+            return Err(StorageError::ConstraintViolation(
+                "candidate assessment phase transition is invalid".to_owned(),
+            ));
         }
+        assessment.checkpoints.push(checkpoint.clone());
+        assessment
+            .validate()
+            .map_err(|error| StorageError::ConstraintViolation(error.to_string()))?;
+        let encoded = encode_checkpoints(&assessment.checkpoints);
+        let changed = tx.execute(
+            "UPDATE candidate_input_assessments SET checkpoints = ?1
+             WHERE execution_id = ?2 AND attempt_id = ?3 AND effect_id = (
+                 SELECT effect_id FROM candidate_input_assessments
+                 WHERE execution_id = ?2 AND attempt_id = ?3
+                 ORDER BY completed_at_ms DESC, assessment_id DESC LIMIT 1
+             )",
+            params![encoded, execution_id, attempt_id],
+        )?;
+        if changed != 1 {
+            return Err(StorageError::Corrupt(
+                "candidate assessment disappeared during checkpoint append".to_owned(),
+            ));
+        }
+        tx.commit()?;
         Ok(())
     }
 }

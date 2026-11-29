@@ -50,7 +50,25 @@ const MIGRATIONS: &[(u32, &[&str])] = &[
     (35, &[MIGRATION_0035]),
     (36, &[MIGRATION_0036]),
     (37, &[MIGRATION_0037]),
+    (38, &[MIGRATION_0038]),
+    (39, &[MIGRATION_0039]),
+    (40, &[MIGRATION_0040]),
 ];
+
+// The reference table must reach `SUPPORTED_SCHEMA_VERSION` without gaps.
+// Otherwise the reference schema for a healthy database at a version above
+// the last entry lacks later columns, and `verify_schema_matches_version`
+// refuses the database as drifted. Bumping the supported version without
+// registering the migration here fails the build instead of locking out
+// every existing database.
+const _: () = {
+    assert!(MIGRATIONS.len() == SUPPORTED_SCHEMA_VERSION as usize);
+    let mut index = 0;
+    while index < MIGRATIONS.len() {
+        assert!(MIGRATIONS[index].0 as usize == index + 1);
+        index += 1;
+    }
+};
 
 fn objects(connection: &Connection) -> StorageResult<BTreeSet<String>> {
     let mut statement = connection.prepare(
@@ -152,7 +170,7 @@ fn backup_error(error: impl std::fmt::Display) -> StorageError {
 }
 
 /// Copies the database to `<file>.pre-migrate-v<version>-<millis>` (0600)
-/// and prunes to the newest [`KEEP_BACKUPS`]. No-op for in-memory databases.
+/// and keeps it plus up to two earlier backups. No-op for in-memory databases.
 pub(super) fn backup_before_migrate(connection: &Connection, version: u32) -> StorageResult<()> {
     let Some(db) = main_db_file(connection)? else {
         return Ok(());
@@ -174,7 +192,7 @@ pub(super) fn backup_before_migrate(connection: &Connection, version: u32) -> St
         let _ = std::fs::remove_file(&target);
         return Err(backup_error(error));
     }
-    prune_backups(&db, name);
+    prune_backups(&target, name);
     Ok(())
 }
 
@@ -186,8 +204,10 @@ fn create_private_empty(path: &Path) -> std::io::Result<()> {
     options.open(path).map(|_| ())
 }
 
-fn prune_backups(db: &Path, name: &str) {
-    let Some(dir) = db.parent() else { return };
+fn prune_backups(new_backup: &Path, name: &str) {
+    let Some(dir) = new_backup.parent() else {
+        return;
+    };
     let prefix = format!("{name}.pre-migrate-");
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -197,6 +217,10 @@ fn prune_backups(db: &Path, name: &str) {
     let mut backups: Vec<(String, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
+            let path = e.path();
+            if path == new_backup {
+                return None;
+            }
             let file = e.file_name().to_string_lossy().into_owned();
             let mut suffix = file.strip_prefix(&prefix)?.split('-');
             suffix.next()?.strip_prefix('v')?.parse::<u32>().ok()?;
@@ -212,11 +236,11 @@ fn prune_backups(db: &Path, name: &str) {
             if !e.file_type().ok()?.is_file() {
                 return None;
             }
-            Some((stamp, e.path()))
+            Some((stamp, path))
         })
         .collect();
     backups.sort();
-    let excess = backups.len().saturating_sub(KEEP_BACKUPS);
+    let excess = backups.len().saturating_sub(KEEP_BACKUPS - 1);
     for (_, path) in backups.into_iter().take(excess) {
         let _ = std::fs::remove_file(path);
     }

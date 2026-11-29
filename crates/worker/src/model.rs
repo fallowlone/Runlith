@@ -332,8 +332,10 @@ impl WorkerJob {
     }
 
     pub fn complete(&mut self, evidence: &str, now: u64) -> Result<(), WorkerError> {
-        self.evidence_ref = Some(bounded(evidence, "evidence_ref", MAX_TEXT_CHARS)?);
-        self.finish(JobStatus::Completed, now)
+        let evidence_ref = bounded(evidence, "evidence_ref", MAX_TEXT_CHARS)?;
+        self.finish(JobStatus::Completed, now)?;
+        self.evidence_ref = Some(evidence_ref);
+        Ok(())
     }
 
     pub fn fail(&mut self, now: u64) -> Result<(), WorkerError> {

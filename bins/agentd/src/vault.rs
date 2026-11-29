@@ -92,11 +92,9 @@ pub struct VaultService {
     idle: Duration,
     idle_deadline: Option<Instant>,
     rate_clock: Option<(Instant, u64)>,
-    /// `created_at` of the provider credential last released to a launch.
-    released: Option<u64>,
-    /// `created_at` of a provider credential the provider refused; it stays
-    /// refused until a new credential is stored (or the daemon restarts).
-    rejected: Option<u64>,
+    credential_generation: u64,
+    /// The current credential remains refused until it is replaced.
+    rejected: bool,
 }
 
 impl std::fmt::Debug for VaultService {
@@ -118,8 +116,8 @@ impl VaultService {
             idle: minutes(DEFAULT_IDLE_MINUTES),
             idle_deadline: None,
             rate_clock: None,
-            released: None,
-            rejected: None,
+            credential_generation: 0,
+            rejected: false,
         }
     }
 
@@ -185,7 +183,7 @@ impl VaultService {
             .iter()
             .find(|entry| entry.name == PROVIDER_CREDENTIAL_ENTRY)
             .ok_or(CredentialRefusal::Missing)?;
-        if self.rejected == Some(credential.created_at) {
+        if self.rejected {
             return Err(CredentialRefusal::Rejected);
         }
         // Same day count as `agentctl vault status`: expired from day 365.
@@ -201,8 +199,11 @@ impl VaultService {
     pub fn release_provider_credential(
         &mut self,
         now: Instant,
-    ) -> Result<Vec<u8>, SecretBackendError> {
+    ) -> Result<(Vec<u8>, u64), SecretBackendError> {
         self.expire_if_idle(now);
+        if self.rejected {
+            return Err(SecretBackendError::Rejected);
+        }
         let credential =
             SecretRef::new(PROVIDER_CREDENTIAL_ENTRY).map_err(|_| SecretBackendError::Failure)?;
         let vault = self
@@ -210,22 +211,14 @@ impl VaultService {
             .map_err(|_| SecretBackendError::Unavailable)?
             .ok_or(SecretBackendError::NotFound)?;
         let value = vault.load(&credential)?;
-        self.released = vault.entries().ok().and_then(|entries| {
-            entries
-                .into_iter()
-                .find(|entry| entry.name == PROVIDER_CREDENTIAL_ENTRY)
-                .map(|entry| entry.created_at)
-        });
         self.idle_deadline = Some(now + self.idle);
-        Ok(value)
+        Ok((value, self.credential_generation))
     }
 
-    /// The provider refused the credential last released (ADR-0039
-    /// decision 7): later launches refuse until a new one is stored. Never
-    /// retried automatically.
-    pub fn mark_provider_credential_rejected(&mut self) {
-        if let Some(created_at) = self.released {
-            self.rejected = Some(created_at);
+    /// A refusal can only disable the credential used by that launch.
+    pub fn mark_provider_credential_rejected(&mut self, generation: u64) {
+        if generation == self.credential_generation {
+            self.rejected = true;
         }
     }
 
@@ -249,8 +242,7 @@ impl VaultService {
             .map_err(wire)?
             .into_iter()
             .map(|entry| VaultEntryDto {
-                rejected: entry.name == PROVIDER_CREDENTIAL_ENTRY
-                    && self.rejected == Some(entry.created_at),
+                rejected: entry.name == PROVIDER_CREDENTIAL_ENTRY && self.rejected,
                 name: entry.name,
                 created_at_s: entry.created_at,
             })
@@ -273,8 +265,16 @@ impl VaultService {
         let idle = idle_from(request.idle_minutes)?;
         let password = password(request.password)?;
         let backoff = backoff::Guard::open(&self.path)?;
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(_) => return Err(wire(VaultError::AlreadyExists)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(wire(VaultError::Io)),
+        }
+        let previous = backoff.load()?;
+        if previous.failures != 0 || previous.retry_at_ms != 0 {
+            backoff.save(backoff::State::default())?;
+        }
         let (vault, phrase) = create_backend(&self.path, &password).map_err(wire)?;
-        backoff.save(backoff::State::default())?;
         self.vault = Some(vault);
         self.idle = idle;
         self.idle_deadline = Some(now + idle);
@@ -311,12 +311,17 @@ impl VaultService {
         if !self.backend()?.is_some_and(VaultBackend::is_unlocked) {
             return Err(wire(VaultError::Locked));
         }
+        let generation = self
+            .credential_generation
+            .checked_add(1)
+            .ok_or_else(|| backend_wire(SecretBackendError::Failure))?;
         self.checked(now, |vault| vault.unlock(&password))?;
         self.backend()?
             .ok_or_else(|| wire(VaultError::NotFound))?
             .store(&name, &value)
             .map_err(backend_wire)?;
-        self.rejected = None;
+        self.credential_generation = generation;
+        self.rejected = false;
         self.status_after_unlock(now)
     }
 
@@ -372,14 +377,25 @@ impl VaultService {
             u64::try_from(now.saturating_duration_since(anchor).as_millis()).unwrap_or(u64::MAX),
         );
         let guard = backoff::Guard::open(&self.path)?;
-        let previous = guard.load()?;
+        let mut previous = guard.load()?;
         if previous.retry_at_ms > now_ms {
+            let latest_retry = now_ms.saturating_add(MAX_BACKOFF.as_millis() as u64);
+            if previous.retry_at_ms > latest_retry {
+                previous.retry_at_ms = latest_retry;
+                guard.save(previous)?;
+            }
             return Err(backoff::limited(previous.retry_at_ms - now_ms));
         }
         let vault = self.backend()?.ok_or_else(|| wire(VaultError::NotFound))?;
         match check(vault) {
             Ok(value) => {
-                guard.save(backoff::State::default())?;
+                if (previous.failures != 0 || previous.retry_at_ms != 0)
+                    && guard.save(backoff::State::default()).is_err()
+                {
+                    eprintln!(
+                        "agentd: vault authentication succeeded; failed to reset stored backoff"
+                    );
+                }
                 Ok(value)
             }
             Err(VaultError::UnlockFailed) => {
@@ -408,9 +424,15 @@ impl VaultService {
     }
 
     fn phrase_response(&mut self, phrase: &RecoveryPhrase, now: Instant) -> Outcome {
+        let status = self
+            .status(now)
+            .map_err(|_| {
+                eprintln!("agentd: vault updated; current vault status is unavailable");
+            })
+            .ok();
         Ok(Response::Phrase(VaultPhraseResponse {
             recovery_phrase: phrase.expose().as_bytes().to_vec(),
-            status: Some(self.status(now)?),
+            status,
         }))
     }
 
@@ -509,9 +531,12 @@ impl SecretMetadataStore for LaunchSecretMetadata {
 
 /// Read-only view of the daemon vault for the Secrets Broker. Only the
 /// provider credential can be loaded; writes go through `vault_core`.
-pub struct VaultCredentialBackend(pub VaultHandle);
+pub(crate) struct VaultCredentialBackend<'a> {
+    pub(crate) handle: &'a VaultHandle,
+    pub(crate) generation: &'a Mutex<Option<u64>>,
+}
 
-impl SecretBackend for VaultCredentialBackend {
+impl SecretBackend for VaultCredentialBackend<'_> {
     fn store(&self, _secret: &SecretRef, _value: &[u8]) -> Result<(), SecretBackendError> {
         Err(SecretBackendError::Rejected)
     }
@@ -520,7 +545,13 @@ impl SecretBackend for VaultCredentialBackend {
         if secret.as_str() != PROVIDER_CREDENTIAL_ENTRY {
             return Err(SecretBackendError::NotFound);
         }
-        service(&self.0).release_provider_credential(Instant::now())
+        let (value, generation) =
+            service(self.handle).release_provider_credential(Instant::now())?;
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(generation);
+        Ok(value)
     }
 
     fn delete(&self, _secret: &SecretRef) -> Result<(), SecretBackendError> {
@@ -545,10 +576,8 @@ impl SecretDelivery for ProviderCredentialDelivery {
 }
 
 /// Records a provider refusal of the released credential, if a vault exists.
-pub fn mark_provider_credential_rejected(handle: Option<&VaultHandle>) {
-    if let Some(handle) = handle {
-        service(handle).mark_provider_credential_rejected();
-    }
+pub(crate) fn mark_provider_credential_rejected(handle: &VaultHandle, generation: u64) {
+    service(handle).mark_provider_credential_rejected(generation);
 }
 
 /// Preflight for a brokered launch against the daemon vault, if any.
@@ -670,6 +699,46 @@ mod tests {
 
     const PASSWORD: &str = "correct-horse-battery";
     const TOKEN: &[u8] = b"sk-ant-oat01-TOKEN-MARKER-5c1e";
+
+    #[test]
+    fn rotation_keeps_the_phrase_when_resetting_backoff_fails() {
+        let now = Instant::now();
+        let (dir, mut service) = stored_service(now);
+        let state_path = dir.path().join(format!("{VAULT_FILE_NAME}.unlock-state"));
+        let backup = dir.path().join("fixture-backoff");
+        backoff::Guard::open(&service.path)
+            .unwrap()
+            .save(backoff::State {
+                failures: 1,
+                retry_at_ms: 0,
+            })
+            .unwrap();
+
+        let password = Password::new(PASSWORD.to_owned()).unwrap();
+        let phrase = service
+            .checked(now, |vault| {
+                let phrase = vault.rotate(&password, secrets_vault::DEFAULT_PHRASE_WORDS)?;
+                std::fs::rename(&state_path, &backup).unwrap();
+                std::fs::create_dir(&state_path).unwrap();
+                Ok(phrase)
+            })
+            .unwrap();
+        let Response::Phrase(response) = service.phrase_response(&phrase, now).unwrap() else {
+            panic!("missing rotation response");
+        };
+        assert_eq!(response.recovery_phrase, phrase.expose().as_bytes());
+        assert_eq!(response.status.unwrap().state(), VaultState::VaultUnlocked);
+        std::fs::remove_dir(&state_path).unwrap();
+        std::fs::rename(&backup, &state_path).unwrap();
+        assert_eq!(
+            backoff::Guard::open(&service.path)
+                .unwrap()
+                .load()
+                .unwrap()
+                .failures,
+            1
+        );
+    }
 
     fn service() -> (tempfile::TempDir, VaultService) {
         let mut builder = tempfile::Builder::new();
@@ -968,6 +1037,32 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_rollback_caps_the_stored_deadline_without_extending_it_on_retry() {
+        let start = Instant::now();
+        let (_dir, mut service) = locked_service(start);
+        let epoch = 1_000_000;
+        service.rate_clock = Some((start, epoch));
+        let guard = backoff::Guard::open(&service.path).unwrap();
+        guard
+            .save(backoff::State {
+                failures: 40,
+                retry_at_ms: epoch + 3_600_000,
+            })
+            .unwrap();
+        drop(guard);
+
+        let limited = error_of(send(&mut service, unlock(PASSWORD, 0), start));
+        assert_eq!(limited.retry_after_ms, Some(MAX_BACKOFF.as_millis() as u64));
+        let pending = start + MAX_BACKOFF - Duration::from_secs(1);
+        let limited = error_of(send(&mut service, unlock(PASSWORD, 0), pending));
+        assert_eq!(limited.retry_after_ms, Some(1_000));
+        assert_eq!(
+            state_of(send(&mut service, unlock(PASSWORD, 0), start + MAX_BACKOFF)).state(),
+            VaultState::VaultUnlocked
+        );
+    }
+
+    #[test]
     fn idle_deadline_locks_the_vault() {
         let start = Instant::now();
         let (_dir, mut service) = locked_service(start);
@@ -1155,7 +1250,7 @@ mod tests {
         let (_dir, mut service) = stored_service(start);
         let later = start + minutes(20);
 
-        let value = service.release_provider_credential(later).unwrap();
+        let (value, _) = service.release_provider_credential(later).unwrap();
 
         assert_eq!(value, TOKEN);
         service.expire_if_idle(start + minutes(DEFAULT_IDLE_MINUTES));
@@ -1189,11 +1284,17 @@ mod tests {
     fn credential_backend_is_read_only_and_serves_one_name() {
         let now = Instant::now();
         let (_dir, stored) = stored_service(now);
-        let backend = VaultCredentialBackend(Arc::new(Mutex::new(stored)));
+        let handle = Arc::new(Mutex::new(stored));
+        let generation = Mutex::new(None);
+        let backend = VaultCredentialBackend {
+            handle: &handle,
+            generation: &generation,
+        };
         let credential = SecretRef::new(PROVIDER_CREDENTIAL_ENTRY).unwrap();
         let other = SecretRef::new("provider.other.token").unwrap();
 
         assert_eq!(backend.load(&credential).unwrap(), TOKEN);
+        assert_eq!(*generation.lock().unwrap(), Some(1));
         assert_eq!(backend.load(&other), Err(SecretBackendError::NotFound));
         assert_eq!(
             backend.store(&credential, b"replacement"),
@@ -1210,14 +1311,15 @@ mod tests {
     fn rejected_credential_refuses_until_a_new_one_is_stored() {
         let now = Instant::now();
         let (_dir, mut service) = stored_service(now);
-        service.mark_provider_credential_rejected();
-        assert_eq!(service.check_provider_credential(now, unix_now_s()), Ok(()));
-
-        service.release_provider_credential(now).unwrap();
-        service.mark_provider_credential_rejected();
+        let (_, generation) = service.release_provider_credential(now).unwrap();
+        service.mark_provider_credential_rejected(generation);
         assert_eq!(
             service.check_provider_credential(now, unix_now_s()),
             Err(CredentialRefusal::Rejected)
+        );
+        assert_eq!(
+            service.release_provider_credential(now),
+            Err(SecretBackendError::Rejected)
         );
 
         let rotated = send(
@@ -1260,8 +1362,8 @@ mod tests {
             .expect("provider entry");
         assert!(!fresh_entry.rejected);
 
-        service.release_provider_credential(now).unwrap();
-        service.mark_provider_credential_rejected();
+        let (_, generation) = service.release_provider_credential(now).unwrap();
+        service.mark_provider_credential_rejected(generation);
 
         let marked = state_of(send(&mut service, status(), now));
         let marked_entry = marked
@@ -1276,8 +1378,8 @@ mod tests {
     fn status_clears_the_rejected_mark_after_a_new_credential_is_stored() {
         let now = Instant::now();
         let (_dir, mut service) = stored_service(now);
-        service.release_provider_credential(now).unwrap();
-        service.mark_provider_credential_rejected();
+        let (_, generation) = service.release_provider_credential(now).unwrap();
+        service.mark_provider_credential_rejected(generation);
 
         send(
             &mut service,
@@ -1285,16 +1387,21 @@ mod tests {
             now,
         );
 
-        let status = state_of(send(&mut service, status(), now));
-        assert!(!status.entries.iter().any(|entry| entry.rejected));
+        let (_, replacement_generation) = service.release_provider_credential(now).unwrap();
+        service.mark_provider_credential_rejected(generation);
+        let current = state_of(send(&mut service, status(), now));
+        assert!(!current.entries.iter().any(|entry| entry.rejected));
+        service.mark_provider_credential_rejected(replacement_generation);
+        let current = state_of(send(&mut service, status(), now));
+        assert!(current.entries.iter().any(|entry| entry.rejected));
     }
 
     #[test]
     fn status_keeps_the_rejected_mark_across_rotation() {
         let now = Instant::now();
         let (_dir, mut service) = stored_service(now);
-        service.release_provider_credential(now).unwrap();
-        service.mark_provider_credential_rejected();
+        let (_, generation) = service.release_provider_credential(now).unwrap();
+        service.mark_provider_credential_rejected(generation);
 
         let rotated = send(
             &mut service,

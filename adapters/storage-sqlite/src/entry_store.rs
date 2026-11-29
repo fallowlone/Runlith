@@ -211,6 +211,22 @@ impl crate::task_store::SqliteStore {
                 TaskState::Ready,
             )?);
         }
+        let waiting_on: Option<String> = transaction
+            .query_row(
+                "SELECT d.depends_on_id FROM task_dependencies d
+                 LEFT JOIN tasks prerequisite ON prerequisite.id = d.depends_on_id
+                 WHERE d.task_id = ?1 AND prerequisite.state IS NOT ?2
+                 ORDER BY d.depends_on_id LIMIT 1",
+                params![admission.task_id.as_str(), TaskState::Completed.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(dependency) = waiting_on {
+            return Err(StorageError::ConstraintViolation(format!(
+                "task {} has an incomplete dependency {dependency}",
+                admission.task_id
+            )));
+        }
         let started = transaction.execute(
             "UPDATE tasks SET state = ?1 WHERE id = ?2 AND state = ?3",
             params![

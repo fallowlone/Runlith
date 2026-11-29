@@ -314,14 +314,11 @@ impl ClaudeExecutor {
     /// Runs one bounded execution, returning the full adapter outcome
     /// (evidence + usage). The provider-neutral seam uses [`Self::execute`].
     pub fn execute_detailed(&self, work: &WorkItem) -> Result<ClaudeOutcome, ClaudeFailure> {
-        if let Some(tracker) = &self.tracker {
-            tracker.mark_live(&work.execution_id);
-        }
-        let result = self.run(work);
-        if let Some(tracker) = &self.tracker {
-            tracker.mark_finished(&work.execution_id);
-        }
-        result
+        let _registration = self
+            .tracker
+            .as_ref()
+            .map(|tracker| tracker.register(&work.execution_id));
+        self.run(work)
     }
 
     fn run(&self, work: &WorkItem) -> Result<ClaudeOutcome, ClaudeFailure> {
@@ -480,6 +477,10 @@ impl ClaudeExecutor {
                         "claude exited with code {other:?} (provider subtype {:?}): {}",
                         parsed.subtype,
                         truncate(&parsed.result_text, self.config.max_summary_chars())
+                    ),
+                    Err(ClaudeFailure::Failed { detail }) => format!(
+                        "claude exited with code {other:?}: {}",
+                        truncate(&detail, self.config.max_summary_chars())
                     ),
                     Err(_) => format!("claude exited with code {other:?}: {excerpt}"),
                 };
@@ -657,6 +658,17 @@ mod tests {
             }
             other => panic!("missing workdir must be Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn nonzero_exit_preserves_a_structured_failure_with_empty_stderr() {
+        let executor = bind_default("do work");
+        let result = br#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"fixture operation stopped","session_id":"s-1"}"#;
+        let error = executor.interpret_exit(Some(2), result, b"").unwrap_err();
+        assert!(matches!(error, ClaudeFailure::Failed { .. }));
+        let rendered = error.to_string();
+        assert!(rendered.contains("code Some(2)"), "{rendered}");
+        assert!(rendered.contains("fixture operation stopped"), "{rendered}");
     }
 
     #[test]

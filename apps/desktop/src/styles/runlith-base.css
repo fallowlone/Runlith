@@ -232,6 +232,8 @@ button.tr { width: 100%; text-align: left; }
 .tr-text { padding-block: var(--s-75); align-items: baseline; }
 .cols-tasks { grid-template-columns: 176px 96px minmax(0, 1fr) 144px 48px; }
 .cols-task-list { grid-template-columns: 176px 112px minmax(0, 1fr) minmax(0, 240px); }
+.task-dependencies { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.task-dependencies > .state { flex: none; }
 .cols-plan { grid-template-columns: 160px 96px minmax(0, 1fr) 200px; }
 /* Same two right columns in both cards, so their meters line up. */
 .cols-commits { grid-template-columns: 64px minmax(0, 1fr) 176px 104px; }

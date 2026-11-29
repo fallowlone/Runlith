@@ -159,7 +159,7 @@ pub(crate) fn decode(bytes: &[u8]) -> StorageResult<PlanChangeSet> {
             let mut decl = CriterionDecl::new(id, method);
             if has_statements {
                 if let Some(text) = input.option_string()? {
-                    decl = decl.with_statement(text).map_err(domain)?;
+                    decl = decl.with_stored_statement(text).map_err(domain)?;
                 }
             }
             criteria.push(decl);
@@ -499,6 +499,18 @@ mod tests {
             decoded.node_additions[1].criteria[0].statement.as_deref(),
             Some("n2 writes b.txt")
         );
+    }
+
+    #[test]
+    fn previously_stored_v2_preserves_direction_marks_and_proposal_hash() {
+        let mut original = sample([None, None]);
+        original.node_additions[0].criteria[0].statement = Some("check\u{200E} output".to_owned());
+        original.proposal_hash = plan_domain::compute_proposal_hash(&original);
+
+        let restored = decode(&encode(&original)).unwrap();
+
+        assert_eq!(restored.node_additions, original.node_additions);
+        assert_eq!(restored.proposal_hash, original.proposal_hash);
     }
 
     #[test]

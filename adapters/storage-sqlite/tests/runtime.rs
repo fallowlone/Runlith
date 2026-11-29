@@ -18,10 +18,10 @@ use agent_runtime::{
     ProviderRef,
 };
 use storage_sqlite::{
-    AttemptOutcome, EventId, EventType, JournalEvent, NewJournalEvent, SqliteStore, StorageError,
-    EVENT_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSION,
+    AttemptOutcome, EventId, EventType, InterruptedAttempt, JournalEvent, NewJournalEvent,
+    SqliteStore, StorageError, EVENT_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSION,
 };
-use task_domain::{Project, ProjectId, Task, TaskId};
+use task_domain::{Project, ProjectId, Task, TaskId, TaskState};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1579,4 +1579,198 @@ fn persisted_runtime_envelope_matches_event_schema() {
     ] {
         assert!(SCHEMA.contains(required), "schema must define {required}");
     }
+}
+
+// -- startup reconciliation of attempts a dead daemon left open --------------
+
+/// A RUNNING task whose execution holds one open attempt: the durable
+/// footprint of a daemon killed mid provider run.
+fn running_task_with_open_attempt(store: &mut SqliteStore, suffix: &str) -> Task {
+    let mut task = seed_task(store, "P-1", &format!("T-{suffix}"));
+    task.mark_ready().unwrap();
+    task.claim().unwrap();
+    task.start().unwrap();
+    store.save_task(&task).unwrap();
+    let mut execution = execution(&task, &format!("E-{suffix}"));
+    store
+        .create_execution_with_event(
+            &execution,
+            &base_event(
+                EventType::ExecutionCreated,
+                &task,
+                Some(ExecutionId::new(format!("E-{suffix}")).unwrap()),
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+    let attempt = open_attempt(&mut execution, &format!("A-{suffix}"), "executor-a");
+    store
+        .create_attempt_with_event(
+            &attempt,
+            &base_event(
+                EventType::AttemptCreated,
+                &task,
+                Some(ExecutionId::new(format!("E-{suffix}")).unwrap()),
+                Some(AttemptId::new(format!("A-{suffix}")).unwrap()),
+                None,
+            ),
+        )
+        .unwrap();
+    task
+}
+
+fn interrupted(task: &Task, suffix: &str) -> InterruptedAttempt {
+    InterruptedAttempt {
+        attempt_id: AttemptId::new(format!("A-{suffix}")).unwrap(),
+        outcome: DomainOutcome::Failed,
+        detail: "interrupted: daemon stopped".to_owned(),
+        event: base_event(
+            EventType::AttemptConcluded,
+            task,
+            Some(ExecutionId::new(format!("E-{suffix}")).unwrap()),
+            Some(AttemptId::new(format!("A-{suffix}")).unwrap()),
+            Some(AttemptOutcome::Failed),
+        ),
+    }
+}
+
+fn block_event(task: &Task) -> (Task, NewJournalEvent) {
+    let mut blocked = task.clone();
+    blocked.block("interrupted").unwrap();
+    let mut event = base_event(EventType::Blocked, task, None, None, None);
+    event.from_state = Some(TaskState::Running);
+    event.to_state = Some(TaskState::Blocked);
+    event.reason = Some("interrupted".to_owned());
+    (blocked, event)
+}
+
+#[test]
+fn interrupted_attempt_reconciliation_concludes_the_attempt_and_blocks_the_task_together() {
+    let db = TestDb::new("interrupted-commit");
+    let mut store = db.open();
+    let task = running_task_with_open_attempt(&mut store, "1");
+    assert_eq!(store.list_open_attempts().unwrap().len(), 1);
+    let before = journal_len(&store);
+    let (blocked, event) = block_event(&task);
+
+    let committed = store
+        .conclude_interrupted_attempts_and_block_task(
+            task.id(),
+            &blocked,
+            &event,
+            &[interrupted(&task, "1")],
+        )
+        .unwrap();
+
+    assert_eq!(committed.len(), 2);
+    assert_eq!(journal_len(&store), before + 2);
+    assert!(store.list_open_attempts().unwrap().is_empty());
+    let attempt = store
+        .get_attempt(&AttemptId::new("A-1").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.outcome(), Some(DomainOutcome::Failed));
+    assert_eq!(attempt.detail(), Some("interrupted: daemon stopped"));
+    assert_eq!(
+        store.get_task(task.id()).unwrap().unwrap().state(),
+        TaskState::Blocked
+    );
+}
+
+#[test]
+fn interrupted_attempt_reconciliation_rolls_back_when_the_task_left_running() {
+    let db = TestDb::new("interrupted-stale");
+    let mut store = db.open();
+    let task = running_task_with_open_attempt(&mut store, "1");
+    let (blocked, event) = block_event(&task);
+    // Another writer parked the task first.
+    store.save_task(&blocked).unwrap();
+    let before = journal_len(&store);
+
+    let result = store.conclude_interrupted_attempts_and_block_task(
+        task.id(),
+        &blocked,
+        &event,
+        &[interrupted(&task, "1")],
+    );
+
+    assert!(
+        matches!(result, Err(StorageError::Stale { .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        store.list_open_attempts().unwrap().len(),
+        1,
+        "attempt stays open"
+    );
+    assert_eq!(
+        journal_len(&store),
+        before,
+        "no event survives the rollback"
+    );
+}
+
+#[test]
+fn interrupted_attempt_reconciliation_refuses_an_attempt_of_another_task() {
+    let db = TestDb::new("interrupted-foreign");
+    let mut store = db.open();
+    let task = running_task_with_open_attempt(&mut store, "1");
+    let other = running_task_with_open_attempt(&mut store, "2");
+    let (blocked, event) = block_event(&task);
+    let before = journal_len(&store);
+
+    let result = store.conclude_interrupted_attempts_and_block_task(
+        task.id(),
+        &blocked,
+        &event,
+        &[interrupted(&other, "2")],
+    );
+
+    assert!(result.is_err(), "a foreign attempt must be refused");
+    assert_eq!(store.list_open_attempts().unwrap().len(), 2);
+    assert_eq!(journal_len(&store), before);
+    assert_eq!(
+        store.get_task(task.id()).unwrap().unwrap().state(),
+        TaskState::Running
+    );
+}
+
+#[test]
+fn interrupted_attempt_reconciliation_refuses_an_already_concluded_attempt() {
+    let db = TestDb::new("interrupted-concluded");
+    let mut store = db.open();
+    let task = running_task_with_open_attempt(&mut store, "1");
+    conclude(
+        &mut store,
+        &task,
+        "E-1",
+        "A-1",
+        DomainOutcome::Succeeded,
+        "done",
+    );
+    let (blocked, event) = block_event(&task);
+    let before = journal_len(&store);
+
+    let result = store.conclude_interrupted_attempts_and_block_task(
+        task.id(),
+        &blocked,
+        &event,
+        &[interrupted(&task, "1")],
+    );
+
+    assert!(result.is_err(), "history is immutable");
+    assert_eq!(journal_len(&store), before);
+    assert_eq!(
+        store
+            .get_attempt(&AttemptId::new("A-1").unwrap())
+            .unwrap()
+            .unwrap()
+            .outcome(),
+        Some(DomainOutcome::Succeeded)
+    );
+    assert_eq!(
+        store.get_task(task.id()).unwrap().unwrap().state(),
+        TaskState::Running
+    );
 }

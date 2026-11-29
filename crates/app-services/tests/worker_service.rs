@@ -23,6 +23,26 @@ fn enrolled(
 }
 
 #[test]
+fn enrollment_ids_are_distinct_after_service_restart_at_the_same_time() {
+    let (mut first, db) = fresh();
+    let (first_device, _) = enrolled(&mut first, 7);
+    drop(first);
+    let mut restarted = WorkerService::new(SqliteStore::open(&db).unwrap());
+    let (second_device, _) = enrolled(&mut restarted, 8);
+    assert_ne!(first_device.id, second_device.id);
+    assert_eq!(
+        restarted.get_device(&first_device.id).unwrap(),
+        first_device
+    );
+    assert_eq!(
+        restarted.get_device(&second_device.id).unwrap(),
+        second_device
+    );
+    drop(restarted);
+    std::fs::remove_file(db).unwrap();
+}
+
+#[test]
 fn full_signed_cycle_claim_and_complete() {
     let (mut svc, db) = fresh();
     let (device, secret) = enrolled(&mut svc, 7);

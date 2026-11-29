@@ -4252,7 +4252,7 @@ fn pending_and_abort_block_only_owner_while_independent_task_enters() {
     seed_head(&db, 2);
     let task_a = TaskId::new("node-1").unwrap();
     let task_b = TaskId::new("node-2").unwrap();
-    let decision = create_human_decision(
+    let mut request = human_decision_create(
         &db,
         task_a.as_str(),
         vec![
@@ -4261,6 +4261,9 @@ fn pending_and_abort_block_only_owner_while_independent_task_enters() {
             HumanContinuation::Abort,
         ],
     );
+    request.expires_at_ms = Some(FIXED_MILLIS + 1_000);
+    let mut human = HumanDecisionService::attach(db.store(), FixedClock(FIXED_MILLIS));
+    let decision = human.create(request).unwrap();
     let planning = db.service();
     let mut orchestration = db.orchestration();
 
@@ -4288,7 +4291,6 @@ fn pending_and_abort_block_only_owner_while_independent_task_enters() {
         TaskState::Running
     );
 
-    let mut human = HumanDecisionService::attach(db.store(), FixedClock(FIXED_MILLIS));
     human
         .decide(&decision.id, HumanContinuation::Abort, "operator:test")
         .unwrap();
@@ -4297,8 +4299,10 @@ fn pending_and_abort_block_only_owner_while_independent_task_enters() {
         .expect("consume bounded abort");
     drop(human);
 
+    let after_expiry = PlanningService::open(&db.path, FixedClock(FIXED_MILLIS + 1_001))
+        .expect("open planning service after expiry");
     let aborted = orchestration
-        .enter_from_current_plan(&planning, &task_a, ids("HDQ-A-ABORT"))
+        .enter_from_current_plan(&after_expiry, &task_a, ids("HDQ-A-ABORT"))
         .expect("abort is a bounded outcome");
     assert!(matches!(
         aborted,

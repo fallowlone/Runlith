@@ -5,11 +5,13 @@ import { inTauri } from "../lib/api";
 import type { Route } from "../lib/router";
 import { Icon, type IconName } from "./Icon";
 
+type Count = number | "loading" | "error";
+
 type Props = {
   route: Route;
   navigate: (route: Route) => void;
-  taskCount: number | null;
-  attentionCount: number | null;
+  taskCount: Count;
+  attentionCount: Count;
   connection: ConnectionDto | null;
   projects: ProjectDto[];
   projectId: string | null;
@@ -78,10 +80,10 @@ export function Sidebar({ route, navigate, taskCount, attentionCount, connection
       <div className="nav">
         <NavLink to={{ name: "overview" }} icon="house" label="Обзор" current={route.name === "overview"} navigate={navigate} />
         <NavLink to={{ name: "tasks" }} icon="listChecks" label="Задачи" current={inTasks} navigate={navigate}>
-          {taskCount !== null && <span className="count">{taskCount}</span>}
+          <NavCount count={taskCount} />
         </NavLink>
         <NavLink to={{ name: "attention" }} icon="bellSimple" label="Внимание" current={route.name === "attention"} navigate={navigate}>
-          {attentionCount ? <span className="badge">{attentionCount}</span> : null}
+          {attentionCount !== 0 && <NavCount count={attentionCount} badge />}
         </NavLink>
         <NavLink to={{ name: "map" }} icon="graph" label="Карта" current={route.name === "map"} navigate={navigate} />
       </div>
@@ -115,5 +117,17 @@ export function Sidebar({ route, navigate, taskCount, attentionCount, connection
         </a>
       </div>
     </nav>
+  );
+}
+
+function NavCount({ count, badge = false }: { count: Count; badge?: boolean }) {
+  if (typeof count === "number") return <span className={badge ? "badge" : "count"}>{count}</span>;
+  const loading = count === "loading";
+  const label = loading ? "Количество загружается" : "Количество недоступно";
+  return (
+    <span className="count" title={label}>
+      <span aria-hidden="true">{loading ? "…" : "—"}</span>
+      <span className="sr-only">{label}</span>
+    </span>
   );
 }

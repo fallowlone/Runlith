@@ -45,6 +45,131 @@ for (const theme of ["dark", "light"] as const) {
   }
 }
 
+test("agent draft survives hiding and reopening the panel", async ({ page }) => {
+  await setTheme(page, "dark");
+  await page.goto("/");
+  const draft = page.getByRole("textbox", { name: "Вопрос агенту" });
+  await draft.fill("Черновик вопроса");
+  await page.getByRole("button", { name: "Отправить" }).click();
+  await page.getByRole("button", { name: "Скрыть панель агента" }).click();
+  await expect(draft).toHaveCount(0);
+  await page.keyboard.press("Meta+Alt+b");
+  await expect(draft).toHaveValue("Черновик вопроса");
+});
+
+test("blocked ready tasks are not highlighted as next", async ({ page }) => {
+  await installTaskScenario(page);
+  await page.goto("/");
+  await page.getByRole("link", { name: /Задачи/ }).first().click();
+  await expect(page.getByRole("row", { name: /Готовая задача/ })).toHaveClass(/tr-next/);
+  const blocked = page.getByRole("row", { name: /TASK-2/ });
+  await expect(blocked).toBeVisible();
+  await expect(blocked).not.toHaveClass(/tr-next/);
+  const cell = blocked.getByRole("cell", { name: /ждёт зависимости/ });
+  const labelRight = await cell.getByText("ждёт зависимости").evaluate((label) => label.getBoundingClientRect().right);
+  const cellRight = await cell.evaluate((element) => element.getBoundingClientRect().right);
+  expect(labelRight).toBeLessThanOrEqual(cellRight);
+});
+
+test("task view shows loading and its own read error before claiming absence", async ({ page }) => {
+  await installTaskScenario(page);
+  await page.goto("/");
+  await openTaskDependency(page, "TASK-SLOW");
+  const main = page.getByRole("main");
+  await expect(main.locator('[aria-busy="true"]')).toBeVisible();
+  await expect(main.getByText("Задача не найдена", { exact: false })).toHaveCount(0);
+  await openTaskDependency(page, "TASK-FAILED");
+  await expect(main.getByRole("alert")).toContainText("Не удалось загрузить задачу");
+  await expect(main.getByText("Задача не найдена", { exact: false })).toHaveCount(0);
+});
+
+test("a dependent task opens by ID even when it belongs to another project", async ({ page }) => {
+  await installTaskScenario(page);
+  await page.goto("/");
+  await openTaskDependency(page, "TASK-OTHER");
+  await expect(page.getByRole("heading", { name: "Задача из другого проекта" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Проект" })).toHaveValue("current");
+});
+
+async function openTaskDependency(page: Page, id: string): Promise<void> {
+  await page.getByRole("navigation", { name: "Основная навигация" }).getByRole("link", { name: /Задачи/ }).click();
+  await page.getByRole("row", { name: /Готовая задача/ }).click();
+  await page.getByRole("link", { name: id, exact: true }).click();
+}
+
+test("overview and navigation distinguish loading, unavailable and known counts", async ({ page }) => {
+  await installTaskScenario(page);
+  await page.goto("/");
+  const summary = page.getByRole("region", { name: "Сводка" });
+  const states = page.getByRole("region", { name: "Состояния задач" });
+  const attention = page.getByRole("region", { name: "Требует внимания" });
+  const nav = page.getByRole("navigation", { name: "Основная навигация" });
+  const tasksLink = nav.getByRole("link", { name: /Задачи/ });
+  const attentionLink = nav.getByRole("link", { name: /Внимание/ });
+  await expect(summary.getByRole("img")).toHaveAttribute("aria-label", "0 из 2 задач закрыты");
+  await expect(attention.getByRole("status")).toHaveText("Загружаем запросы на решение.");
+  await expect(attentionLink).toHaveAccessibleName(/Количество загружается/);
+
+  const project = page.getByRole("combobox", { name: "Проект" });
+  await project.selectOption("slow");
+  await expect(summary.getByRole("status")).toHaveText("Загружаем задачи.");
+  await expect(states.getByRole("status")).toHaveText("Загружаем задачи.");
+  await expect(summary.getByRole("img")).toHaveCount(0);
+  await expect(tasksLink).toHaveAccessibleName(/Количество загружается/);
+
+  await project.selectOption("failed");
+  await page.evaluate(() => window.dispatchEvent(new Event("fixture:decisions-failed")));
+  await expect(summary.getByRole("status")).toHaveText("Количество задач недоступно.");
+  await expect(states.getByRole("status")).toHaveText("Количество задач недоступно.");
+  await expect(attention).toContainText("Очередь недоступна");
+  await expect(tasksLink).toHaveAccessibleName(/Количество недоступно/);
+  await expect(attentionLink).toHaveAccessibleName(/Количество недоступно/);
+});
+
+async function installTaskScenario(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const ready = { id: "TASK-1", objective: "Готовая задача", projectId: "current", state: "READY", dependsOn: [] };
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: {
+        metadata: { currentWindow: { label: "main" } },
+        invoke: async (command: string, args?: { projectId?: string; taskId?: string }) => {
+          switch (command) {
+            case "connection_status": return { state: "connected", protocol: 12, daemonBuild: "fixture", clientBuild: "fixture", detail: null };
+            case "list_projects": return ["current", "slow", "failed"].map((id) => ({ id, name: id }));
+            case "list_tasks":
+              if (args?.projectId === "slow") return new Promise(() => undefined);
+              if (args?.projectId === "failed") throw { kind: "internal", message: "Не удалось загрузить список задач" };
+              return [
+                ready,
+                { id: "TASK-2", objective: "Задача с зависимостью", projectId: "current", state: "READY", dependsOn: ["TASK-1", ...Array.from({ length: 12 }, (_, i) => `EXTERNAL-TASK-${i}`)] },
+              ];
+            case "get_task":
+              if (args?.taskId === "TASK-SLOW") return new Promise(() => undefined);
+              if (args?.taskId === "TASK-FAILED") throw { kind: "internal", message: "Не удалось загрузить задачу" };
+              if (args?.taskId === "TASK-OTHER") {
+                return { ...ready, id: "TASK-OTHER", projectId: "slow", objective: "Задача из другого проекта" };
+              }
+              return ready;
+            case "list_dependencies":
+              return args?.taskId === "TASK-1" ? ["TASK-OTHER", "TASK-SLOW", "TASK-FAILED"] : [];
+            case "dashboard_load": return {
+              layout: {
+                version: 1,
+                widgets: ["summary", "states", "attention"].map((block) => ({ id: block, block, kind: "block", span: 1 })),
+              },
+              recoveredCopy: null,
+            };
+            case "list_human_decisions": return new Promise((_, reject) => {
+              window.addEventListener("fixture:decisions-failed", () => reject({ kind: "internal", message: "Сбой чтения решений" }), { once: true });
+            });
+            default: return [];
+          }
+        },
+      },
+    });
+  });
+}
+
 test("states: daemon unavailable, empty project, loading", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await setTheme(page, "dark");
@@ -185,7 +310,9 @@ test("tasks: depends-on column shows real dependencies and flags open ones", asy
   // A row's name now also lists its dependencies, so a task id can match its dependents:
   // the task's own row always comes first in the id-ordered list.
   // TASK-0218 (DRAFT) depends on TASK-0217 (READY, not completed): waits.
-  await expect(rows.filter({ hasText: "TASK-0218" }).first()).toContainText("TASK-0217 · ждёт зависимости");
+  const waiting = rows.filter({ hasText: "TASK-0218" }).first().getByRole("cell", { name: /ждёт зависимости/ });
+  await expect(waiting.getByText("ждёт зависимости", { exact: true })).toBeVisible();
+  await expect(waiting.getByText("TASK-0217", { exact: true })).toBeVisible();
   // TASK-0217 depends on a completed task: lists it, does not wait.
   const done = rows.filter({ hasText: "TASK-0217" }).first();
   await expect(done).toContainText("TASK-0216");

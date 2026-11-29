@@ -15,6 +15,7 @@
 use std::path::PathBuf;
 
 use agent_runtime::ExecutionId;
+use sha2::{Digest, Sha256};
 
 use crate::error::{StorageError, StorageResult};
 
@@ -98,18 +99,9 @@ impl crate::task_store::SqliteStore {
             .ok_or_else(|| {
                 StorageError::Corrupt("database path has no parent directory".to_owned())
             })?;
-        let sanitized: String = execution
-            .as_str()
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        Ok(Some(directory.join(format!("{sanitized}.lock"))))
+        // A separate filename namespace keeps legacy names from shadowing a new lock.
+        let digest = Sha256::digest(execution.as_str().as_bytes());
+        Ok(Some(directory.join(format!("sha256.{digest:x}.lock"))))
     }
 
     fn acquire_cycle_lock(&self, lock_path: PathBuf) -> StorageResult<Option<ExecutionCycleGuard>> {
@@ -134,11 +126,34 @@ impl crate::task_store::SqliteStore {
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt;
-                if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7022 != 0 {
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+                if metadata.uid() != unsafe { libc::geteuid() } {
                     return Err(StorageError::UnsafePath(
                         "execution lock directory must be owned by this user and not writable by other users"
                             .to_owned(),
+                    ));
+                }
+                if matches!(metadata.mode() & 0o7777, 0o775 | 0o770) {
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(directory)
+                        .map_err(|error| StorageError::UnsafePath(error.to_string()))?;
+                    let opened = file
+                        .metadata()
+                        .map_err(|error| StorageError::UnsafePath(error.to_string()))?;
+                    if (opened.dev(), opened.ino(), opened.uid())
+                        != (metadata.dev(), metadata.ino(), metadata.uid())
+                    {
+                        return Err(StorageError::UnsafePath(
+                            "execution lock directory changed during admission".to_owned(),
+                        ));
+                    }
+                    file.set_permissions(std::fs::Permissions::from_mode(0o700))
+                        .map_err(|error| StorageError::UnsafePath(error.to_string()))?;
+                } else if metadata.mode() & 0o7022 != 0 {
+                    return Err(StorageError::UnsafePath(
+                        "execution lock directory must not be writable by other users".to_owned(),
                     ));
                 }
             }
@@ -154,7 +169,7 @@ impl crate::task_store::SqliteStore {
 /// database itself is not yet implemented (Windows `path_security`).
 #[cfg(unix)]
 fn lock_cycle_file(lock_path: &std::path::Path) -> StorageResult<Option<std::fs::File>> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
 
     let file = std::fs::OpenOptions::new()
@@ -171,10 +186,11 @@ fn lock_cycle_file(lock_path: &std::path::Path) -> StorageResult<Option<std::fs:
     let metadata = file
         .metadata()
         .map_err(|error| StorageError::UnsafePath(error.to_string()))?;
+    let legacy_mode = matches!(metadata.mode() & 0o7777, 0o664 | 0o660) && metadata.len() == 0;
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.nlink() != 1
-        || metadata.mode() & 0o7133 != 0
+        || (!legacy_mode && metadata.mode() & 0o7133 != 0)
     {
         return Err(StorageError::UnsafePath(
             "invalid execution cycle lock file".to_owned(),
@@ -189,6 +205,10 @@ fn lock_cycle_file(lock_path: &std::path::Path) -> StorageResult<Option<std::fs:
         return Err(StorageError::Sqlite(
             rusqlite::Error::ToSqlConversionFailure(Box::new(error)),
         ));
+    }
+    if legacy_mode {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| StorageError::UnsafePath(error.to_string()))?;
     }
     Ok(Some(file))
 }
@@ -253,6 +273,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn distinct_and_max_length_execution_ids_get_independent_locks() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "runlith-distinct-cycle-locks-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = crate::SqliteStore::open(root.join("state.sqlite3")).unwrap();
+        let second = crate::SqliteStore::open(root.join("state.sqlite3")).unwrap();
+        let ids = [
+            "E/a".to_owned(),
+            "E_a".to_owned(),
+            "e_a".to_owned(),
+            "X".repeat(256),
+        ]
+        .map(|raw| ExecutionId::new(raw).unwrap());
+        let guards = ids
+            .each_ref()
+            .map(|id| store.try_acquire_execution_cycle(id));
+        let held = ids
+            .each_ref()
+            .map(|id| second.try_acquire_execution_cycle(id));
+        drop(store);
+        drop(second);
+        for guard in guards {
+            assert!(guard.unwrap().is_some());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        for guard in held {
+            assert!(guard.unwrap().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn refuses_symlink_directories_and_symlink_or_hardlinked_lock_files() {
         use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
         let root = std::env::temp_dir().join(format!(
@@ -272,21 +335,42 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         let locks = root.join("execution-cycle-locks");
         let execution = ExecutionId::new("E-ADMISSION").unwrap();
+        let lock = store.cycle_lock_path(&execution).unwrap().unwrap();
         symlink(&outside, &locks).unwrap();
         assert!(store.try_acquire_execution_cycle(&execution).is_err());
-        assert!(!outside.join("E-ADMISSION.lock").exists());
+        assert!(outside.read_dir().unwrap().next().is_none());
         std::fs::remove_file(&locks).unwrap();
         std::fs::create_dir(&locks).unwrap();
         let canary = root.join("canary");
         std::fs::write(&canary, b"unchanged").unwrap();
         std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let lock = locks.join("E-ADMISSION.lock");
         symlink(&canary, &lock).unwrap();
         assert!(store.try_acquire_execution_cycle(&execution).is_err());
         std::fs::remove_file(&lock).unwrap();
         std::fs::hard_link(&canary, &lock).unwrap();
         assert!(store.try_acquire_execution_cycle(&execution).is_err());
         assert_eq!(std::fs::read(&canary).unwrap(), b"unchanged");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let guard = store
+            .try_acquire_execution_cycle(&execution)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&locks).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&lock).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert!(store
+            .try_acquire_execution_cycle(&execution)
+            .unwrap()
+            .is_none());
+        drop(guard);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

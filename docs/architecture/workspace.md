@@ -198,8 +198,10 @@ or is recognized (`RecognizedGitState`) without replaying Git mutation,
 and a `Ready` lease continues idempotently (`AlreadyReady`) with
 exactly-once `workspace.created`. The daemon-startup scan surfaces
 stranded pre-attempt entries with their resume invocation; startup itself
-spawns no provider work. Post-attempt crash/orphan recovery stays G11
-work.
+spawns no provider work. An attempt a dead daemon left open is concluded
+`Failed` as interrupted at startup and its task parked `BLOCKED` for an
+operator decision (ADR-0025 amendment); the workspace lease and worktree
+are left untouched and nothing is re-run.
 
 TASK-0057 adds one narrow `Allocated` recovery class for current v2
 leases. If the managed branch already exists exactly at the recorded base,

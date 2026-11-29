@@ -379,6 +379,28 @@ fn protected_branch_uses_semantics_not_literals() {
         "refs/heads/trunkline"
     );
     let base = fx.primary_head();
+    git(
+        &fx.dir,
+        &["update-ref", "refs/remotes/origin/trunkline", &base],
+    );
+    git(
+        &fx.dir,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunkline",
+        ],
+    );
+    assert_eq!(
+        adapter.default_branch(&fx.path_str(), &anchor).unwrap(),
+        "refs/heads/trunkline"
+    );
+    git(&fx.dir, &["checkout", "-q", "--detach", &base]);
+    let branch = workspace::BranchRef::new("refs/heads/trunkline").unwrap();
+    assert!(matches!(
+        adapter.remove_branch(&fx.path_str(), &branch, &anchor),
+        Err(WorkspaceFailure::CleanupUnsafe { .. })
+    ));
     let worktrees_before = fx.registered_worktrees().len();
 
     let target = target_path(&fx, "ws-protected");

@@ -232,6 +232,7 @@ fn verification_request(
             timeout: Duration::from_secs(60),
             per_stream_cap: 65536,
         },
+        cancel: None,
     }
 }
 

@@ -198,12 +198,23 @@ impl SqliteStore {
         }
 
         let stored_criteria = snapshot_criteria(self.connection(), snapshot_id.as_str())?;
-        let mut expected_criteria = affected_parent_criteria
+        // Stored criteria keep the snapshot order: (id, method, requirement
+        // identity), see `PlanningInputSnapshot::new`. Sort the raw criteria by
+        // that same key; sorting the length-prefixed identity strings would
+        // order differently whenever id lengths and id order disagree.
+        let mut sorted_criteria = affected_parent_criteria.to_vec();
+        sorted_criteria.sort_by_cached_key(|criterion| {
+            (
+                criterion.id.as_str().to_owned(),
+                criterion.method.as_str().to_owned(),
+                requirement_identity(criterion.requirement.as_ref()),
+            )
+        });
+        sorted_criteria.dedup();
+        let expected_criteria = sorted_criteria
             .iter()
             .map(criterion_identity_for)
             .collect::<Vec<_>>();
-        expected_criteria.sort();
-        expected_criteria.dedup();
         if stored_criteria != expected_criteria {
             return Ok(false);
         }

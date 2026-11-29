@@ -24,7 +24,9 @@ use zeroize::Zeroizing;
 use policy::{Capability, EffectiveCapabilities, ScopeId};
 
 mod process_cleanup;
-pub use process_cleanup::{kill_process_tree, terminate_process_tree, try_wait_process_tree};
+pub use process_cleanup::{
+    kill_process_tree, terminate_process_tree, try_wait_process_tree, OrphanGuard,
+};
 
 /// Coarse outbound HTTPS authority currently enforceable by the macOS
 /// Seatbelt backend. Scope text matches the actual OS primitive: any remote
@@ -949,11 +951,15 @@ fn verify_report(
 }
 
 fn checked_workspace(value: String) -> Result<String, RunnerError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+    let max_len = if Path::new(&value).is_absolute() {
+        4096
+    } else {
+        256
+    };
+    if value.trim().is_empty() || value.len() > max_len || value.chars().any(char::is_control) {
         return Err(RunnerError::InvalidWorkspaceIdentity);
     }
-    Ok(trimmed.to_owned())
+    Ok(value)
 }
 
 fn ensure_workspace(expected: &str, actual: &str) -> Result<(), RunnerError> {

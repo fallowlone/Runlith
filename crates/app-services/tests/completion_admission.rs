@@ -1179,6 +1179,31 @@ fn cv_candidate_mint_binds_current_effects_and_admits_completion() {
     let effect = append_basis_effect(&mut service, &execution, &attempt, "artifact:one", 'c');
     let asserter = format!("candidate:{}:{}", execution.as_str(), attempt.as_str());
 
+    let observer = rusqlite::Connection::open(&db.path).unwrap();
+    observer
+        .execute_batch(
+            "CREATE TRIGGER refuse_verdict BEFORE INSERT ON claim_verifications
+         BEGIN SELECT RAISE(ABORT, 'verification write failed'); END;",
+        )
+        .unwrap();
+    assert!(mint_candidate_verdicts(
+        service.store_mut(),
+        &task_id,
+        &execution,
+        &attempt,
+        &asserter,
+        FIXED_STAMP,
+    )
+    .is_err());
+    assert!(service
+        .store()
+        .list_agent_claims_for_task(&task_id)
+        .unwrap()
+        .is_empty());
+    observer
+        .execute_batch("DROP TRIGGER refuse_verdict")
+        .unwrap();
+    drop(observer);
     let minted = mint_candidate_verdicts(
         service.store_mut(),
         &task_id,

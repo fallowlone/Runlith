@@ -1,11 +1,19 @@
 //! F1: startup reconciliation of tasks stranded mid-chain. Only `SUBMITTED`
 //! is routed (pure bookkeeping through the validated transition); states
 //! that need a trusted verdict or a new execution are reported, never moved.
+//!
+//! A `RUNNING` task whose execution still has an OPEN attempt was stranded by
+//! a daemon death mid-run (audit R085, R077, R129). The startup sweep runs
+//! under the single-instance guarantee, so no live owner exists: it concludes
+//! the attempt as failed with a recorded reason and parks the task `BLOCKED`
+//! for an operator decision, never inventing a verdict or restarting work.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use app_services::{FixedClock, TaskService};
+use agent_runtime::{AttemptId, AttemptOutcome, ExecutionId, ProviderRef};
+use app_services::{FixedClock, RuntimeService, TaskService};
+use storage_sqlite::EventType;
 use task_domain::{Project, ProjectId, Task, TaskId, TaskState};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -27,6 +35,10 @@ impl TestDb {
 
     fn service(&self) -> TaskService<FixedClock> {
         TaskService::open(&self.path, FixedClock(1_704_067_200_000)).expect("open service")
+    }
+
+    fn runtime(&self) -> RuntimeService<FixedClock> {
+        RuntimeService::open(&self.path, FixedClock(1_704_067_200_000)).expect("open runtime")
     }
 }
 
@@ -165,5 +177,183 @@ fn sweep_is_idempotent() {
     assert_eq!(
         service.store().list_events_ordered().unwrap().len(),
         events_after_first
+    );
+}
+
+/// Seeds the durable footprint a SIGKILL mid provider run leaves behind: a
+/// RUNNING task, its execution and one attempt with no conclusion.
+fn running_task_with_open_attempt(
+    db: &TestDb,
+    task: &str,
+    execution: &str,
+    attempt: &str,
+) -> (TaskId, ExecutionId, AttemptId) {
+    let mut service = db.service();
+    let task_id = task_in(&mut service, "P-OPEN", task, TaskState::Running);
+    let execution_id = ExecutionId::new(execution).unwrap();
+    let attempt_id = AttemptId::new(attempt).unwrap();
+    let mut runtime = db.runtime();
+    runtime
+        .create_execution(execution_id.clone(), task_id.clone())
+        .unwrap();
+    runtime
+        .create_attempt(
+            &execution_id,
+            attempt_id.clone(),
+            ProviderRef::new("executor-a").unwrap(),
+        )
+        .unwrap();
+    (task_id, execution_id, attempt_id)
+}
+
+#[test]
+fn sweep_concludes_open_attempt_of_dead_daemon_and_parks_the_task_blocked() {
+    let db = TestDb::new();
+    let (task_id, execution_id, attempt_id) =
+        running_task_with_open_attempt(&db, "T-open", "E-open", "A-open");
+
+    let report = db.service().reconcile_stranded().unwrap();
+
+    // R129: no open attempt is left behind, so cancel, takeover and any new
+    // attempt are no longer refused for good.
+    let runtime = db.runtime();
+    let execution = runtime.get_execution(&execution_id).unwrap().unwrap();
+    let still_open: Vec<_> = execution
+        .attempts()
+        .iter()
+        .filter(|attempt| attempt.is_open())
+        .map(|attempt| attempt.id().to_string())
+        .collect();
+    assert!(
+        still_open.is_empty(),
+        "after the startup sweep the execution still has open attempt(s) {still_open:?}"
+    );
+    // The conclusion is recorded with its reason, never as success.
+    let attempt = runtime.get_attempt(&attempt_id).unwrap().unwrap();
+    assert_eq!(attempt.outcome(), Some(AttemptOutcome::Failed));
+    let detail = attempt.detail().expect("conclusion records a reason");
+    assert!(
+        detail.contains("interrupted") && detail.contains("daemon"),
+        "reason names the interruption: {detail}"
+    );
+    // R085/R077: the sweep reports the interrupted attempt and the task that
+    // now awaits the operator.
+    assert_eq!(report.interrupted.len(), 1);
+    assert_eq!(report.interrupted[0].task_id, task_id);
+    assert_eq!(report.interrupted[0].execution_id, execution_id);
+    assert_eq!(report.interrupted[0].attempt_id, attempt_id);
+    assert_eq!(
+        report.needs_operator,
+        vec![(task_id.clone(), TaskState::Blocked)]
+    );
+    assert_eq!(state(&db.service(), &task_id), TaskState::Blocked);
+
+    // Both facts are journaled with the reconciler's provenance.
+    let events = db.service().list_events_for_task(&task_id).unwrap();
+    let concluded = events
+        .iter()
+        .find(|event| event.fact.event_type == EventType::AttemptConcluded)
+        .expect("attempt.concluded is journaled");
+    assert_eq!(concluded.fact.attempt_id.as_ref(), Some(&attempt_id));
+    let blocked = events
+        .iter()
+        .find(|event| event.fact.event_type == EventType::Blocked)
+        .expect("blocked is journaled");
+    assert_eq!(blocked.fact.from_state, Some(TaskState::Running));
+    assert_eq!(blocked.fact.to_state, Some(TaskState::Blocked));
+    assert!(
+        blocked
+            .fact
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("interrupted")),
+        "block reason names the interruption: {:?}",
+        blocked.fact.reason
+    );
+}
+
+#[test]
+fn sweep_of_interrupted_attempt_is_idempotent_and_leaves_the_task_resumable() {
+    let db = TestDb::new();
+    let (task_id, execution_id, _) =
+        running_task_with_open_attempt(&db, "T-idem", "E-idem", "A-idem");
+    let mut service = db.service();
+    service.reconcile_stranded().unwrap();
+    let events_after_first = service.store().list_events_ordered().unwrap().len();
+
+    let second = service.reconcile_stranded().unwrap();
+
+    assert!(second.interrupted.is_empty());
+    assert_eq!(
+        service.store().list_events_ordered().unwrap().len(),
+        events_after_first
+    );
+    // The operator decides: BLOCKED -> RUNNING is the accepted path, and the
+    // execution can then take an explicit new attempt.
+    service.start(&task_id).unwrap();
+    assert_eq!(state(&service, &task_id), TaskState::Running);
+    db.runtime()
+        .create_attempt(
+            &execution_id,
+            AttemptId::new("A-next").unwrap(),
+            ProviderRef::new("executor-a").unwrap(),
+        )
+        .expect("a concluded execution accepts a new attempt");
+}
+
+#[test]
+fn sweep_concludes_every_open_attempt_of_a_task_with_one_block() {
+    let db = TestDb::new();
+    let (task_id, first, _) = running_task_with_open_attempt(&db, "T-two", "E-two-1", "A-two-1");
+    let second = ExecutionId::new("E-two-2").unwrap();
+    let mut runtime = db.runtime();
+    runtime
+        .create_execution(second.clone(), task_id.clone())
+        .unwrap();
+    runtime
+        .create_attempt(
+            &second,
+            AttemptId::new("A-two-2").unwrap(),
+            ProviderRef::new("executor-a").unwrap(),
+        )
+        .unwrap();
+
+    let report = db.service().reconcile_stranded().unwrap();
+
+    assert_eq!(report.interrupted.len(), 2);
+    for execution_id in [&first, &second] {
+        let execution = db.runtime().get_execution(execution_id).unwrap().unwrap();
+        assert!(execution
+            .attempts()
+            .iter()
+            .all(|attempt| !attempt.is_open()));
+    }
+    assert_eq!(report.needs_operator, vec![(task_id, TaskState::Blocked)]);
+}
+
+#[test]
+fn sweep_leaves_running_task_without_open_attempt_untouched() {
+    let db = TestDb::new();
+    let (task_id, execution_id, attempt_id) =
+        running_task_with_open_attempt(&db, "T-done", "E-done", "A-done");
+    db.runtime()
+        .conclude_attempt(
+            &execution_id,
+            &attempt_id,
+            AttemptOutcome::Failed,
+            "provider failed",
+        )
+        .unwrap();
+    let mut service = db.service();
+    let events_before = service.store().list_events_ordered().unwrap().len();
+
+    let report = service.reconcile_stranded().unwrap();
+
+    assert!(report.interrupted.is_empty());
+    assert!(report.needs_operator.is_empty());
+    assert_eq!(state(&service, &task_id), TaskState::Running);
+    assert_eq!(
+        service.store().list_events_ordered().unwrap().len(),
+        events_before
     );
 }

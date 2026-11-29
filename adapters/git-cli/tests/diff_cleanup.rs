@@ -270,7 +270,8 @@ fn diff_reports_renames_where_git_reports_them() {
     // Large similar body so rename detection fires.
     let body = "rename-similarity-body\n".repeat(40);
     std::fs::write(fx.dir.join("original.txt"), body.as_bytes()).unwrap();
-    git(&fx.dir, &["add", "original.txt"]);
+    std::fs::write(fx.dir.join("original-staged.txt"), b"staged rename\n").unwrap();
+    git(&fx.dir, &["add", "original.txt", "original-staged.txt"]);
     git(&fx.dir, &["commit", "-q", "-m", "original"]);
     let base = fx.primary_head();
     let target = target_path(&fx, "ws-diff-rename");
@@ -284,18 +285,29 @@ fn diff_reports_renames_where_git_reports_them() {
         .unwrap();
     git(&target, &["mv", "original.txt", "renamed.txt"]);
     git(&target, &["commit", "-q", "-m", "rename"]);
+    git(
+        &target,
+        &["mv", "original-staged.txt", "renamed-staged.txt"],
+    );
 
     let lease = lease_at("dc-ren", "agent/e-dc-ren", &base, &target);
     let evidence = adapter.compute_diff(&lease, &anchor).unwrap();
-    assert!(
-        evidence
-            .diff
-            .committed
+    for (entries, old, new) in [
+        (&evidence.diff.committed, "original.txt", "renamed.txt"),
+        (
+            &evidence.diff.working,
+            "original-staged.txt",
+            "renamed-staged.txt",
+        ),
+    ] {
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries
             .iter()
-            .any(|e| e.kind == DiffChangeKind::Renamed),
-        "rename must be visible where Git reports it: {:?}",
-        evidence.diff.committed
-    );
+            .any(|entry| entry.path == old && entry.kind == DiffChangeKind::Deleted));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.path == new && entry.kind == DiffChangeKind::Renamed));
+    }
 }
 
 #[test]
@@ -511,6 +523,37 @@ fn dirty_worktrees_are_preserved_without_force() {
         assert!(target.is_dir());
         assert!(fx.ref_exists("refs/heads/agent/e-rm-d"));
     }
+}
+
+#[test]
+fn ordinary_removal_preserves_ignored_files() {
+    let adapter = GitCli::new();
+    let fx = Fixture::new("remove-ignored");
+    let anchor = anchor_for(&adapter, &fx.path_str());
+    fx.write_tracked(".gitignore", b"notes/\n");
+    git(&fx.dir, &["add", ".gitignore"]);
+    git(&fx.dir, &["commit", "-q", "-m", "ignore notes"]);
+    let base = fx.primary_head();
+    let target = target_path(&fx, "ws-ignored");
+    let lease = lease_at("rm-ignore", "agent/e-rm-ignore", &base, &target);
+    adapter
+        .create_worktree(&lease, &fx.path_str(), target.to_str().unwrap(), &anchor)
+        .unwrap();
+    std::fs::create_dir(target.join("notes")).unwrap();
+    let notes = target.join("notes/local.txt");
+    std::fs::write(&notes, b"keep my notes").unwrap();
+    assert_eq!(
+        adapter
+            .worktree_status(target.to_str().unwrap(), &anchor)
+            .unwrap(),
+        WorktreeStatus::Clean
+    );
+
+    assert!(matches!(
+        adapter.remove_worktree(&lease, target.to_str().unwrap(), &anchor),
+        Err(WorkspaceFailure::WorktreeDirty { .. })
+    ));
+    assert_eq!(std::fs::read(notes).unwrap(), b"keep my notes");
 }
 
 #[test]

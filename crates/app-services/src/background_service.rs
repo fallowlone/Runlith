@@ -112,7 +112,7 @@ impl<S: RoutineStorePort> BackgroundService<S> {
     pub fn reconcile(&mut self, now: u64) -> Result<Vec<RoutineRun>, BackgroundError> {
         let mut out = Vec::new();
         for mut run in self.store.list_running()? {
-            run.interrupt(now)?;
+            run.interrupt(now.max(run.started_at))?;
             self.store.update_run(&run)?;
             out.push(run);
         }
@@ -175,8 +175,13 @@ impl<S: RoutineStorePort> BackgroundService<S> {
         let started = RoutineRun::start(mint_run_id(now, seq), def.id.clone(), now)?;
         let mut run = started.clone();
         run.block_with_reason(reason, now)?;
-        self.store.start_run(&started)?;
         def.record_blocked(now);
+        if i64::try_from(def.next_run_at).is_err() {
+            return Err(BackgroundError::InvalidInput(
+                "next run time is outside the durable range".to_owned(),
+            ));
+        }
+        self.store.start_run(&started)?;
         self.store.finish_run(def, &run)?;
         Ok(run)
     }

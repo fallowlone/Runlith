@@ -23,8 +23,8 @@ use provider_claude::{CancelFlag, ClaudeConfig, ClaudeFailure, ClaudeStructuredC
 use widget_spec::{ModelAnswer, SourceType};
 
 use crate::execution::{
-    build_provider_launch_security_for_context, prepare_provider_launch, ExecutionComposition,
-    ProviderLaunchContext, ProviderWorkspaceAccess,
+    build_provider_launch_security_for_context, ExecutionComposition, ProviderLaunchContext,
+    ProviderWorkspaceAccess,
 };
 
 const DRAFT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -51,7 +51,6 @@ type RunDraft = Arc<dyn Fn(&str, &CancelFlag) -> DraftResult + Send + Sync>;
 
 #[derive(Default)]
 struct Jobs {
-    next_id: u64,
     running: Option<(String, CancelFlag)>,
     finished: VecDeque<(String, DraftResult)>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -98,8 +97,14 @@ impl WidgetAuthoring {
                 "another widget draft is still running".to_owned(),
             );
         }
-        jobs.next_id += 1;
-        let job_id = format!("draft-{}", jobs.next_id);
+        let mut nonce = [0; 16];
+        if getrandom::fill(&mut nonce).is_err() {
+            return failure(
+                BusinessErrorCode::Internal,
+                "could not assign a widget draft id".to_owned(),
+            );
+        }
+        let job_id = format!("draft-{:032x}", u128::from_be_bytes(nonce));
         let cancel = CancelFlag::fresh();
         jobs.running = Some((job_id.clone(), cancel.clone()));
         if let Some(finished) = jobs.worker.take() {
@@ -114,7 +119,13 @@ impl WidgetAuthoring {
         let spawned = std::thread::Builder::new()
             .name("widget-draft".to_owned())
             .spawn(move || {
-                let result = run(&description, &cancel);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(&description, &cancel)
+                }))
+                .unwrap_or_else(|_| DraftResult::Failed {
+                    code: "internal",
+                    detail: "widget draft worker failed".to_owned(),
+                });
                 if let Ok(mut jobs) = shared.lock() {
                     jobs.running = None;
                     jobs.finished.push_back((finishing, result));
@@ -298,7 +309,10 @@ fn run_secured_draft(
         Ok(path) => path,
         Err(detail) => return failed("provider_missing", detail),
     };
-    let detection = provider_claude::detect(executable.as_os_str());
+    let detection = provider_claude::detect_with_cancel(executable.as_os_str(), Some(cancel));
+    if cancel.is_cancelled() {
+        return DraftResult::Cancelled;
+    }
     match detection.status {
         provider_claude::ProviderAvailability::Available => {}
         provider_claude::ProviderAvailability::Missing => {
@@ -311,15 +325,35 @@ fn run_secured_draft(
             );
         }
     }
-    let capabilities =
-        provider_claude::probe_capabilities(executable.as_os_str(), detection.version);
-    if !capabilities.structured_answers {
+    let capabilities = provider_claude::probe_capabilities_with_cancel(
+        executable.as_os_str(),
+        detection.version,
+        Some(cancel),
+    );
+    if cancel.is_cancelled() {
+        return DraftResult::Cancelled;
+    }
+    if !capabilities.non_interactive
+        || !capabilities.structured_json
+        || !capabilities.safe_mode
+        || !capabilities.tool_restriction
+        || !capabilities.mcp_tool_denial
+        || !capabilities.system_prompt_override
+        || !capabilities.structured_answers
+    {
         return failed(
             "provider_incompatible",
-            "the installed claude CLI has no --json-schema option; update it",
+            "the installed claude CLI lacks the required structured or proposal-only options; update it",
         );
     }
-    match draft_under_boundary(composition, executable.as_os_str(), description, cancel) {
+    let credential = composition.provider_credential_from_detection(detection);
+    match draft_under_boundary(
+        composition,
+        executable.as_os_str(),
+        description,
+        credential,
+        cancel,
+    ) {
         Ok(result) => result,
         Err(failure) => failure,
     }
@@ -329,6 +363,7 @@ fn draft_under_boundary(
     composition: &ExecutionComposition,
     executable: &OsStr,
     description: &str,
+    credential: Result<crate::provider_credential::ProviderCredential, String>,
     cancel: &CancelFlag,
 ) -> Result<DraftResult, DraftResult> {
     let workdir = composition
@@ -354,12 +389,6 @@ fn draft_under_boundary(
     )
     .map_err(|detail| failed("failed", detail))?;
 
-    let credential = composition.provider_credential(executable);
-    if let Ok(credential) = &credential {
-        credential
-            .preflight(executable)
-            .map_err(|detail| failed("not_authenticated", detail))?;
-    }
     let launch = build_provider_launch_security_for_context(ProviderLaunchContext {
         task_id: LAUNCH_ORIGIN,
         execution_id: None,
@@ -381,14 +410,24 @@ fn draft_under_boundary(
     let environment = call
         .child_environment()
         .map_err(|detail| failed("failed", detail))?;
-    let prepared = prepare_provider_launch(
+    let prepared = crate::execution::prepare_provider_launch_cancellable(
         composition.db_path(),
         &launch,
         support_read,
         support_write,
         environment,
-    )
-    .map_err(|detail| failed("failed", detail))?;
+        Some(cancel),
+    );
+    if cancel.is_cancelled() {
+        return Ok(DraftResult::Cancelled);
+    }
+    let mut prepared = prepared.map_err(|error| match error {
+        crate::execution::ProviderPrepareFailure::Credential(detail) => {
+            failed("not_authenticated", detail)
+        }
+        crate::execution::ProviderPrepareFailure::Launch(detail) => failed("failed", detail),
+    })?;
+    let rejection = prepared.credential_rejection.take();
     let answer = prepared
         .invoke(|sandboxed, secrets| {
             call.clone()
@@ -399,7 +438,12 @@ fn draft_under_boundary(
         .map_err(|detail| failed("failed", detail))?;
     Ok(match answer {
         Ok(text) => admit(&text),
-        Err(failure) => classify(failure),
+        Err(failure) => {
+            if let Some(rejection) = rejection {
+                rejection.observe_failure(&failure.to_string());
+            }
+            classify(failure)
+        }
     })
 }
 
@@ -513,6 +557,42 @@ mod tests {
         );
         wait_done(&service, &first.job_id);
         job_of(&dispatch(&service, start_request("три")));
+    }
+
+    #[test]
+    fn prior_daemon_job_ids_do_not_match_a_new_daemon_job() {
+        let old = WidgetAuthoring::with_runner(Arc::new(|_, _| DraftResult::Refused));
+        let old_job = job_of(&dispatch(&old, start_request("weather")));
+        old.shutdown();
+        let new = WidgetAuthoring::with_runner(Arc::new(|_, _| DraftResult::Refused));
+        let new_job = job_of(&dispatch(&new, start_request("weather")));
+        new.shutdown();
+
+        assert_ne!(old_job.job_id, new_job.job_id);
+        assert_eq!(
+            error_code(&status_of(&new, &old_job.job_id)),
+            BusinessErrorCode::NotFound as i32
+        );
+    }
+
+    #[test]
+    fn a_panicking_draft_reports_failure_and_releases_the_slot() {
+        let service = WidgetAuthoring::with_runner(Arc::new(|description, _| {
+            assert_ne!(description, "broken", "simulated draft panic");
+            DraftResult::Refused
+        }));
+        let broken = job_of(&dispatch(&service, start_request("broken")));
+        let worker = service.jobs.lock().unwrap().worker.take().unwrap();
+        let _ = worker.join();
+
+        let status = job_of(&status_of(&service, &broken.job_id));
+        assert_eq!(status.state, WidgetDraftState::WidgetDraftFailed as i32);
+        let next = job_of(&dispatch(&service, start_request("weather")));
+        service.shutdown();
+        assert_eq!(
+            job_of(&status_of(&service, &next.job_id)).state,
+            WidgetDraftState::WidgetDraftRefused as i32
+        );
     }
 
     #[test]

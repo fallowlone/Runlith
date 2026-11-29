@@ -32,15 +32,20 @@
 //! connection never carries the provider session: a client disconnect
 //! cannot redefine the outcome, `status` is independently queryable, and
 //! `cancel` targets the durable execution identity. The background thread
-//! is intentionally detached (not joined on shutdown): daemon shutdown or
-//! restart orphans the provider child and strands the attempt as
-//! reconcilable open state — never as silent success. Pre-attempt strands
-//! (entry committed, no attempt yet) recover through the explicit `resume`
-//! operation (TASK-0054); post-attempt orphan recovery stays G11 work,
-//! explicitly deferred.
+//! is intentionally detached (not joined on shutdown): a daemon crash or
+//! kill leaves the attempt open — never silent success. The provider child
+//! does not outlive the daemon: SIGTERM/SIGHUP/SIGINT run the orderly
+//! wind-down (`termination`), and an unhandled death (SIGKILL, crash) is
+//! covered by the provider's out-of-process orphan guard
+//! (`runner::OrphanGuard`), which kills the provider group. Pre-attempt strands (entry committed, no attempt yet)
+//! recover through the explicit `resume` operation (TASK-0054). An attempt
+//! left open by a dead daemon is concluded `Failed` as interrupted, and its
+//! task parked `BLOCKED`, by the startup sweep
+//! (`TaskService::reconcile_stranded`, ADR-0025 amendment); nothing is
+//! re-run automatically.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -74,7 +79,7 @@ use policy::{
 };
 use runner::{ChildEnvironment, ChildSecretEnvironment, IsolationBackend, IsolationRequirements};
 
-use crate::provider_credential::ProviderCredential;
+use crate::provider_credential::{CredentialRejection, ProviderCredential};
 use crate::vault::VaultHandle;
 
 /// Wall-clock bound for one production provider execution. Matches the
@@ -556,6 +561,18 @@ impl ExecutionComposition {
         )
     }
 
+    pub(crate) fn provider_credential_from_detection(
+        &self,
+        detection: provider_claude::Detection,
+    ) -> Result<ProviderCredential, String> {
+        ProviderCredential::from_detection(
+            detection,
+            self.auth_verdict,
+            self.vault.clone(),
+            self.credential_clock,
+        )
+    }
+
     #[cfg(test)]
     #[must_use]
     fn with_candidate_evaluator_executable_override(mut self, path: PathBuf) -> Self {
@@ -904,6 +921,7 @@ pub(crate) struct PreparedProviderLaunch {
     launch: Arc<runner::SandboxedLaunch>,
     /// Late-bound secrets released for this launch only (ADR-0039).
     secrets: Option<ChildSecretEnvironment>,
+    pub(crate) credential_rejection: Option<CredentialRejection>,
 }
 
 impl PreparedProviderLaunch {
@@ -916,7 +934,8 @@ impl PreparedProviderLaunch {
     ) -> Result<Result<T, E>, String> {
         let launch = Arc::clone(&self.launch);
         let secrets = self.secrets.take();
-        self.security
+        let outcome = self
+            .security
             .enforce_process_operation(
                 &self.operation,
                 self.backend.as_ref(),
@@ -924,7 +943,14 @@ impl PreparedProviderLaunch {
                 &self.spec,
                 || invoke(launch, secrets),
             )
-            .map_err(|error| format!("G6 security boundary refused provider launch: {error}"))
+            .map_err(|error| format!("G6 security boundary refused provider launch: {error}"))?;
+        if let Some(error) = outcome.audit_error {
+            eprintln!(
+                "failed to record outcome of provider operation {}: {error}",
+                self.operation.operation_id
+            );
+        }
+        Ok(outcome.result)
     }
 }
 
@@ -935,13 +961,64 @@ pub(crate) fn prepare_provider_launch(
     support_write: Vec<PathBuf>,
     environment_pairs: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<PreparedProviderLaunch, String> {
+    prepare_provider_launch_cancellable(
+        db_path,
+        launch,
+        support_read,
+        support_write,
+        environment_pairs,
+        None,
+    )
+    .map_err(|error| match error {
+        ProviderPrepareFailure::Credential(detail) | ProviderPrepareFailure::Launch(detail) => {
+            detail
+        }
+    })
+}
+
+pub(crate) enum ProviderPrepareFailure {
+    Credential(String),
+    Launch(String),
+}
+
+pub(crate) fn prepare_provider_launch_cancellable(
+    db_path: &Path,
+    launch: &ProviderLaunchSecurity,
+    support_read: Vec<PathBuf>,
+    support_write: Vec<PathBuf>,
+    environment_pairs: Vec<(OsString, OsString)>,
+    cancel: Option<&provider_claude::CancelFlag>,
+) -> Result<PreparedProviderLaunch, ProviderPrepareFailure> {
     // providers.md §9a / ADR-0039 decision 7: authentication is verified
     // before the launch, never discovered during it. Only a provider that
     // detection recognizes as the real, compatible CLI is asked; a brokered
     // launch checks the vault credential instead of the host login.
-    let credential = launch.credential.as_ref().map_err(Clone::clone)?;
-    credential.preflight(OsStr::new(launch.executable.as_str()))?;
+    let credential = launch
+        .credential
+        .as_ref()
+        .map_err(|error| ProviderPrepareFailure::Credential(error.clone()))?;
+    credential
+        .preflight(OsStr::new(launch.executable.as_str()), cancel)
+        .map_err(ProviderPrepareFailure::Credential)?;
+    prepare_provider_launch_authority(
+        db_path,
+        launch,
+        credential,
+        support_read,
+        support_write,
+        environment_pairs,
+    )
+    .map_err(ProviderPrepareFailure::Launch)
+}
 
+fn prepare_provider_launch_authority(
+    db_path: &Path,
+    launch: &ProviderLaunchSecurity,
+    credential: &ProviderCredential,
+    support_read: Vec<PathBuf>,
+    support_write: Vec<PathBuf>,
+    environment_pairs: Vec<(OsString, OsString)>,
+) -> Result<PreparedProviderLaunch, String> {
     let mut security = G6SecurityService::open(db_path, app_services::SystemClock)
         .map_err(|error| format!("G6 security boundary refused provider launch: {error}"))?;
     let authorization = security
@@ -957,7 +1034,9 @@ pub(crate) fn prepare_provider_launch(
         }
     };
     let operation = PrivilegedOperation::from_policy_request(&launch.request);
-    let secrets = credential.release(&mut security, &operation, &effective)?;
+    let (secrets, credential_rejection) = credential
+        .release(&mut security, &operation, &effective)?
+        .unzip();
     let backend =
         production_runner_backend(support_read, support_write, RunnerLaunchPurpose::Provider)?;
     let environment = ChildEnvironment::from_explicit(environment_pairs)
@@ -987,6 +1066,7 @@ pub(crate) fn prepare_provider_launch(
         spec,
         launch: Arc::new(prepared_launch),
         secrets,
+        credential_rejection,
     })
 }
 
@@ -1078,6 +1158,7 @@ fn prepare_candidate_process(
         spec,
         launch: Arc::new(prepared),
         secrets: None,
+        credential_rejection: None,
     })
 }
 
@@ -2833,7 +2914,9 @@ fn run_candidate_process(
             }
             if std::time::Instant::now() >= deadline {
                 runner::kill_process_tree(&mut child);
-                return Err(CheckError::Content("candidate process timed out".to_owned()));
+                // A slow host or a loaded disk is not repository content: the
+                // read fails closed, but must not permanently invalidate.
+                return Err(CheckError::infra("candidate process timed out"));
             }
             // F18: sleep only until the deadline instead of a fixed 10ms,
             // so the timeout cannot overshoot by a full quantum under load.
@@ -2864,27 +2947,33 @@ fn run_candidate_process(
                 .ok_or_else(|| CheckError::infra("candidate fixture did not authenticate"))?;
             stdout[offset + marker.len()..].to_vec()
         } else { stdout };
-        if !status.success() || stdout.len() as u64 > max_stdout || stderr.len() as u64 > MAX_STDERR
-        {
-            let exit_info = if let Some(code) = status.code() {
-                format!("exit: {}", code)
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::ExitStatusExt;
-                    if let Some(signal) = status.signal() {
-                        format!("signal {}", signal)
-                    } else {
-                        "unknown".to_owned()
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    "unknown".to_owned()
-                }
-            };
-            let stdout_bytes = stdout.len() as u64;
-            let stderr_bytes = stderr.len() as u64;
+        let stdout_bytes = stdout.len() as u64;
+        let stderr_bytes = stderr.len() as u64;
+        #[cfg(unix)]
+        let signal = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal()
+        };
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        // Failures that do not depend on repository content (an OOM or
+        // resource-limit kill, output beyond the capture cap) fail closed
+        // as Infrastructure: `integrity()` turns Content into a permanent
+        // invalidation, which a loaded host must not be able to cause.
+        if let Some(signal) = signal {
+            return Err(CheckError::infra(format!(
+                "candidate {op_label} process was killed (signal {signal}, stdout_bytes: {stdout_bytes}/{max_stdout}, stderr_bytes: {stderr_bytes}/{MAX_STDERR})"
+            )));
+        }
+        if stdout_bytes > max_stdout || stderr_bytes > MAX_STDERR {
+            return Err(CheckError::infra(format!(
+                "candidate {op_label} process exceeded its output cap (stdout_bytes: {stdout_bytes}/{max_stdout}, stderr_bytes: {stderr_bytes}/{MAX_STDERR})"
+            )));
+        }
+        if !status.success() {
+            let exit_info = status
+                .code()
+                .map_or_else(|| "unknown".to_owned(), |code| format!("exit: {code}"));
             return Err(CheckError::Content(format!(
                 "candidate {op_label} process returned unsupported output or status ({exit_info}, stdout_bytes: {stdout_bytes}/{max_stdout}, stderr_bytes: {stderr_bytes}/{MAX_STDERR})"
             )));
@@ -3505,7 +3594,7 @@ impl scheduler::ExecutionPort for SecuredClaudeExecutor {
                 detail: format!("G6 provider environment refused: {detail}"),
             }
         })?;
-        let prepared = prepare_provider_launch(
+        let mut prepared = prepare_provider_launch(
             &self.db_path,
             launch,
             support_read,
@@ -3513,6 +3602,7 @@ impl scheduler::ExecutionPort for SecuredClaudeExecutor {
             environment,
         )
         .map_err(|detail| scheduler::ExecutionProblem::Failed { detail })?;
+        let rejection = prepared.credential_rejection.take();
         let result = prepared
             .invoke(|prepared_launch, secrets| {
                 self.inner
@@ -3521,10 +3611,10 @@ impl scheduler::ExecutionPort for SecuredClaudeExecutor {
                     .execute(work)
             })
             .map_err(|detail| scheduler::ExecutionProblem::Failed { detail })?;
-        if let (Ok(credential), Err(scheduler::ExecutionProblem::Failed { detail })) =
-            (&launch.credential, &result)
+        if let (Some(rejection), Err(scheduler::ExecutionProblem::Failed { detail })) =
+            (rejection, &result)
         {
-            credential.observe_failure(detail);
+            rejection.observe_failure(detail);
         }
         result
     }
@@ -3750,9 +3840,16 @@ pub fn run_background(job: BackgroundJob) {
     } = job;
     let execution_id = workspace_request.execution_id.clone();
     let attempt_id = work.attempt_id.clone();
-    match run_background_inner(&composition, work, &workspace_request, &cancel) {
+    let result = {
+        let _guard = ReleaseLiveOwner {
+            registry: &composition.cancels,
+            execution_id: &execution_id,
+            owner,
+        };
+        run_background_inner(&composition, work, &workspace_request, &cancel)
+    };
+    match result {
         Ok(outcome) => {
-            composition.cancels.release(&execution_id, owner);
             eprintln!(
                 "agentd: execution {execution_id} concluded: {}",
                 outcome_tag(&outcome)
@@ -3763,7 +3860,6 @@ pub fn run_background(job: BackgroundJob) {
             );
         }
         Err(detail) => {
-            composition.cancels.release(&execution_id, owner);
             // G5 posture, not a failure of evidence: provider success
             // with no automated verifier commits attempt Succeeded plus
             // Task VERIFYING, then reports the absent verdict as an
@@ -3785,6 +3881,41 @@ pub fn run_background(job: BackgroundJob) {
             }
         }
     }
+}
+
+struct ReleaseLiveOwner<'a> {
+    registry: &'a CancelRegistry,
+    execution_id: &'a ExecutionId,
+    owner: LiveOwnerToken,
+}
+
+impl Drop for ReleaseLiveOwner<'_> {
+    fn drop(&mut self) {
+        self.registry.release(self.execution_id, self.owner);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unwinding_a_background_cycle_releases_its_live_owner() {
+    let registry = CancelRegistry::fresh();
+    let execution_id = ExecutionId::new("E-unwind").unwrap();
+    let owner = registry
+        .try_claim(&execution_id, provider_claude::CancelFlag::fresh())
+        .unwrap();
+    let finished = std::panic::catch_unwind(|| {
+        let _guard = ReleaseLiveOwner {
+            registry: &registry,
+            execution_id: &execution_id,
+            owner,
+        };
+        panic!("background fixture failed");
+    });
+    assert!(finished.is_err());
+    assert!(!registry.is_live(&execution_id));
+    assert!(registry
+        .try_claim(&execution_id, provider_claude::CancelFlag::fresh())
+        .is_some());
 }
 
 /// Reads back whether one attempt concluded Succeeded. Best-effort
@@ -3861,6 +3992,11 @@ fn run_background_inner(
     let process_exit_observer = effect_capture.clone();
     let candidate_capture = effect_capture.clone();
     let cancel = cancel.clone();
+    // The advisory verification stage runs after the provider on this same
+    // thread; without its own handle on the flag, cancel and daemon
+    // shutdown would answer LIVE_SIGNALLED and then wait out the stage
+    // (up to the per-command verification timeout).
+    let advisory_cancel = cancel.clone();
     let environment_base = composition.provider_environment_base()?;
     let credential = composition.provider_credential(executable.as_os_str());
     // R4 (owner review 2026-09-25): decide evaluator selection first,
@@ -3978,6 +4114,9 @@ fn run_background_inner(
                     timeout: Duration::from_secs(app_services::DEFAULT_VERIFICATION_TIMEOUT_SECS),
                     per_stream_cap: app_services::DEFAULT_STREAM_CAP_BYTES,
                 },
+                cancel: Some(app_services::CancelCheck::new(move || {
+                    advisory_cancel.is_cancelled()
+                })),
             }),
         )
         .map_err(|error| format!("orchestration cycle: {error}"));
@@ -4275,6 +4414,12 @@ fn start_run(
             );
         }
     };
+    // Fail fast before any mutation: setup the background half would
+    // otherwise only discover after the entry committed and answered RUNNING.
+    let task = orchestration.tasks().get_task(&task_id).ok().flatten();
+    if let Err((code, detail)) = background_setup_preflight(composition, task.as_ref()) {
+        return (exec_error(code, detail), None);
+    }
     match orchestration.enter_from_current_plan(&planning, &task_id, ids) {
         Ok(PlannedExecutionEntryOutcome::Entered {
             entry: ExecutionEntry::Runnable(work),
@@ -4503,6 +4648,18 @@ fn resume_run(
             return (exec_error(code, message), None);
         }
     };
+
+    // Same deterministic-setup preflight as `run`: a strand whose background
+    // setup cannot succeed must refuse here, not spawn a run that strands
+    // again (audit chunk:16@3050-6250#2).
+    let task = orchestration
+        .tasks()
+        .get_task(&plan.work.task_id)
+        .ok()
+        .flatten();
+    if let Err((code, detail)) = background_setup_preflight(composition, task.as_ref()) {
+        return (exec_error(code, detail), None);
+    }
 
     // Workspace inputs: lease-recorded defaults, operator overrides must
     // agree. Supplied values that disagree with a recorded lease refuse
@@ -4746,6 +4903,49 @@ pub fn log_pre_attempt_strands(db_path: &Path) {
         );
     }
 }
+/// Preflights, before any mutation, the deterministic setup that
+/// `run_background_inner` performs AFTER the durable commit: resolving the
+/// provider executable, the provider environment base and, for a task the
+/// candidate-input evaluator will verify, the pinned candidate Git. A
+/// failure there strands the committed entry RUNNING with only a daemon log
+/// line (ADR-0025 §3: deterministic failures refuse before admission).
+///
+/// The candidate-input decision needs the current policy fingerprint, which
+/// is a provider probe that must not run on every entry. So the structural
+/// check runs first, against the requirement's own policy pin (a cheap
+/// superset of the production decision), and the probe is paid only when the
+/// pinned Git is actually unavailable, a configuration that refuses the run
+/// anyway. Residual TOCTOU failures after this check stay the documented
+/// pre-attempt strand: reported at startup, recovered by explicit resume.
+fn background_setup_preflight(
+    composition: &ExecutionComposition,
+    task: Option<&task_domain::Task>,
+) -> Result<(), (BusinessErrorCode, String)> {
+    composition
+        .resolved_provider_executable()
+        .map_err(|detail| (BusinessErrorCode::ProviderUnavailable, detail))?;
+    composition
+        .provider_environment_base()
+        .map_err(|detail| (BusinessErrorCode::Internal, detail))?;
+    let (Err(detail), Some(task)) = (&composition.candidate_git_executable, task) else {
+        return Ok(());
+    };
+    let own_pin = task
+        .evidence_requirements()
+        .first()
+        .and_then(|requirement| requirement.policy_fingerprint.as_deref());
+    if !CandidateInputEvaluator::supports_task(task, own_pin) {
+        return Ok(());
+    }
+    let current_policy = composition
+        .planning_policy_fingerprint(task.id().as_str())
+        .ok();
+    if CandidateInputEvaluator::supports_task(task, current_policy.as_deref()) {
+        return Err((BusinessErrorCode::Internal, detail.clone()));
+    }
+    Ok(())
+}
+
 /// Cheap provider precheck without spawning: the configured executable
 /// must resolve. Version/auth surface later as typed attempt outcomes —
 /// this gate only refuses the structurally hopeless case before entry.
@@ -4865,6 +5065,155 @@ fn mint_id(prefix: &str) -> String {
         .unwrap_or(0);
     let counter = MINT_COUNTER.fetch_add(1, Ordering::SeqCst);
     format!("{prefix}-{millis}-{counter}")
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reap_candidate_snapshots(db_path: &Path) {
+    let Some(parent) = db_path
+        .parent()
+        .map(|path| path.join("candidate-input-snapshots"))
+    else {
+        return;
+    };
+    match std::fs::symlink_metadata(&parent) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            eprintln!(
+                "agentd: candidate snapshot maintenance unavailable ({:?})",
+                error.kind()
+            );
+            return;
+        }
+        Ok(_) => {}
+    }
+    if let Err(error) = crate::data_dir::ensure_data_dir(&parent) {
+        eprintln!("agentd: candidate snapshot maintenance refused: {error}");
+        return;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let owner_is_gone = |pid| {
+        rustix::process::Pid::from_raw(pid).is_some_and(|pid| {
+            rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+        })
+    };
+    if let Err(error) = reap_abandoned_snapshots(&parent, now.as_nanos(), owner_is_gone) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "agentd: candidate snapshot scan failed ({:?})",
+                error.kind()
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn reap_abandoned_snapshots(
+    parent: &Path,
+    now_nanos: u128,
+    owner_is_gone: impl Fn(i32) -> bool,
+) -> std::io::Result<()> {
+    const ORPHAN_GRACE: Duration = Duration::from_secs(120);
+    let container = parent.join("candidate-snapshots");
+    if !std::fs::symlink_metadata(&container)?.is_dir() {
+        return Err(std::io::Error::other(
+            "candidate snapshot container is not a directory",
+        ));
+    }
+    for entry in std::fs::read_dir(container)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(fields) = name.strip_prefix("candidate-snapshot-") else {
+            continue;
+        };
+        let mut fields = fields.split('-');
+        let (Some(created), Some(pid), Some(sequence), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if ![created, pid, sequence]
+            .iter()
+            .all(|field| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            continue;
+        }
+        let (Ok(created), Ok(pid), Ok(_)) = (
+            created.parse::<u128>(),
+            pid.parse::<i32>(),
+            sequence.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if pid <= 0
+            || now_nanos.saturating_sub(created) < ORPHAN_GRACE.as_nanos()
+            || !owner_is_gone(pid)
+        {
+            continue;
+        }
+        if let Err(error) = effect_capture_local::remove_candidate_snapshot(parent, name) {
+            eprintln!("agentd: abandoned candidate snapshot cleanup failed: {error}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", test))]
+#[test]
+fn abandoned_snapshot_reaper_preserves_live_recent_and_unknown_entries() {
+    let parent = tempfile::tempdir().unwrap();
+    let files = [evaluation::CandidateFile {
+        path: b"input.txt".to_vec(),
+        mode: 0o100644,
+        git_oid: None,
+        bytes: b"test snapshot".to_vec(),
+    }];
+    let now = Duration::from_secs(300).as_nanos();
+    let recent = Duration::from_secs(280).as_nanos();
+    let old = effect_capture_local::materialize_candidate_snapshot(
+        parent.path(),
+        "candidate-snapshot-1-12-0",
+        &files,
+    )
+    .unwrap();
+    let live = effect_capture_local::materialize_candidate_snapshot(
+        parent.path(),
+        "candidate-snapshot-1-13-0",
+        &files,
+    )
+    .unwrap();
+    let stranded_recently = effect_capture_local::materialize_candidate_snapshot(
+        parent.path(),
+        &format!("candidate-snapshot-{recent}-12-1"),
+        &files,
+    )
+    .unwrap();
+    let unknown = effect_capture_local::materialize_candidate_snapshot(
+        parent.path(),
+        "unknown-folder",
+        &files,
+    )
+    .unwrap();
+    reap_abandoned_snapshots(parent.path(), now, |pid| pid == 12).unwrap();
+    assert!(!old.exists());
+    for preserved in [live, stranded_recently, unknown] {
+        assert_eq!(
+            std::fs::read(preserved.join("input.txt")).unwrap(),
+            b"test snapshot"
+        );
+        effect_capture_local::remove_candidate_snapshot(
+            parent.path(),
+            preserved.file_name().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 // -- get -----------------------------------------------------------------
@@ -7276,6 +7625,83 @@ mod tests {
         assert_eq!(objects[0].1, "commit");
     }
 
+    /// Runs a self-contained `/bin/sh` stand-in through the real G6 and
+    /// Runner path as a candidate Git read. The Runner only authorizes the
+    /// exact canonical program and the sandbox does not let a wrapper exec
+    /// the real Git, so the stub cannot delegate to it.
+    fn run_candidate_git_stub(
+        suite: &str,
+        body: &str,
+        max_stdout: u64,
+    ) -> Result<CandidateProcessOutput, CheckError> {
+        let sandbox = Sandbox::named(suite);
+        seed_ready(&sandbox.db, "P-STUB", "T-STUB");
+        let stub = fixture_script(&sandbox.dir, "git-stub.sh", body)
+            .canonicalize()
+            .unwrap();
+        run_candidate_process(
+            &sandbox.db,
+            CandidateProcessRequest {
+                operation: CandidateG6Operation::GitRead,
+                task_id: "T-STUB".to_owned(),
+                execution_id: "E-STUB".to_owned(),
+                attempt_id: "A-STUB".to_owned(),
+                invocation_id: format!("candidate-{suite}"),
+                workspace: sandbox.repo.clone(),
+                filesystem_roots: vec![sandbox.repo.clone()],
+                executable: stub,
+                args: vec!["ls-files".into(), "--stage".into(), "-z".into()],
+                input: Vec::new(),
+                support_read: vec![sandbox.repo.clone()],
+                support_write: Vec::new(),
+                max_stdout,
+            },
+        )
+    }
+
+    /// Audit chunk:16@1-3150#1: `CheckError::Content` is for failures
+    /// attributable to repository content, and `integrity()` turns it into a
+    /// permanent `invalidate_candidate_operation`. A Git read killed by a
+    /// signal (OOM kill, resource pressure) does not depend on content.
+    #[test]
+    fn signal_killed_candidate_git_read_is_infrastructure_not_content() {
+        let result = run_candidate_git_stub("candidate-signal", "kill -9 $$\n", 16 * 1024 * 1024);
+        match result {
+            Ok(_) => panic!("a SIGKILLed process must not report success"),
+            Err(CheckError::Infrastructure(_)) => {}
+            Err(CheckError::Content(message)) => panic!(
+                "a signal-killed Git read was classified as repository content and would \
+                 permanently invalidate evidence: {message}"
+            ),
+        }
+    }
+
+    /// Output beyond the capture cap is a resource limit (a large but valid
+    /// index), not tampering: the read fails closed without invalidating.
+    #[test]
+    fn candidate_git_read_over_the_output_cap_is_infrastructure_not_content() {
+        let result =
+            run_candidate_git_stub("candidate-cap", "printf 'abcdefghijklmnopqrstuvwxyz'\n", 8);
+        match result {
+            Ok(_) => panic!("output above the cap must not be accepted"),
+            Err(CheckError::Infrastructure(_)) => {}
+            Err(CheckError::Content(message)) => {
+                panic!("an output-cap overrun was classified as content: {message}")
+            }
+        }
+    }
+
+    /// A Git read that exits with a failure code reports repository or
+    /// worktree state (for example a corrupt object store): still content.
+    #[test]
+    fn candidate_git_read_with_failure_exit_code_stays_content() {
+        let result = run_candidate_git_stub("candidate-exit", "exit 128\n", 16 * 1024 * 1024);
+        assert!(
+            matches!(result, Err(CheckError::Content(_))),
+            "a failing Git exit code reports repository state"
+        );
+    }
+
     #[test]
     fn provider_runtime_namespace_does_not_adopt_legacy_state() {
         let sandbox = Sandbox::named("provider-runtime-migration");
@@ -7569,6 +7995,142 @@ mod tests {
             .unwrap();
         replacement.mark_ready().unwrap();
         tasks.store_mut().save_task(&replacement).unwrap();
+    }
+
+    /// Seeds one candidate-input task and returns two compositions over the
+    /// same database: one with a usable pinned candidate Git, and one that
+    /// models a host without it (the state `resolve_candidate_git_executable`
+    /// composes on macOS without a pinned CLT/Xcode git).
+    fn candidate_task_with_and_without_pinned_git(
+        sandbox: &Sandbox,
+        project: &str,
+        task: &str,
+    ) -> (ExecutionComposition, ExecutionComposition) {
+        std::fs::create_dir_all(sandbox.repo.join("src")).unwrap();
+        std::fs::write(sandbox.repo.join("src/example.rs"), b"fn accepted() {}\n").unwrap();
+        git(&sandbox.repo, &["add", "src/example.rs"]);
+        git(&sandbox.repo, &["commit", "-q", "-m", "candidate content"]);
+        let fixture = fixture_script(
+            &sandbox.dir,
+            "success.sh",
+            "printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"candidate content ready\",\"session_id\":\"33333333-3333-3333-3333-333333333333\"}'; exit 0\n",
+        );
+        let compose = || {
+            sandbox
+                .composition(Some(fixture.clone()))
+                .with_candidate_evaluator_executable_override(candidate_test_evaluator_executable())
+        };
+        let mut available = compose();
+        available.candidate_git_executable = Ok(candidate_test_git_executable());
+        let current_policy = available
+            .planning_policy_fingerprint(task)
+            .expect("composition current policy resolves");
+        seed_candidate_ready(
+            &sandbox.db,
+            project,
+            task,
+            "src/example.rs",
+            "fn accepted()",
+            &current_policy,
+        );
+        let mut unavailable = compose();
+        unavailable.candidate_git_executable = Err(
+            "no pinned trusted Git executable is available for candidate-input reads".to_owned(),
+        );
+        (available, unavailable)
+    }
+
+    /// Audit `chunk:16@3050-6250#2`: `run` must refuse a candidate-input
+    /// task synchronously, before the entry commits, when the pinned
+    /// candidate Git is unavailable. Otherwise the committed entry answers
+    /// RUNNING and then fails deterministically in the background before any
+    /// cycle, stranding the task RUNNING with only a daemon log line.
+    #[test]
+    fn run_refuses_candidate_input_task_before_commit_when_pinned_git_is_unavailable() {
+        let sandbox = Sandbox::named("c16-candidate-git-run");
+        let (_, composition) = candidate_task_with_and_without_pinned_git(
+            &sandbox,
+            "P-C16-CANDIDATE-GIT-RUN",
+            "T-C16-CANDIDATE-GIT-RUN",
+        );
+
+        let (response, job) = run_via_dispatch(
+            &composition,
+            run_request("T-C16-CANDIDATE-GIT-RUN", &sandbox.repo),
+        );
+
+        assert!(job.is_none(), "a refused run spawns no background job");
+        match &response.payload {
+            Some(execution_core_response::Payload::Error(error)) => {
+                assert!(
+                    error.message.contains("candidate"),
+                    "refusal names the unavailable candidate Git: {error:?}"
+                );
+            }
+            other => panic!("run must refuse before the entry commits, got {other:?}"),
+        }
+        let store = storage_sqlite::SqliteStore::open(&sandbox.db).expect("open store");
+        let task = store
+            .get_task(&task_domain::TaskId::new("T-C16-CANDIDATE-GIT-RUN").unwrap())
+            .unwrap()
+            .expect("task exists");
+        assert_eq!(
+            task.state(),
+            TaskState::Ready,
+            "a refused run leaves the task READY, not stranded RUNNING"
+        );
+        assert!(
+            store
+                .get_execution(&ExecutionId::new("E-T-C16-CANDIDATE-GIT-RUN").unwrap())
+                .unwrap()
+                .is_none(),
+            "a refused run commits no execution"
+        );
+    }
+
+    /// Same invariant for the explicit recovery path: `resume` of a
+    /// pre-attempt strand must refuse synchronously instead of spawning a
+    /// background run that hits the same deterministic failure again.
+    #[test]
+    fn resume_refuses_candidate_input_strand_when_pinned_git_is_unavailable() {
+        let sandbox = Sandbox::named("c16-candidate-git-resume");
+        let (healthy, unavailable) = candidate_task_with_and_without_pinned_git(
+            &sandbox,
+            "P-C16-CANDIDATE-GIT-RESUME",
+            "T-C16-CANDIDATE-GIT-RESUME",
+        );
+        // A healthy daemon committed the entry, then died before its
+        // background half ran: the durable pre-attempt strand.
+        let (response, job) = run_via_dispatch(
+            &healthy,
+            run_request("T-C16-CANDIDATE-GIT-RESUME", &sandbox.repo),
+        );
+        let run = run_payload(&response);
+        drop(job);
+
+        let (response, job) = dispatch_execution(
+            &unavailable,
+            ExecutionCoreRequest {
+                payload: Some(execution_core_request::Payload::Resume(
+                    ResumeExecutionRequest {
+                        execution_id: run.execution_id.clone(),
+                        repository_path: sandbox.repo.to_string_lossy().into_owned(),
+                        repository_ref: "repo-local:composition".to_owned(),
+                        base_revision: String::new(),
+                    },
+                )),
+            },
+        );
+
+        assert!(job.is_none(), "a refused resume spawns no background job");
+        assert!(
+            matches!(
+                response.payload,
+                Some(execution_core_response::Payload::Error(_))
+            ),
+            "resume must refuse synchronously, got {:?}",
+            response.payload
+        );
     }
 
     /// TASK-0144 blocker (d): the full production candidate-input path —

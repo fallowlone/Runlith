@@ -19,7 +19,7 @@
 use std::path::{Component, Path};
 
 use crate::error::{DomainError, DomainResult};
-use crate::task::MAX_TASK_METADATA_ITEM_LEN;
+use crate::task::{is_unsafe_text_char, MAX_TASK_METADATA_ITEM_LEN};
 
 /// Closed prerequisite-kind registry, v1. Unknown kinds fail closed at
 /// every boundary; the registry grows only by ADR amendment.
@@ -72,6 +72,17 @@ impl Prerequisite {
     /// length-capped, no control characters) apply first, then per-kind
     /// shape rules (see [`PrerequisiteKind`]).
     pub fn new(kind: PrerequisiteKind, value: impl Into<String>) -> DomainResult<Self> {
+        let prerequisite = Self::restore(kind, value)?;
+        if prerequisite.value.chars().any(is_unsafe_text_char) {
+            return Err(DomainError::input(
+                "prerequisite value must not contain line separators or direction marks",
+            ));
+        }
+        Ok(prerequisite)
+    }
+
+    /// Decodes previously persisted values using their original validation.
+    pub fn restore(kind: PrerequisiteKind, value: impl Into<String>) -> DomainResult<Self> {
         let value = bounded_value(value.into())?;
         match kind {
             PrerequisiteKind::GitAncestorRef => validate_git_ref(&value)?,
@@ -186,6 +197,15 @@ fn validate_command_name(value: &str) -> DomainResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_values_refuse_direction_marks_and_line_separators() {
+        let kind = PrerequisiteKind::RepoFileExists;
+        for value in ["src/a\u{200f}b", "src/a\u{2028}b"] {
+            assert!(Prerequisite::new(kind, value).is_err());
+            assert_eq!(Prerequisite::restore(kind, value).unwrap().value(), value);
+        }
+    }
 
     #[test]
     fn kind_text_roundtrip() {

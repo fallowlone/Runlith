@@ -300,6 +300,61 @@ fn load_envelope(conn: &Connection, id: &EnvelopeId) -> Result<Option<SyncEnvelo
     row.map(envelope_from).transpose()
 }
 
+fn put_organization_on(
+    connection: &rusqlite::Connection,
+    o: &OrganizationRecord,
+) -> Result<(), OrgError> {
+    o.revalidate()?;
+    if let Some(existing) = load_organization(connection, &o.id)? {
+        if existing == *o {
+            return Ok(());
+        }
+        return Err(OrgError::Conflict(o.id.to_string()));
+    }
+    connection
+        .execute(
+            &format!("INSERT INTO organizations ({ORGANIZATION_COLUMNS}) VALUES (?1,?2,?3,?4)"),
+            params![
+                o.id.as_str(),
+                o.name,
+                o.state.as_str(),
+                u64_to_i64(o.created_at, "created_at")?,
+            ],
+        )
+        .map_err(backend)?;
+    Ok(())
+}
+
+fn put_membership_on(
+    connection: &rusqlite::Connection,
+    m: &MembershipRecord,
+) -> Result<(), OrgError> {
+    m.revalidate()?;
+    if let Some(existing) = load_membership(connection, &m.id)? {
+        if existing == *m {
+            return Ok(());
+        }
+        return Err(OrgError::Conflict(m.id.to_string()));
+    }
+    connection
+        .execute(
+            &format!(
+                "INSERT INTO org_memberships ({MEMBERSHIP_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7)"
+            ),
+            params![
+                m.id.as_str(),
+                m.org_id.as_str(),
+                m.account_id.as_str(),
+                m.team_id.as_ref().map(|t| t.as_str()),
+                m.role.as_str(),
+                m.state.as_str(),
+                u64_to_i64(m.created_at, "created_at")?,
+            ],
+        )
+        .map_err(backend)?;
+    Ok(())
+}
+
 impl OrgStorePort for SqliteStore {
     fn put_account(&mut self, a: &AccountRecord) -> Result<(), OrgError> {
         a.revalidate()?;
@@ -329,25 +384,30 @@ impl OrgStorePort for SqliteStore {
     }
 
     fn put_organization(&mut self, o: &OrganizationRecord) -> Result<(), OrgError> {
-        o.revalidate()?;
-        if let Some(existing) = load_organization(self.connection(), &o.id)? {
-            if existing == *o {
-                return Ok(());
-            }
-            return Err(OrgError::Conflict(o.id.to_string()));
+        put_organization_on(self.connection(), o)
+    }
+
+    fn put_organization_with_owner(
+        &mut self,
+        org: &OrganizationRecord,
+        owner: &MembershipRecord,
+    ) -> Result<(), OrgError> {
+        if owner.org_id != org.id
+            || owner.role != Role::Owner
+            || owner.team_id.is_some()
+            || !owner.is_active()
+        {
+            return Err(OrgError::InvalidInput(
+                "initial owner must belong to the organization".to_owned(),
+            ));
         }
-        self.connection()
-            .execute(
-                &format!("INSERT INTO organizations ({ORGANIZATION_COLUMNS}) VALUES (?1,?2,?3,?4)"),
-                params![
-                    o.id.as_str(),
-                    o.name,
-                    o.state.as_str(),
-                    u64_to_i64(o.created_at, "created_at")?,
-                ],
-            )
+        let tx = self
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(backend)?;
-        Ok(())
+        put_organization_on(&tx, org)?;
+        put_membership_on(&tx, owner)?;
+        tx.commit().map_err(backend)
     }
 
     fn load_organization(
@@ -432,30 +492,7 @@ impl OrgStorePort for SqliteStore {
     }
 
     fn put_membership(&mut self, m: &MembershipRecord) -> Result<(), OrgError> {
-        m.revalidate()?;
-        if let Some(existing) = load_membership(self.connection(), &m.id)? {
-            if existing == *m {
-                return Ok(());
-            }
-            return Err(OrgError::Conflict(m.id.to_string()));
-        }
-        self.connection()
-            .execute(
-                &format!(
-                    "INSERT INTO org_memberships ({MEMBERSHIP_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7)"
-                ),
-                params![
-                    m.id.as_str(),
-                    m.org_id.as_str(),
-                    m.account_id.as_str(),
-                    m.team_id.as_ref().map(|t| t.as_str()),
-                    m.role.as_str(),
-                    m.state.as_str(),
-                    u64_to_i64(m.created_at, "created_at")?,
-                ],
-            )
-            .map_err(backend)?;
-        Ok(())
+        put_membership_on(self.connection(), m)
     }
 
     fn load_membership(&self, id: &MembershipId) -> Result<Option<MembershipRecord>, OrgError> {

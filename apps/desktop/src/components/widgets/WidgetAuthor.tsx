@@ -5,7 +5,7 @@ import type { SourceType } from "../../lib/bindings/SourceType";
 import type { Span } from "../../lib/bindings/Span";
 import type { Widget } from "../../lib/bindings/Widget";
 import { api, toUiError } from "../../lib/api";
-import { failureText, isRepoName, REFRESH_OPTIONS, sourceMeta } from "../../lib/widgetText";
+import { draftStartErrorText, failureText, isRepoName, REFRESH_OPTIONS, sourceMeta } from "../../lib/widgetText";
 import { Icon } from "../Icon";
 
 const POLL_MS = 500;
@@ -64,17 +64,24 @@ export function WidgetAuthor({ span, onSpan, lastRepo, onAdd, onClose }: Props) 
   }, []);
 
   const poll = (jobId: string, startedAt: number): void => {
+    if (activeJob.current !== jobId) return;
+    const stopPolling = (problem: string): void => {
+      activeJob.current = null;
+      void api.widgetDraftCancel(jobId).catch(() => undefined);
+      setPhase({ name: "compose", problem, refused: false });
+    };
+    if (performance.now() - startedAt >= GIVE_UP_MS) {
+      stopPolling(failureText("timed_out", null));
+      return;
+    }
+    const pollAgain = (): void => {
+      window.setTimeout(() => poll(jobId, startedAt), POLL_MS);
+    };
     api.widgetDraftStatus(jobId).then(
       ({ data }) => {
         if (activeJob.current !== jobId) return;
         if (data.state === "running") {
-          if (Date.now() - startedAt > GIVE_UP_MS) {
-            void api.widgetDraftCancel(jobId).catch(() => undefined);
-            activeJob.current = null;
-            setPhase({ name: "compose", problem: failureText("timed_out", null), refused: false });
-            return;
-          }
-          window.setTimeout(() => poll(jobId, startedAt), POLL_MS);
+          pollAgain();
           return;
         }
         activeJob.current = null;
@@ -90,8 +97,10 @@ export function WidgetAuthor({ span, onSpan, lastRepo, onAdd, onClose }: Props) 
         }
       },
       (error: unknown) => {
-        activeJob.current = null;
-        setPhase({ name: "compose", problem: toUiError(error).message, refused: false });
+        if (activeJob.current !== jobId) return;
+        const { kind, message } = toUiError(error);
+        if (kind === "ambiguous" || kind === "unavailable" || kind === "internal") pollAgain();
+        else stopPolling(message);
       },
     );
   };
@@ -106,9 +115,9 @@ export function WidgetAuthor({ span, onSpan, lastRepo, onAdd, onClose }: Props) 
         }
         activeJob.current = data.jobId;
         setPhase({ name: "thinking", jobId: data.jobId });
-        poll(data.jobId, Date.now());
+        poll(data.jobId, performance.now());
       },
-      (error: unknown) => setPhase({ name: "compose", problem: toUiError(error).message, refused: false }),
+      (error: unknown) => setPhase({ name: "compose", problem: draftStartErrorText(toUiError(error)), refused: false }),
     );
   };
 

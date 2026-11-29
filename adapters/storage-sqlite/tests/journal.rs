@@ -430,6 +430,49 @@ fn creation_mutations_are_atomic_with_their_events() {
 }
 
 #[test]
+fn concurrent_dependency_writes_cannot_commit_a_cycle() {
+    use std::sync::Barrier;
+
+    let db = TestDb::new("concurrent-dep");
+    let mut store = db.open();
+    store.create_project(&project("P-1")).unwrap();
+    let mut second = db.open();
+    for i in 0..12 {
+        let a = draft_task("P-1", &format!("A-{i}"));
+        let b = draft_task("P-1", &format!("B-{i}"));
+        store.create_task(&a).unwrap();
+        store.create_task(&b).unwrap();
+        let edge = |task: &Task| {
+            new_event(
+                task,
+                TaskState::Draft,
+                TaskState::Draft,
+                EventType::DependencyAdded,
+            )
+        };
+        let start = Barrier::new(2);
+        let (forward, reverse) = std::thread::scope(|scope| {
+            let reverse = scope.spawn(|| {
+                start.wait();
+                second.add_dependency_with_event(b.id(), a.id(), &edge(&b))
+            });
+            start.wait();
+            let forward = store.add_dependency_with_event(a.id(), b.id(), &edge(&a));
+            (forward, reverse.join().unwrap())
+        });
+        assert!(
+            matches!(
+                (&forward, &reverse),
+                (Ok(_), Err(StorageError::InvalidGraph(_)))
+                    | (Err(StorageError::InvalidGraph(_)), Ok(_))
+            ),
+            "{forward:?}, {reverse:?}"
+        );
+    }
+    assert_eq!(journal_len(&store), 12);
+}
+
+#[test]
 fn dependency_mutation_is_atomic_with_its_event() {
     let db = TestDb::new("atomic-dep");
     let mut store = db.open();

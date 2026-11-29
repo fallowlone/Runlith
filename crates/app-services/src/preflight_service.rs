@@ -188,16 +188,21 @@ fn check_repo_file(repository_path: &str, relative: &str) -> PrerequisiteStatus 
         }
     };
     let candidate = root.join(relative);
-    if !candidate.exists() {
-        return PrerequisiteStatus::Failed {
-            reason: format!("repo-relative path {relative:?} does not exist"),
-        };
-    }
     match std::fs::canonicalize(&candidate) {
         Ok(resolved) if resolved.starts_with(&root) => PrerequisiteStatus::Satisfied,
         Ok(_) => PrerequisiteStatus::Failed {
             reason: format!("repo-relative path {relative:?} escapes the repository root"),
         },
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            PrerequisiteStatus::Failed {
+                reason: format!("repo-relative path {relative:?} does not exist"),
+            }
+        }
         Err(error) => PrerequisiteStatus::Indeterminate {
             reason: format!("cannot canonicalize repo-relative path: {error}"),
         },
@@ -230,7 +235,7 @@ fn command_found_in(name: &str, search_paths: &[PathBuf]) -> bool {
         .any(|dir| is_executable_file(&dir.join(name)))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -543,6 +548,25 @@ mod tests {
         assert!(matches!(
             report.findings()[1].status,
             PrerequisiteStatus::Failed { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_file_resolution_error_is_indeterminate() {
+        let dir = TempDir::new("repo-file-loop");
+        std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+
+        let report = check_prerequisites(
+            &FakeGit::happy(true),
+            dir.path().to_str().unwrap(),
+            &anchor(&dir),
+            &[prerequisite(PrerequisiteKind::RepoFileExists, "loop")],
+        );
+
+        assert!(matches!(
+            report.findings()[0].status,
+            PrerequisiteStatus::Indeterminate { .. }
         ));
     }
 
