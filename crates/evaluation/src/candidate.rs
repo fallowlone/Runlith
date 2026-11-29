@@ -293,6 +293,7 @@ impl CandidateIntegrityAssessment {
             || !valid_oid(&self.base_tree_oid)
             || !valid_oid(&self.candidate_commit_oid)
             || !valid_oid(&self.candidate_tree_oid)
+            || self.deletions.len() > MAX_CANDIDATE_ENTRIES
             || self
                 .deletions
                 .windows(2)

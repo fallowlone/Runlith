@@ -20,6 +20,49 @@ use task_domain::TaskId;
 use crate::dispatch::map_error;
 
 const LOCAL_DECIDER_PROVENANCE: &str = "authenticated-local-control-plane";
+const PAGE_ROWS: u32 = 64;
+const PAGE_BYTES: usize = ipc_transport::MAX_FRAME_BYTES - 128;
+
+fn list_pending<C: Clock>(
+    service: &HumanDecisionService<C>,
+    after_seq: Option<u64>,
+    version: u32,
+) -> HumanDecisionCoreResponse {
+    let Ok(mut after) = i64::try_from(after_seq.unwrap_or_default()) else {
+        return invalid_argument("human decision page cursor is out of range");
+    };
+    let mut page = ListHumanDecisionsResponse::default();
+    let mut bytes = 0;
+    'pages: loop {
+        let mut records = match service.pending_page(after, PAGE_ROWS + 1) {
+            Ok(records) => records,
+            Err(error) => return error_response(error),
+        };
+        let has_more = records.len() > PAGE_ROWS as usize;
+        records.truncate(PAGE_ROWS as usize);
+        for (seq, record) in records {
+            let decision = dto(record, version);
+            bytes += prost::encoding::message::encoded_len(1, &decision);
+            if bytes > PAGE_BYTES {
+                if after_seq.is_none() || page.decisions.is_empty() {
+                    return invalid_argument("pending human decisions exceed one IPC frame");
+                }
+                page.next_after_seq = Some(after as u64);
+                break 'pages;
+            }
+            page.decisions.push(decision);
+            after = seq;
+        }
+        if !has_more {
+            break;
+        }
+        if after_seq.is_some() {
+            page.next_after_seq = Some(after as u64);
+            break;
+        }
+    }
+    success(human_decision_core_response::Payload::ListPending(page))
+}
 
 pub fn dispatch<C: Clock>(
     service: &mut HumanDecisionService<C>,
@@ -28,18 +71,8 @@ pub fn dispatch<C: Clock>(
     negotiated_version: u32,
 ) -> HumanDecisionCoreResponse {
     match request.payload {
-        Some(human_decision_core_request::Payload::ListPending(_)) => {
-            match service.list_pending() {
-                Ok(records) => success(human_decision_core_response::Payload::ListPending(
-                    ListHumanDecisionsResponse {
-                        decisions: records
-                            .into_iter()
-                            .map(|record| dto(record, negotiated_version))
-                            .collect(),
-                    },
-                )),
-                Err(error) => error_response(error),
-            }
+        Some(human_decision_core_request::Payload::ListPending(request)) => {
+            list_pending(service, request.after_seq, negotiated_version)
         }
         Some(human_decision_core_request::Payload::Get(request)) => {
             let id = match request_id(&request.request_id) {

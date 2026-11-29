@@ -173,7 +173,10 @@ impl ReviewRecord {
         if !valid_id(&fields.task_id) {
             return Err(malformed("task id"));
         }
-        if fields.requirement_revision.is_empty() || fields.requirement_revision.len() > 1024 {
+        if fields.requirement_revision.is_empty()
+            || fields.requirement_revision.len() > 1024
+            || fields.requirement_revision.contains('\0')
+        {
             return Err(malformed("requirement revision"));
         }
         for (value, name) in [
@@ -206,7 +209,7 @@ impl ReviewRecord {
                 return Err(malformed(name));
             }
         }
-        if fields.rationale.len() > 4096 {
+        if fields.rationale.len() > 4096 || fields.rationale.contains('\0') {
             return Err(malformed("rationale"));
         }
         let evidence_refs = canonical_tokens(fields.evidence_refs, 128)
@@ -455,6 +458,8 @@ fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 1024
         && path.is_ascii()
+        && !path.contains('\0')
+        && path != "\u{1}"
         && !path.starts_with('/')
         && !path.contains('\\')
         && path
@@ -654,5 +659,18 @@ mod tests {
             ReviewRecord::restore(sample_fields(), &sha(b'z')),
             Err(ReviewError::FingerprintMismatch)
         ));
+    }
+
+    #[test]
+    fn record_fields_reserve_fingerprint_delimiters() {
+        let mut fields = sample_fields();
+        fields.rationale = "explanation\nwith a second line".to_owned();
+        let fingerprint = ReviewRecord::new(fields.clone()).unwrap().fingerprint;
+        assert!(ReviewRecord::restore(fields.clone(), &fingerprint).is_ok());
+        fields.rationale.push('\0');
+        assert!(ReviewRecord::new(fields).is_err());
+        let mut fields = sample_fields();
+        fields.changed_inputs.push("\u{1}".to_owned());
+        assert!(ReviewRecord::new(fields).is_err());
     }
 }

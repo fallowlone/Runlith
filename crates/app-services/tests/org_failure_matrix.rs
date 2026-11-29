@@ -105,7 +105,6 @@ fn revoked_member_refuses_after_store_reopen() {
             b"profile",
             &ORG_KEY,
             &secret,
-            [1u8; 24],
             1_200,
         ),
         Err(OrgError::RevokedMember(_))
@@ -143,7 +142,6 @@ fn tampered_envelope_variants_apply_nothing() {
             b"org-profile-v1",
             &ORG_KEY,
             &secret,
-            [1u8; 24],
             2_000,
         )
         .unwrap();
@@ -197,7 +195,6 @@ fn stale_revision_conflict_applies_nothing() {
             b"v1",
             &ORG_KEY,
             &secret,
-            [1u8; 24],
             2_000,
         )
         .unwrap();
@@ -209,7 +206,6 @@ fn stale_revision_conflict_applies_nothing() {
             b"v2",
             &ORG_KEY,
             &secret,
-            [2u8; 24],
             2_100,
         )
         .unwrap();
@@ -309,7 +305,6 @@ fn secret_in_envelope_probe_refuses_before_encryption() {
                         b"vault-material",
                         &ORG_KEY,
                         &secret,
-                        [1u8; 24],
                         2_000,
                     ),
                     Err(OrgError::SensitivityRefusal(_))
@@ -327,7 +322,6 @@ fn secret_in_envelope_probe_refuses_before_encryption() {
             b"private-profile",
             &ORG_KEY,
             &secret,
-            [1u8; 24],
             2_000,
         ),
         Err(OrgError::SensitivityRefusal(_))
@@ -343,7 +337,6 @@ fn secret_in_envelope_probe_refuses_before_encryption() {
             b"org-profile-v1",
             &ORG_KEY,
             &secret,
-            [3u8; 24],
             2_100,
         )
         .unwrap();
@@ -408,7 +401,6 @@ fn replay_and_impersonation_refuse() {
             b"org-profile-v1",
             &ORG_KEY,
             &secret,
-            [1u8; 24],
             2_000,
         )
         .unwrap();
@@ -430,12 +422,10 @@ fn replay_and_impersonation_refuse() {
     // Impersonation: member's id signed with an attacker's secret.
     let (attacker_secret, _) = keypair_from_secret(&[99u8; 32]).unwrap();
     let forged = org::model::SyncEnvelope::seal(org::model::SealRequest {
-        id: org::mint::mint_envelope_id(3_000, 7),
         org_id: org.id.clone(),
         author: &member_account,
         author_secret: &attacker_secret,
         org_key: &ORG_KEY,
-        nonce: [7u8; 24],
         kind: EnvelopeKind::OrgProfile,
         revision: 2,
         base_revision: 1,
@@ -467,7 +457,6 @@ fn two_store_dogfood_round_trip_survives_receiver_reopen() {
             b"dogfood-profile",
             &ORG_KEY,
             &secret,
-            [4u8; 24],
             2_000,
         )
         .unwrap();

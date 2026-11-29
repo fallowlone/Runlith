@@ -47,6 +47,23 @@ pub const DEFAULT_MAX_EXCERPT_CHARS: usize = 1000;
 
 /// Marker budget added past [`DEFAULT_MAX_EXCERPT_CHARS`].
 const MARKER_BUDGET_CHARS: usize = 64;
+const MAX_SKIPPED_SOURCES: usize = 512;
+
+#[derive(Default)]
+struct SkipReport {
+    kept: Vec<SkippedSource>,
+    omitted: u64,
+}
+
+impl SkipReport {
+    fn push(&mut self, source: SkippedSource) {
+        if self.kept.len() < MAX_SKIPPED_SOURCES {
+            self.kept.push(source);
+        } else {
+            self.omitted += 1;
+        }
+    }
+}
 
 /// Lexical engine. Construct with a revision backend; bounds are
 /// tunable for tests via [`LocalFinder::with_bounds`].
@@ -221,7 +238,7 @@ impl LocalFinder {
         &self,
         provenance: RepoProvenance,
         candidates: Vec<Candidate>,
-        skipped: Vec<SkippedSource>,
+        skipped: SkipReport,
         query: &FinderQuery,
     ) -> Result<SearchOutcome, FinderError> {
         // Defining files per matched term: the Rust files holding a
@@ -344,7 +361,8 @@ impl LocalFinder {
             hits: BoundedHits {
                 total_hits,
                 hits,
-                skipped,
+                skipped: skipped.kept,
+                skipped_omitted: skipped.omitted,
                 continuation,
             },
         })
@@ -634,7 +652,7 @@ impl RepoSearchPort for LocalFinder {
         let root_path = canonical.as_path();
         let terms: Vec<&str> = query.text().split_whitespace().collect();
         let mut candidates: Vec<Candidate> = Vec::new();
-        let mut skipped: Vec<SkippedSource> = Vec::new();
+        let mut skipped = SkipReport::default();
         for relative in Self::walk(root_path) {
             let relative = relative?;
             if let Some(skip) = reject_unrepresentable(&relative) {

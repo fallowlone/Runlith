@@ -154,6 +154,7 @@ fn assert_outcomes_equal(scan: &SearchOutcome, indexed: &SearchOutcome) {
         assert_eq!(left.reason, right.reason);
     }
     assert_eq!(scan.hits.skipped, indexed.hits.skipped);
+    assert_eq!(scan.hits.skipped_omitted, indexed.hits.skipped_omitted);
     assert_eq!(
         scan.hits.continuation.as_ref().map(|token| token.as_str()),
         indexed
@@ -162,6 +163,22 @@ fn assert_outcomes_equal(scan: &SearchOutcome, indexed: &SearchOutcome) {
             .as_ref()
             .map(|token| token.as_str())
     );
+}
+
+#[test]
+fn scan_and_index_report_a_bounded_prefix_and_exact_omissions() {
+    let filenames: Vec<_> = (0..600).map(|idx| format!("bin/{idx:04}")).collect();
+    let files: Vec<(&str, &[u8])> = filenames
+        .iter()
+        .map(|name| (name.as_str(), b"\0sample".as_slice()))
+        .collect();
+    let repo = ScratchRepo::with_files(&files);
+    let query = FinderQuery::new("sample", 10).unwrap();
+    let scan = scan_engine().search(&repo.root, &query).unwrap();
+    let index = indexed_engine().search(&repo.root, &query).unwrap();
+    assert_eq!(scan.hits.skipped.len(), 512);
+    assert_eq!(scan.hits.skipped_omitted, 88);
+    assert_eq!(index.hits, scan.hits);
 }
 
 #[test]

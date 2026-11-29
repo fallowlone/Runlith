@@ -94,7 +94,7 @@ fn trigger_planning(task: &str) -> control_request::Payload {
 fn list_pending_decisions() -> control_request::Payload {
     control_request::Payload::HumanDecisionCore(HumanDecisionCoreRequest {
         payload: Some(human_decision_core_request::Payload::ListPending(
-            ListHumanDecisionsRequest {},
+            ListHumanDecisionsRequest::default(),
         )),
     })
 }

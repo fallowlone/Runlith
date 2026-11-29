@@ -109,7 +109,7 @@ impl<C: Clock> BindingService<C> {
     ) -> BindingServiceResult<BoundEvidenceRequirement> {
         let task_id = TaskId::new(input.task_id.clone())
             .map_err(|_| BindingServiceError::TaskNotFound(input.task_id.clone()))?;
-        let mut task = self
+        let task = self
             .store
             .get_task(&task_id)?
             .ok_or_else(|| BindingServiceError::TaskNotFound(input.task_id.clone()))?;
@@ -171,20 +171,9 @@ impl<C: Clock> BindingService<C> {
             proof.input_digest(),
             proven_at,
         )?;
-        let mut requirements = task.evidence_requirements().to_vec();
-        let position = requirements
-            .iter()
-            .position(|requirement| requirement.criterion_id == input.criterion_id)
-            .ok_or_else(|| BindingServiceError::CriterionNotFound(input.criterion_id.clone()))?;
-        requirements[position] = bound.requirement.clone();
-        task.define_evidence_requirements(requirements)
-            .map_err(|error| {
-                BindingServiceError::Binding(RequirementBindingError::InvalidRequirementShape(
-                    error.to_string(),
-                ))
-            })?;
         self.store.save_task_with_binding_proof(
             &task,
+            &bound.requirement,
             &BindingProofConsumption {
                 nonce: proof.nonce().to_owned(),
                 task_id: input.task_id.clone(),

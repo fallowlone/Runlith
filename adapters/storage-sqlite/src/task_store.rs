@@ -405,16 +405,45 @@ impl SqliteStore {
     /// orphaned proof binds nothing by itself.
     pub fn save_task_with_binding_proof(
         &mut self,
-        task: &Task,
+        expected: &Task,
+        requirement: &EvidenceRequirement,
         consumption: &BindingProofConsumption,
     ) -> StorageResult<()> {
-        self.require_project(task.project_id())?;
-        self.require_dependency_targets(task)?;
-        let snapshot = task.snapshot();
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        save_task_rows(&transaction, &snapshot)?;
+        let mut task = load_task(&transaction, expected.id())?
+            .filter(|current| current == expected && current.state() == TaskState::Draft)
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation(
+                    "task changed while evidence binding awaited confirmation".to_owned(),
+                )
+            })?;
+        if task.id().as_str() != consumption.task_id
+            || requirement.criterion_id != consumption.criterion_id
+        {
+            return Err(StorageError::ConstraintViolation(
+                "binding proof consumption does not match the task and criterion".to_owned(),
+            ));
+        }
+        let mut requirements = task.evidence_requirements().to_vec();
+        let target = requirements
+            .iter_mut()
+            .find(|candidate| {
+                candidate.criterion_id == requirement.criterion_id && candidate.params.is_empty()
+            })
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation(
+                    "binding criterion is missing or already bound".to_owned(),
+                )
+            })?;
+        target.params.clone_from(&requirement.params);
+        target
+            .policy_fingerprint
+            .clone_from(&requirement.policy_fingerprint);
+        task.define_evidence_requirements(requirements)
+            .map_err(|error| StorageError::ConstraintViolation(error.to_string()))?;
+        save_task_rows(&transaction, &task.snapshot())?;
         transaction
             .execute(
                 "INSERT INTO binding_proof_consumption

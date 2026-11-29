@@ -1,11 +1,11 @@
 //! ADR-0047 organization vocabulary: local account / organization /
 //! team / membership identity with role authority, layered org policy,
-//! server-blind sync envelopes, and the usage quota ledger. Pure;
+//! server-blind sync envelopes, and the usage quota ledger.
 //! private keys are inputs to signing only and never stored in records.
 use std::fmt;
 
 use chacha20poly1305::{AeadInOut, KeyInit, XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 pub const MAX_TEXT_CHARS: usize = 1024;
@@ -748,12 +748,10 @@ pub fn sum_cost_in_window(
 /// Inputs for sealing one sync envelope. Secrets and the org key are
 /// borrowed for this call only and never stored in the record.
 pub struct SealRequest<'a> {
-    pub id: EnvelopeId,
     pub org_id: OrganizationId,
     pub author: &'a AccountRecord,
     pub author_secret: &'a [u8; 32],
     pub org_key: &'a [u8; 32],
-    pub nonce: [u8; 24],
     pub kind: EnvelopeKind,
     pub revision: u64,
     pub base_revision: u64,
@@ -819,8 +817,14 @@ impl SyncEnvelope {
                 "plaintext exceeds size bound".to_owned(),
             ));
         }
+        let mut nonce = [0; 24];
+        getrandom::fill(&mut nonce).map_err(|_| OrgError::BackendFailure {
+            detail: "envelope nonce generation failed".to_owned(),
+        })?;
+        let mut id_bytes = [0; 16];
+        id_bytes.copy_from_slice(&nonce[..16]);
         let mut envelope = Self {
-            id: req.id,
+            id: crate::mint::mint_envelope_id(req.created_at, u128::from_be_bytes(id_bytes)),
             org_id: req.org_id,
             author_account_id: req.author.id.clone(),
             kind: req.kind,
@@ -828,7 +832,7 @@ impl SyncEnvelope {
             base_revision: req.base_revision,
             max_sensitivity: req.max_sensitivity,
             cipher_suite: CipherSuite::XChaCha20Poly1305Ed25519,
-            nonce: req.nonce,
+            nonce,
             ciphertext: Vec::new(),
             signature: [0u8; 64],
             created_at: req.created_at,
@@ -836,7 +840,7 @@ impl SyncEnvelope {
         let mut ciphertext = req.plaintext.to_vec();
         XChaCha20Poly1305::new(req.org_key.into())
             .encrypt_in_place(
-                &XNonce::from(req.nonce),
+                &XNonce::from(nonce),
                 &envelope.header_bytes(),
                 &mut ciphertext,
             )
@@ -853,11 +857,22 @@ impl SyncEnvelope {
     }
 
     fn header_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64);
-        out.extend_from_slice(self.org_id.as_str().as_bytes());
+        let mut out = b"runlith-org-envelope/v2\0".to_vec();
+        for field in [
+            self.id.as_str(),
+            self.org_id.as_str(),
+            self.author_account_id.as_str(),
+            self.kind.as_str(),
+            self.max_sensitivity.as_str(),
+            self.cipher_suite.as_str(),
+        ] {
+            out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            out.extend_from_slice(field.as_bytes());
+        }
         out.extend_from_slice(&self.revision.to_be_bytes());
         out.extend_from_slice(&self.base_revision.to_be_bytes());
-        out.extend_from_slice(self.kind.as_str().as_bytes());
+        out.extend_from_slice(&self.created_at.to_be_bytes());
+        out.extend_from_slice(&self.nonce);
         out
     }
 
@@ -880,7 +895,7 @@ impl SyncEnvelope {
             return false;
         };
         verifying
-            .verify(
+            .verify_strict(
                 &self.signing_message(),
                 &Signature::from_bytes(&self.signature),
             )

@@ -43,7 +43,10 @@ message HumanDecisionDto {
   optional uint64 consumed_at_ms = 24;
 }
 
-message ListHumanDecisionsRequest {}
+message ListHumanDecisionsRequest {
+  // Set to zero for the first bounded page. Older clients omit this field.
+  optional uint64 after_seq = 1;
+}
 
 message GetHumanDecisionRequest {
   string request_id = 1;
@@ -146,6 +149,7 @@ message HumanDecisionCoreRequest {
 
 message ListHumanDecisionsResponse {
   repeated HumanDecisionDto decisions = 1;
+  optional uint64 next_after_seq = 2;
 }
 
 message GetHumanDecisionResponse {

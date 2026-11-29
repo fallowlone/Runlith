@@ -151,7 +151,7 @@ fn page_response(page: FinderPage) -> FinderCoreResponse {
                 .continuation
                 .map(|token| token.as_str().to_owned())
                 .unwrap_or_default(),
-            skipped_omitted: 0,
+            skipped_omitted: page.skipped_omitted,
         },
         skipped,
     )
@@ -159,11 +159,13 @@ fn page_response(page: FinderPage) -> FinderCoreResponse {
 
 /// Attaches as many `skipped` entries as the reply budget allows and
 /// counts the rest in `skipped_omitted`. Hits are bounded by the query
-/// limit and the skipped list only by repository content, so the list
+/// limit and the skipped list by the adapter, so the list
 /// gives way first; a page whose hits alone exceed one frame becomes a
 /// typed error rather than an unsendable reply (which would drop the
 /// connection and make every retry fail the same way).
 fn bound_page(mut page: FinderPageResponse, skipped: Vec<FinderSkipped>) -> FinderCoreResponse {
+    let prior_omissions = page.skipped_omitted;
+    page.skipped_omitted = prior_omissions.saturating_add(skipped.len() as u64);
     let base = page.encoded_len();
     if base > FRAME_PAYLOAD_LIMIT {
         return error_response(
@@ -187,7 +189,7 @@ fn bound_page(mut page: FinderPageResponse, skipped: Vec<FinderSkipped>) -> Find
         }
     }
     page.skipped = kept;
-    page.skipped_omitted = omitted;
+    page.skipped_omitted = prior_omissions.saturating_add(omitted);
     FinderCoreResponse {
         payload: Some(finder_core_response::Payload::Page(page)),
     }
@@ -391,6 +393,24 @@ mod tests {
             Some(finder_core_response::Payload::Error(error)) => error,
             other => panic!("expected error payload, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wire_budget_counts_omissions_from_both_layers() {
+        let source = FinderSkipped {
+            path: "x".repeat(1024),
+            ..Default::default()
+        };
+        let response = bound_page(
+            FinderPageResponse {
+                skipped_omitted: 37,
+                ..Default::default()
+            },
+            vec![source; 512],
+        );
+        let page = page_of(&response);
+        assert!(!page.skipped.is_empty() && page.skipped.len() < 512);
+        assert_eq!(page.skipped.len() as u64 + page.skipped_omitted, 549);
     }
 
     #[test]

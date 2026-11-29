@@ -199,25 +199,21 @@ fn envelope_seal_accept_roundtrip_and_all_refusals() {
     let o = org();
     let (owner_acct, owner_secret) = account(1, 1);
     let owner = membership(1, &o.id, &owner_acct.id, Role::Owner);
-    let seal =
-        |id_seq: u128, base: u64, rev: u64, kind: EnvelopeKind, sens: Sensitivity, pt: &[u8]| {
-            SyncEnvelope::seal(SealRequest {
-                id: mint_envelope_id(1_000, id_seq),
-                org_id: o.id.clone(),
-                author: &owner_acct,
-                author_secret: &owner_secret,
-                org_key: &ORG_KEY,
-                nonce: [9u8; 24],
-                kind,
-                revision: rev,
-                base_revision: base,
-                max_sensitivity: sens,
-                plaintext: pt,
-                created_at: 2_000,
-            })
-        };
+    let seal = |base: u64, rev: u64, kind: EnvelopeKind, sens: Sensitivity, pt: &[u8]| {
+        SyncEnvelope::seal(SealRequest {
+            org_id: o.id.clone(),
+            author: &owner_acct,
+            author_secret: &owner_secret,
+            org_key: &ORG_KEY,
+            kind,
+            revision: rev,
+            base_revision: base,
+            max_sensitivity: sens,
+            plaintext: pt,
+            created_at: 2_000,
+        })
+    };
     let env = seal(
-        1,
         0,
         1,
         EnvelopeKind::OrgProfile,
@@ -237,7 +233,7 @@ fn envelope_seal_accept_roundtrip_and_all_refusals() {
 
     // SECRET plaintext refuses at construction, before encryption (C-3).
     assert!(matches!(
-        seal(2, 0, 1, EnvelopeKind::OrgProfile, Sensitivity::Secret, b"x"),
+        seal(0, 1, EnvelopeKind::OrgProfile, Sensitivity::Secret, b"x"),
         Err(OrgError::SensitivityRefusal(_))
     ));
     // Stale base refuses as Conflict (C-7); revision must be base+1.
@@ -279,6 +275,18 @@ fn envelope_seal_accept_roundtrip_and_all_refusals() {
     let (other_acct, _) = account(5, 5);
     assert!(!env.verify_signature(&other_acct));
     assert!(env.verify_signature(&owner_acct));
+    let metadata_updates: [fn(&mut SyncEnvelope); 4] = [
+        |env| env.max_sensitivity = Sensitivity::Public,
+        |env| env.id = mint_envelope_id(5_000, 42),
+        |env| env.created_at += 1,
+        |env| env.nonce[0] ^= 1,
+    ];
+    for update in metadata_updates {
+        let mut different_header = env.clone();
+        update(&mut different_header);
+        assert!(!different_header.verify_signature(&owner_acct));
+        assert!(different_header.open(&ORG_KEY).is_err());
+    }
 }
 
 #[test]
@@ -288,12 +296,10 @@ fn the_maximum_plaintext_round_trips_with_its_authentication_tag() {
     let (author, secret) = account(1, 1);
     let plaintext = vec![b'x'; MAX_PLAINTEXT_BYTES];
     let envelope = SyncEnvelope::seal(SealRequest {
-        id: mint_envelope_id(1_000, 1),
         org_id: org().id,
         author: &author,
         author_secret: &secret,
         org_key: &ORG_KEY,
-        nonce: [17; 24],
         kind: EnvelopeKind::OrgProfile,
         revision: 1,
         base_revision: 0,

@@ -52,7 +52,9 @@ async fn main() -> ExitCode {
         Some("widget") => cmd_widget(args.collect()).await,
         Some("daemon") => cmd_daemon(args.collect()).await,
         _ => {
-            eprintln!("usage: agentctl <start|ping|shutdown|daemon|routine|project|task|execution|approval|human-decision|planning|vault|find|memory|widget> ...");
+            eprintln!(
+                "usage: agentctl <start|ping|shutdown|daemon|routine|project|task|execution|approval|human-decision|planning|vault|find|memory|widget> ..."
+            );
             eprintln!("  {}", vault::USAGE);
             eprintln!("  {}", agentctl::WIDGET_USAGE);
             eprintln!("  agentctl project create <id> <name>");
@@ -64,11 +66,17 @@ async fn main() -> ExitCode {
             eprintln!("  agentctl task list <project-id>");
             eprintln!("  agentctl task dependency add <task-id> <depends-on-id>");
             eprintln!("  agentctl task dependency list <task-id>");
-            eprintln!("  agentctl task <ready|claim|start|resume|block|submit|review|verify-begin|verify-fail|verify-succeed> <id> [reason]");
-            eprintln!("  agentctl execution run <task-id> <repository-path> [--rev <R>] [--ref <name>] [--execution <E>] [--attempt <A>] [--detach]");
+            eprintln!(
+                "  agentctl task <ready|claim|start|resume|block|submit|review|verify-begin|verify-fail|verify-succeed> <id> [reason]"
+            );
+            eprintln!(
+                "  agentctl execution run <task-id> <repository-path> [--rev <R>] [--ref <name>] [--execution <E>] [--attempt <A>] [--detach]"
+            );
             eprintln!("  agentctl execution status <execution-id>");
             eprintln!("  agentctl execution cancel <execution-id>");
-            eprintln!("  agentctl execution resume <execution-id> <repository-path> [--ref <name>] [--rev <R>]");
+            eprintln!(
+                "  agentctl execution resume <execution-id> <repository-path> [--ref <name>] [--rev <R>]"
+            );
             eprintln!("  agentctl approval get <approval-request-id>");
             eprintln!("  agentctl approval decide <approval-request-id> <approve|deny>");
             eprintln!("  agentctl human-decision list");
@@ -77,13 +85,19 @@ async fn main() -> ExitCode {
                 "  agentctl human-decision decide <request-id> <resume|replan|abort|takeover>"
             );
             eprintln!("  agentctl human-decision takeover-apply <request-id> <expires-at-ms>");
-            eprintln!("  agentctl human-decision takeover-append <record-id> [--actions <text>] [--uncertainty <text>] [--question <text>] [--resulting-revision <n>] [--sensitivity <label>]");
+            eprintln!(
+                "  agentctl human-decision takeover-append <record-id> [--actions <text>] [--uncertainty <text>] [--question <text>] [--resulting-revision <n>] [--sensitivity <label>]"
+            );
             eprintln!("  agentctl human-decision takeover-render <record-id>");
             eprintln!("  agentctl human-decision takeover-reconcile [<task-id>]");
             eprintln!("  agentctl planning trigger <task-id> <branch-id> <evidence-ref>");
             eprintln!("  agentctl planning apply <human-decision-id>");
-            eprintln!("  agentctl find query <repository-path> <text...> [--scope <dir>] [--limit <n>] [--continuation <token>] [--format text|json]");
-            eprintln!("  agentctl find show <repository-path> <evidence-id> [--context <n>] [--format text|json]");
+            eprintln!(
+                "  agentctl find query <repository-path> <text...> [--scope <dir>] [--limit <n>] [--continuation <token>] [--format text|json]"
+            );
+            eprintln!(
+                "  agentctl find show <repository-path> <evidence-id> [--context <n>] [--format text|json]"
+            );
             ExitCode::FAILURE
         }
     }
@@ -190,7 +204,10 @@ async fn cmd_shutdown() -> ExitCode {
 }
 
 fn fail(error: &ClientError) -> ExitCode {
-    eprintln!("agentctl: failed: {error}");
+    eprintln!(
+        "agentctl: failed: {}",
+        agentctl::terminal_field(&error.to_string())
+    );
     ExitCode::FAILURE
 }
 
@@ -351,7 +368,7 @@ fn print_response(response: TaskCoreResponse) -> ExitCode {
             eprintln!(
                 "error {}: {}",
                 business_error_name(error.code),
-                error.message
+                agentctl::terminal_field(&error.message)
             );
             ExitCode::FAILURE
         }
@@ -489,7 +506,7 @@ async fn run_create_planned_task(
             eprintln!(
                 "error {}: {}",
                 business_error_name(error.code),
-                error.message
+                agentctl::terminal_field(&error.message)
             );
             ExitCode::FAILURE
         }
@@ -648,14 +665,14 @@ fn print_policy_response(response: PolicyCoreResponse) -> ExitCode {
             eprintln!(
                 "error {}: {}",
                 business_error_name(error.code),
-                error.message
+                agentctl::terminal_field(&error.message)
             );
             return ExitCode::FAILURE;
         }
         None => {
             return fail(&ClientError::PolicyAmbiguous(
                 "daemon sent an empty approval response".to_owned(),
-            ))
+            ));
         }
     };
     let Some(approval) = approval else {
@@ -695,9 +712,15 @@ fn print_approval_capability(label: &str, capability: ipc_contracts::proto::Appr
     match capability.workspace {
         Some(workspace) => println!(
             "{label} {} workspace={} scope={}",
-            capability.kind, workspace, capability.scope
+            capability.kind,
+            agentctl::terminal_field(&workspace),
+            agentctl::terminal_field(&capability.scope)
         ),
-        None => println!("{label} {} scope={}", capability.kind, capability.scope),
+        None => println!(
+            "{label} {} scope={}",
+            capability.kind,
+            agentctl::terminal_field(&capability.scope)
+        ),
     }
 }
 
@@ -778,7 +801,7 @@ fn human_decision_request(args: &[String]) -> Result<HumanDecisionCoreRequest, (
     match args {
         [verb] if verb == "list" => Ok(HumanDecisionCoreRequest {
             payload: Some(human_decision_core_request::Payload::ListPending(
-                ListHumanDecisionsRequest {},
+                ListHumanDecisionsRequest { after_seq: Some(0) },
             )),
         }),
         [verb, request_id] if verb == "get" && !request_id.trim().is_empty() => {
@@ -860,7 +883,10 @@ async fn cmd_human_decision(args: Vec<String>) -> ExitCode {
         Ok(request) => request,
         Err(_) => return usage_human_decision(),
     };
-    run_human_decision(&endpoint, request).await
+    run_human_decision(request, async |request| {
+        agentctl::human_decision_request(&endpoint, spawn_sibling_daemon, request).await
+    })
+    .await
 }
 
 #[cfg(windows)]
@@ -873,25 +899,40 @@ async fn cmd_human_decision(args: Vec<String>) -> ExitCode {
         Ok(request) => request,
         Err(_) => return usage_human_decision(),
     };
-    run_human_decision(&pipe_name, request).await
+    run_human_decision(request, async |request| {
+        agentctl::human_decision_request(&pipe_name, spawn_sibling_daemon, request).await
+    })
+    .await
 }
 
-#[cfg(unix)]
 async fn run_human_decision(
-    endpoint: &ipc_transport::platform::unix::UnixEndpoint,
-    request: HumanDecisionCoreRequest,
+    mut request: HumanDecisionCoreRequest,
+    mut send: impl AsyncFnMut(
+        HumanDecisionCoreRequest,
+    ) -> Result<HumanDecisionCoreResponse, ClientError>,
 ) -> ExitCode {
-    match agentctl::human_decision_request(endpoint, spawn_sibling_daemon, request).await {
-        Ok(response) => print_human_decision_response(response),
-        Err(error) => fail(&error),
-    }
-}
-
-#[cfg(windows)]
-async fn run_human_decision(pipe_name: &str, request: HumanDecisionCoreRequest) -> ExitCode {
-    match agentctl::human_decision_request(pipe_name, spawn_sibling_daemon, request).await {
-        Ok(response) => print_human_decision_response(response),
-        Err(error) => fail(&error),
+    loop {
+        let response = match send(request.clone()).await {
+            Ok(response) => response,
+            Err(error) => return fail(&error),
+        };
+        let (
+            Some(human_decision_core_request::Payload::ListPending(query)),
+            Some(human_decision_core_response::Payload::ListPending(page)),
+        ) = (&mut request.payload, &response.payload)
+        else {
+            return print_human_decision_response(response);
+        };
+        let Some(next) = page.next_after_seq else {
+            return print_human_decision_response(response);
+        };
+        if next <= query.after_seq.unwrap_or_default() || page.decisions.is_empty() {
+            return fail(&ClientError::HumanDecisionAmbiguous(
+                "daemon returned a non-advancing human decision page".to_owned(),
+            ));
+        }
+        print_human_decision_response(response);
+        query.after_seq = Some(next);
     }
 }
 
@@ -954,7 +995,10 @@ fn print_human_decision_response(response: HumanDecisionCoreResponse) -> ExitCod
                 packet.plan_head,
                 packet.lease_id.as_deref().unwrap_or("-")
             );
-            println!("blockers {}", packet.blockers.join(","));
+            println!(
+                "blockers {}",
+                agentctl::terminal_field(&packet.blockers.join(","))
+            );
             print_authored("actions", packet.actions);
             print_authored("uncertainty", packet.uncertainty);
             print_authored("question", packet.question);
@@ -970,7 +1014,7 @@ fn print_human_decision_response(response: HumanDecisionCoreResponse) -> ExitCod
             eprintln!(
                 "error {}: {}",
                 business_error_name(error.code),
-                error.message
+                agentctl::terminal_field(&error.message)
             );
             ExitCode::FAILURE
         }
@@ -1022,7 +1066,10 @@ fn print_human_decision(decision: HumanDecisionDto) {
         decision.plan_head,
         decision.planning_input_snapshot_id
     );
-    println!("scope {}", decision.affected_scope.join(","));
+    println!(
+        "scope {}",
+        agentctl::terminal_field(&decision.affected_scope.join(","))
+    );
     println!(
         "options {}",
         decision
@@ -1105,7 +1152,9 @@ async fn cmd_planning(args: Vec<String>) -> ExitCode {
     let request = match planning_request(&args) {
         Ok(value) => value,
         Err(()) => {
-            eprintln!("usage: agentctl planning trigger <task-id> <branch-id> <evidence-ref> | apply <human-decision-id>");
+            eprintln!(
+                "usage: agentctl planning trigger <task-id> <branch-id> <evidence-ref> | apply <human-decision-id>"
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -1120,12 +1169,15 @@ async fn cmd_planning(args: Vec<String>) -> ExitCode {
                         .revision_seq
                         .map_or_else(|| "-".to_owned(), |value| value.to_string()),
                     operation.human_decision_request_id.unwrap_or_default(),
-                    operation.detail
+                    agentctl::terminal_field(&operation.detail)
                 );
                 ExitCode::SUCCESS
             }
             Some(planning_core_response::Payload::Error(error)) => {
-                eprintln!("agentctl: planning request failed: {}", error.message);
+                eprintln!(
+                    "agentctl: planning request failed: {}",
+                    agentctl::terminal_field(&error.message)
+                );
                 ExitCode::FAILURE
             }
             None => fail(&ClientError::PlanningAmbiguous(
@@ -1339,10 +1391,13 @@ async fn cmd_org_seal(
         org_core_request, OrgAccountIdRequest, OrgCoreRequest, OrgIdRequest,
     };
     let flag = |name: &str| args.windows(2).find(|p| p[0] == name).map(|p| p[1].clone());
-    let (Some(account_id), Some(org_id), Some(nonce), Some(kind), Some(sensitivity)) = (
+    if args.iter().any(|arg| arg == "--nonce") {
+        eprintln!("org sync seal generates its own nonce");
+        return ExitCode::FAILURE;
+    }
+    let (Some(account_id), Some(org_id), Some(kind), Some(sensitivity)) = (
         flag("--account"),
         flag("--org"),
-        flag("--nonce"),
         flag("--kind"),
         flag("--sensitivity"),
     ) else {
@@ -1422,7 +1477,6 @@ async fn cmd_org_seal(
         &secret,
         &org_id,
         &org_key,
-        &nonce,
         &kind,
         &sensitivity,
         &text,
@@ -1768,7 +1822,9 @@ const RUN_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(420)
 
 fn usage_execution() -> ExitCode {
     eprintln!("usage: agentctl execution <run|status|cancel|resume> ...");
-    eprintln!("  agentctl execution run <task-id> <repository-path> [--rev <R>] [--ref <name>] [--execution <E>] [--attempt <A>] [--detach]");
+    eprintln!(
+        "  agentctl execution run <task-id> <repository-path> [--rev <R>] [--ref <name>] [--execution <E>] [--attempt <A>] [--detach]"
+    );
     eprintln!("  agentctl execution status <execution-id>");
     eprintln!("  agentctl execution cancel <execution-id>");
     eprintln!(
@@ -1997,7 +2053,10 @@ async fn run_and_maybe_wait(
     {
         Ok(response) => response,
         Err(error) => {
-            eprintln!("agentctl: failed: {error}");
+            eprintln!(
+                "agentctl: failed: {}",
+                agentctl::terminal_field(&error.to_string())
+            );
             eprintln!("agentctl: re-probe with: agentctl execution status {execution_id}");
             return ExitCode::FAILURE;
         }
@@ -2029,7 +2088,10 @@ async fn run_and_maybe_wait(
     {
         Ok(response) => response,
         Err(error) => {
-            eprintln!("agentctl: failed: {error}");
+            eprintln!(
+                "agentctl: failed: {}",
+                agentctl::terminal_field(&error.to_string())
+            );
             eprintln!("agentctl: re-probe with: agentctl execution status {execution_id}");
             return ExitCode::FAILURE;
         }
@@ -2073,7 +2135,10 @@ async fn wait_for_terminal(
                 }
             }
             Err(error) => {
-                eprintln!("agentctl: status poll failed: {error}");
+                eprintln!(
+                    "agentctl: status poll failed: {}",
+                    agentctl::terminal_field(&error.to_string())
+                );
                 eprintln!("agentctl: re-query with: agentctl execution status {execution_id}");
                 return ExitCode::FAILURE;
             }
@@ -2104,7 +2169,10 @@ async fn wait_for_terminal(pipe_name: &str, execution_id: &str) -> ExitCode {
                 }
             }
             Err(error) => {
-                eprintln!("agentctl: status poll failed: {error}");
+                eprintln!(
+                    "agentctl: status poll failed: {}",
+                    agentctl::terminal_field(&error.to_string())
+                );
                 eprintln!("agentctl: re-query with: agentctl execution status {execution_id}");
                 return ExitCode::FAILURE;
             }
@@ -2187,21 +2255,29 @@ fn print_execution_response(response: &ExecutionCoreResponse, direct: bool) -> E
             if get.workspace_path.is_empty() {
                 println!("workspace -");
             } else {
-                println!("workspace {}", get.workspace_path);
+                println!(
+                    "workspace {}",
+                    agentctl::terminal_field(&get.workspace_path)
+                );
             }
             if !get.provider_ref.is_empty() {
-                println!("provider {}", get.provider_ref);
+                println!("provider {}", agentctl::terminal_field(&get.provider_ref));
             }
             for attempt in &get.attempts {
                 if attempt.detail.is_empty() {
                     println!(
                         "attempt {} {} {}",
-                        attempt.attempt_id, attempt.outcome, attempt.provider_ref
+                        attempt.attempt_id,
+                        attempt.outcome,
+                        agentctl::terminal_field(&attempt.provider_ref)
                     );
                 } else {
                     println!(
                         "attempt {} {} {} {}",
-                        attempt.attempt_id, attempt.outcome, attempt.provider_ref, attempt.detail
+                        attempt.attempt_id,
+                        attempt.outcome,
+                        agentctl::terminal_field(&attempt.provider_ref),
+                        agentctl::terminal_field(&attempt.detail)
                     );
                 }
             }
@@ -2214,7 +2290,7 @@ fn print_execution_response(response: &ExecutionCoreResponse, direct: bool) -> E
                 cancel.execution_id, cancel.run_state, cancel.cancel_requested
             );
             if !cancel.detail.is_empty() {
-                println!("{}", cancel.detail);
+                println!("{}", agentctl::terminal_field(&cancel.detail));
             }
             ExitCode::SUCCESS
         }
@@ -2222,7 +2298,7 @@ fn print_execution_response(response: &ExecutionCoreResponse, direct: bool) -> E
             eprintln!(
                 "error {}: {}",
                 business_error_name(error.code),
-                error.message
+                agentctl::terminal_field(&error.message)
             );
             ExitCode::FAILURE
         }

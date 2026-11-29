@@ -121,7 +121,11 @@ fn binding_consumption_round_trip() {
     let bound = bound_task(&task, "needle");
     prove(&mut store, "nonce-1", &binding_op());
     store
-        .save_task_with_binding_proof(&bound, &consumption("nonce-1", &binding_op()))
+        .save_task_with_binding_proof(
+            &task,
+            &bound.evidence_requirements()[0],
+            &consumption("nonce-1", &binding_op()),
+        )
         .unwrap();
     let restored = store.get_task(task.id()).unwrap().unwrap();
     assert_eq!(restored.evidence_requirements().len(), 1);
@@ -134,6 +138,35 @@ fn binding_consumption_round_trip() {
 }
 
 #[test]
+fn pending_confirmation_cannot_roll_back_a_ready_task() {
+    let db = TestDb::new("stale-binding");
+    let mut store = db.open();
+    let original = seed_task(&mut store);
+    let bound = bound_task(&original, "needle");
+    prove(&mut store, "nonce-1", &binding_op());
+
+    let mut concurrent = db.open();
+    let mut updated = original.clone();
+    updated.mark_ready().unwrap();
+    concurrent.save_task(&updated).unwrap();
+
+    assert!(store
+        .save_task_with_binding_proof(
+            &original,
+            &bound.evidence_requirements()[0],
+            &consumption("nonce-1", &binding_op()),
+        )
+        .is_err());
+    assert_eq!(store.get_task(original.id()).unwrap(), Some(updated));
+    assert_eq!(
+        store
+            .get_binding_consumption("T-BIND", "criterion-1")
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
 fn binding_nonce_replay_refuses() {
     let db = TestDb::new("replay");
     let mut store = db.open();
@@ -141,13 +174,15 @@ fn binding_nonce_replay_refuses() {
     prove(&mut store, "nonce-1", &binding_op());
     store
         .save_task_with_binding_proof(
-            &bound_task(&task, "needle"),
+            &task,
+            &bound_task(&task, "needle").evidence_requirements()[0],
             &consumption("nonce-1", &binding_op()),
         )
         .unwrap();
     let error = store
         .save_task_with_binding_proof(
-            &bound_task(&task, "needle"),
+            &task,
+            &bound_task(&task, "needle").evidence_requirements()[0],
             &consumption("nonce-1", &binding_op()),
         )
         .unwrap_err();
@@ -166,13 +201,15 @@ fn binding_same_criterion_twice_keeps_first_values() {
     prove(&mut store, "nonce-2", &binding_op());
     store
         .save_task_with_binding_proof(
-            &bound_task(&task, "first"),
+            &task,
+            &bound_task(&task, "first").evidence_requirements()[0],
             &consumption("nonce-1", &binding_op()),
         )
         .unwrap();
     let error = store
         .save_task_with_binding_proof(
-            &bound_task(&task, "second"),
+            &task,
+            &bound_task(&task, "second").evidence_requirements()[0],
             &consumption("nonce-2", &binding_op()),
         )
         .unwrap_err();
@@ -199,7 +236,11 @@ fn binding_with_mismatched_proof_operation_refuses_atomically() {
         .unwrap();
     let bad = consumption("nonce-1", &format!("candidate-binding:{}", "b".repeat(64)));
     let error = store
-        .save_task_with_binding_proof(&bound_task(&task, "needle"), &bad)
+        .save_task_with_binding_proof(
+            &task,
+            &bound_task(&task, "needle").evidence_requirements()[0],
+            &bad,
+        )
         .unwrap_err();
     assert!(matches!(
         error,
@@ -222,7 +263,11 @@ fn binding_with_review_proof_refuses() {
         .unwrap();
     let bad = consumption("nonce-1", &review_op);
     let error = store
-        .save_task_with_binding_proof(&bound_task(&task, "needle"), &bad)
+        .save_task_with_binding_proof(
+            &task,
+            &bound_task(&task, "needle").evidence_requirements()[0],
+            &bad,
+        )
         .unwrap_err();
     assert!(matches!(
         error,

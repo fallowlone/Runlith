@@ -21,6 +21,7 @@ use repo_finder::{
 
 use crate::{
     collect_candidates, reject_unrepresentable, resolve_repository, IngestedFile, LocalFinder,
+    SkipReport,
 };
 
 /// Default budget for one cached snapshot, including the index overhead.
@@ -49,15 +50,15 @@ struct OrderedSkip {
 
 /// Replays build-time skips for one query: globals always,
 /// path-bound only inside scope. Walk order preserved.
-fn replay_skips(skips: &[OrderedSkip], scope: Option<&std::path::Path>) -> Vec<SkippedSource> {
-    skips
-        .iter()
-        .filter(|entry| match &entry.path {
-            None => true,
-            Some(path) => scope.is_none_or(|scope| path.starts_with(scope)),
-        })
-        .map(|entry| entry.skip.clone())
-        .collect()
+fn replay_skips(skips: &[OrderedSkip], scope: Option<&std::path::Path>) -> SkipReport {
+    let mut report = SkipReport::default();
+    for entry in skips.iter().filter(|entry| match &entry.path {
+        None => true,
+        Some(path) => scope.is_none_or(|scope| path.starts_with(scope)),
+    }) {
+        report.push(entry.skip.clone());
+    }
+    report
 }
 
 /// One bound snapshot: walk-order files, walk-order skips
@@ -383,9 +384,10 @@ mod tests {
             },
         ];
         let unscoped = replay_skips(&skips, None);
-        assert_eq!(unscoped.len(), 4);
+        assert_eq!(unscoped.kept.len(), 4);
         let scoped = replay_skips(&skips, Some(Path::new("src")));
         let paths: Vec<&str> = scoped
+            .kept
             .iter()
             .map(|skip| skip.path.to_str().unwrap())
             .collect();

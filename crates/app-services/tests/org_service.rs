@@ -200,7 +200,6 @@ fn revoked_member_refuses_mutations_and_authoring() {
             b"profile",
             &[5u8; 32],
             &secret,
-            [1u8; 24],
             1_200,
         ),
         Err(OrgError::RevokedMember(_))
@@ -312,7 +311,6 @@ fn envelope_round_trip_between_two_stores() {
             b"restricted-profile",
             &[5u8; 32],
             &secret,
-            [1u8; 24],
             2_000,
         ),
         Err(OrgError::SensitivityRefusal(_))
@@ -327,7 +325,6 @@ fn envelope_round_trip_between_two_stores() {
             b"org-profile-v1",
             &[5u8; 32],
             &secret,
-            [1u8; 24],
             2_000,
         )
         .unwrap();
@@ -366,7 +363,6 @@ fn envelope_tamper_stale_and_revoked_author_refuse() {
             b"org-profile-v1",
             &[5u8; 32],
             &secret,
-            [1u8; 24],
             2_000,
         )
         .unwrap();
@@ -412,7 +408,6 @@ fn envelope_stale_revision_conflicts() {
             b"v1",
             &[5u8; 32],
             &secret,
-            [1u8; 24],
             2_000,
         )
         .unwrap();
@@ -424,7 +419,6 @@ fn envelope_stale_revision_conflicts() {
             b"v2",
             &[5u8; 32],
             &secret,
-            [2u8; 24],
             2_100,
         )
         .unwrap();

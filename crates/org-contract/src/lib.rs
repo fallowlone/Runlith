@@ -2,8 +2,8 @@
 //! Every store implementing `OrgStorePort` must satisfy
 //! [`run_org_store_contract`].
 use org::mint::{
-    mint_account_id, mint_envelope_id, mint_membership_id, mint_organization_id, mint_policy_id,
-    mint_team_id, mint_usage_id,
+    mint_account_id, mint_membership_id, mint_organization_id, mint_policy_id, mint_team_id,
+    mint_usage_id,
 };
 use org::model::{
     keypair_from_secret, AcceptContext, AccountRecord, CapabilityCeiling, EnvelopeKind,
@@ -66,19 +66,16 @@ pub mod fixtures {
     }
 
     pub fn envelope(
-        seq: u128,
         org: &OrganizationRecord,
         author: &AccountRecord,
         author_secret: &[u8; 32],
         base_revision: u64,
     ) -> SyncEnvelope {
         SyncEnvelope::seal(SealRequest {
-            id: mint_envelope_id(1_000, seq),
             org_id: org.id.clone(),
             author,
             author_secret,
             org_key: &org_key(),
-            nonce: [9u8; 24],
             kind: EnvelopeKind::OrgProfile,
             revision: base_revision + 1,
             base_revision,
@@ -177,7 +174,7 @@ fn assert_envelope_flow<S: OrgStorePort>(store: &mut S) {
     let owner = fixtures::owner(&org, &account);
     assert_eq!(store.sync_head(&org.id).unwrap(), 0);
 
-    let env = fixtures::envelope(1, &org, &account, &secret, 0);
+    let env = fixtures::envelope(&org, &account, &secret, 0);
     let plaintext = env
         .accept(&AcceptContext {
             expected_org: &org.id,
@@ -196,7 +193,7 @@ fn assert_envelope_flow<S: OrgStorePort>(store: &mut S) {
         "replayed envelope refuses"
     );
 
-    let env2 = fixtures::envelope(2, &org, &account, &secret, 1);
+    let env2 = fixtures::envelope(&org, &account, &secret, 1);
     store.append_envelope(&env2).unwrap();
     assert_eq!(store.sync_head(&org.id).unwrap(), 2);
 }

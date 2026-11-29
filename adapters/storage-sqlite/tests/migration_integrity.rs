@@ -117,7 +117,7 @@ fn healthy_old_version_migrates_with_private_backup_and_keeps_three() {
              DROP TABLE org_accounts; PRAGMA user_version = 36;",
         );
         drop(SqliteStore::open(&path).unwrap());
-        assert_eq!(version(&path), 40, "round {round}");
+        assert_eq!(version(&path), SUPPORTED_SCHEMA_VERSION, "round {round}");
         std::thread::sleep(std::time::Duration::from_millis(3));
     }
 
@@ -137,12 +137,12 @@ fn current_version_database_is_untouched() {
     let dir = TempDir::new();
     let path = fresh_db(dir.0.as_path());
     drop(SqliteStore::open(&path).unwrap());
-    assert_eq!(version(&path), 40);
+    assert_eq!(version(&path), SUPPORTED_SCHEMA_VERSION);
     assert!(backups(dir.0.as_path()).is_empty());
 }
 
 #[test]
-fn schema_39_is_recognized_and_upgraded_to_40() {
+fn schema_39_is_recognized_and_upgraded_to_current() {
     let dir = TempDir::new();
     let path = fresh_db(&dir.0);
     raw(
@@ -151,7 +151,7 @@ fn schema_39_is_recognized_and_upgraded_to_40() {
     );
 
     drop(SqliteStore::open(&path).unwrap());
-    assert_eq!(version(&path), 40);
+    assert_eq!(version(&path), SUPPORTED_SCHEMA_VERSION);
     let before = backups(&dir.0);
     assert_eq!(before.len(), 1);
     assert_eq!(version(&before[0]), 39);
@@ -372,6 +372,100 @@ fn populated_database_upgrades_to_the_latest_version_from_every_version_after_29
         assert_eq!(version(&path), SUPPORTED_SCHEMA_VERSION, "from v{from}");
         assert_human_decision_survived(&path);
     }
+}
+
+#[test]
+fn populated_v40_candidate_assessment_survives_rebuild_with_selection_guard() {
+    let dir = TempDir::new();
+    let path = dir.0.join("state.sqlite3");
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let oid = "b".repeat(40);
+    let deletions = format!("candidate-deletions/v1\n7372632f6f6c64|100644|{digest}\n");
+    let before = {
+        let connection = raw_database_at(&path, 40);
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO projects (id, name) VALUES ('p1', 'project');
+             INSERT INTO tasks (id, project_id, objective, state) VALUES ('t1', 'p1', 'candidate', 'DRAFT');
+             INSERT INTO executions (id, task_id) VALUES ('e1', 't1');
+             INSERT INTO execution_attempts (attempt_id, execution_id, position, provider_ref)
+                 VALUES ('a1', 'e1', 0, 'fixture');"
+        ).unwrap();
+        connection
+            .execute(
+                "INSERT INTO observed_effects
+             (effect_id, subject_ref, subject_fingerprint, effect_kind, captured_by, captured_at,
+              payload_ref, execution_id, attempt_id, runtime_ref, record_fingerprint)
+             VALUES ('effect1', 'subject', ?1, 'TEST_SUITE_RESULT', 'runlith.local-harness.v1',
+                     '2026-11-29T00:00:00Z', 'result', 'e1', 'a1', 'runtime', ?1)",
+                [&digest],
+            )
+            .unwrap();
+        connection.execute(
+            "INSERT INTO candidate_input_operations
+             (execution_id, attempt_id, task_id, operation_id, base_revision, selected_commit_oid,
+              requirement_revision, policy_revision, policy_fingerprint, criterion_id, selector,
+              selector_path, selector_literal, status, started_at_ms, updated_at_ms)
+             VALUES ('e1', 'a1', 't1', 'op1', ?1, ?1, 'req1', 1, ?2, 'c1',
+                     'candidate.file-contains.v1', 'src/lib.rs', 'accepted', 'RESULT_ADMITTED', 1, 2)",
+            rusqlite::params![oid, digest],
+        ).unwrap();
+        connection
+            .execute(
+                "INSERT INTO candidate_input_assessments VALUES
+             ('assessment1', 'effect1', 't1', 'e1', 'a1', 'subject', 'req1', 1, ?1, 'c1',
+              'candidate.file-contains.v1', 'src/lib.rs', 'accepted', 'invocation', 'evaluator',
+              'runtime', 'enforcement', ?2, ?2, ?1, ?2, ?2, ?1, 'checkpoint', 'INTACT', 1, 2,
+              ?3, 1, ?1, '/trusted/evaluator', 'toolchain', 'native', ?1, 3, 1)",
+                rusqlite::params![digest, oid, deletions],
+            )
+            .unwrap();
+        connection
+            .query_row("SELECT * FROM candidate_input_assessments", [], |row| {
+                (0..row.as_ref().column_count())
+                    .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+    };
+
+    let store = SqliteStore::open(&path).expect("populated v40 candidate table must migrate");
+    assert_eq!(store.schema_version().unwrap(), SUPPORTED_SCHEMA_VERSION);
+    drop(store);
+    let connection = Connection::open(&path).unwrap();
+    let after = connection
+        .query_row("SELECT * FROM candidate_input_assessments", [], |row| {
+            (0..row.as_ref().column_count())
+                .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    assert_eq!(before, after);
+    assert_eq!(
+        count(&connection, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+        0
+    );
+    assert_eq!(count(&connection, "SELECT COUNT(*) FROM pragma_index_list('candidate_input_assessments') WHERE name = 'candidate_input_assessments_task_idx'"), 1);
+    let error = connection.execute(
+        "INSERT INTO candidate_input_assessments
+         SELECT 'assessment2', effect_id, task_id, 'missing-execution', attempt_id, subject_ref,
+                requirement_revision, policy_revision, policy_fingerprint, criterion_id, selector,
+                selector_path, selector_literal, invocation_id, evaluator_ref, runtime_ref,
+                enforcement_ref, base_commit_oid, base_tree_oid, base_manifest_sha256,
+                candidate_commit_oid, candidate_tree_oid, candidate_manifest_sha256, checkpoints,
+                integrity_outcome, started_at_ms, completed_at_ms, deletions,
+                invocation_descriptor_version, invocation_descriptor_sha256, evaluator_executable,
+                toolchain_ref, runner_backend, runner_plan_sha256, runner_enforced_axes, runner_env_isolated
+         FROM candidate_input_assessments",
+        [],
+    ).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("candidate assessment requires its selection row"));
+    let backup = backups(&dir.0);
+    assert_eq!(backup.len(), 1);
+    assert_eq!(version(&backup[0]), 40);
+    drop(SqliteStore::open(&path).expect("upgraded database reopens"));
 }
 
 #[test]

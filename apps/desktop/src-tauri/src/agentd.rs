@@ -148,29 +148,43 @@ pub async fn list_dependencies(task_id: String) -> Result<Vec<String>, UiError> 
 
 #[tauri::command]
 pub async fn list_human_decisions() -> Result<Vec<DecisionDto>, UiError> {
-    let session = open_session().await?;
-    if !session.inner.human_decision_allowed() {
-        return Err(unsupported("Human Decision", session.protocol));
-    }
-    let request = HumanDecisionCoreRequest {
-        payload: Some(human_decision_core_request::Payload::ListPending(
-            ListHumanDecisionsRequest {},
-        )),
-    };
-    let reply = exchange(
-        session.inner,
-        control_request::Payload::HumanDecisionCore(request),
-    )
-    .await?;
-    let control_response::Payload::HumanDecisionCore(reply) = reply else {
-        return Err(unexpected_reply("HumanDecisionCore"));
-    };
-    match reply.payload {
-        Some(human_decision_core_response::Payload::ListPending(list)) => {
-            Ok(list.decisions.into_iter().map(DecisionDto::from).collect())
+    let mut after_seq = 0;
+    let mut decisions = Vec::new();
+    loop {
+        let session = open_session().await?;
+        if !session.inner.human_decision_allowed() {
+            return Err(unsupported("Human Decision", session.protocol));
         }
-        Some(human_decision_core_response::Payload::Error(error)) => Err(business_error(error)),
-        _ => Err(unexpected_reply("ListPending")),
+        let request = HumanDecisionCoreRequest {
+            payload: Some(human_decision_core_request::Payload::ListPending(
+                ListHumanDecisionsRequest {
+                    after_seq: Some(after_seq),
+                },
+            )),
+        };
+        let reply = exchange(
+            session.inner,
+            control_request::Payload::HumanDecisionCore(request),
+        )
+        .await?;
+        let control_response::Payload::HumanDecisionCore(reply) = reply else {
+            return Err(unexpected_reply("HumanDecisionCore"));
+        };
+        match reply.payload {
+            Some(human_decision_core_response::Payload::ListPending(list)) => {
+                let empty = list.decisions.is_empty();
+                decisions.extend(list.decisions.into_iter().map(DecisionDto::from));
+                match list.next_after_seq {
+                    None => return Ok(decisions),
+                    Some(next) if next > after_seq && !empty => after_seq = next,
+                    Some(_) => return Err(unexpected_reply("ListPending cursor")),
+                }
+            }
+            Some(human_decision_core_response::Payload::Error(error)) => {
+                return Err(business_error(error))
+            }
+            _ => return Err(unexpected_reply("ListPending")),
+        }
     }
 }
 

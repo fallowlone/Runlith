@@ -114,14 +114,19 @@ untrusted carrier that sees ciphertext and bounded metadata only.
 | `base_revision` | u64; sender's view of the current stream head |
 | `max_sensitivity` | header classification of the plaintext (§4) |
 | `cipher_suite` | closed v1 value: XChaCha20-Poly1305 AEAD + ed25519 signature |
-| `nonce` / `ciphertext` | bounded bytes; ciphertext is the only payload a carrier sees |
-| `signature` | ed25519 over `org_id \|\| revision \|\| base_revision \|\| kind \|\| sha256(ciphertext)` |
+| `nonce` / `ciphertext` | a fresh 192-bit nonce from OS randomness for each seal, plus bounded ciphertext |
+| `signature` | Ed25519 over the versioned authenticated header followed by `sha256(ciphertext)` |
 | `created_at` | Unix millis UTC |
 
 The org AEAD key lives per member device in the vault and is provisioned
 out-of-band in v1 (fingerprint-verified); a key-distribution protocol is
 not G13 v1 scope (§8). Private keys and the org key never appear inside
 an envelope.
+
+The v2 authenticated header binds the envelope, organization and author IDs,
+kind, sensitivity, cipher suite, both revisions, creation time and nonce.
+Text fields carry byte lengths. The same header is used as AEAD associated
+data. Previously sealed v1 envelopes must be sealed again before acceptance.
 
 Acceptance is one pure predicate in the org domain; every failure refuses
 typed and applies nothing (no partial application):

@@ -28,7 +28,7 @@ type ReadAuthorizer<'a> =
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use std::ffi::{c_char, c_int, c_void, CString, OsString};
+    use std::ffi::{c_char, c_int, CString, OsString};
     use std::fs::{File, Permissions};
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -47,25 +47,10 @@ mod macos {
     const O_CLOEXEC: c_int = 0x1000000;
     const AT_REMOVEDIR: c_int = 0x80;
 
-    #[repr(C, packed(4))]
-    struct Dirent {
-        _inode: u64,
-        _seek_offset: u64,
-        _record_length: u16,
-        name_length: u16,
-        _file_type: u8,
-        name: [c_char; 1024],
-    }
-
     unsafe extern "C" {
         fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
         fn mkdirat(dirfd: c_int, path: *const c_char, mode: u16) -> c_int;
         fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
-        fn dup(fd: c_int) -> c_int;
-        fn fdopendir(fd: c_int) -> *mut c_void;
-        fn readdir(directory: *mut c_void) -> *const Dirent;
-        fn closedir(directory: *mut c_void) -> c_int;
-        fn __error() -> *mut c_int;
     }
 
     pub(super) fn materialize(
@@ -459,7 +444,7 @@ mod macos {
             )
         };
         if fd < 0 {
-            if unsafe { *__error() } == 2 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
                 return Ok(None);
             }
             return Err(failed("linked metadata file open failed"));
@@ -645,11 +630,11 @@ mod macos {
         mut authorize: Option<&mut ReadAuthorizer<'_>>,
         limit: usize,
     ) -> Result<Vec<OsString>, evaluation::EffectError> {
-        let duplicate = unsafe { dup(directory.as_raw_fd()) };
+        let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
         if duplicate < 0 {
             return Err(failed("candidate directory descriptor duplication failed"));
         }
-        let stream = unsafe { fdopendir(duplicate) };
+        let stream = unsafe { libc::fdopendir(duplicate) };
         if stream.is_null() {
             unsafe { drop(File::from_raw_fd(duplicate)) };
             return Err(failed("candidate directory stream open failed"));
@@ -670,10 +655,10 @@ mod macos {
             // call; resetting any earlier would misattribute an unrelated
             // side effect from `authorize` as a directory-read failure on
             // a legitimate end-of-stream.
-            unsafe { *__error() = 0 };
-            let entry = unsafe { readdir(stream) };
+            unsafe { *libc::__error() = 0 };
+            let entry = unsafe { libc::readdir(stream) };
             if entry.is_null() {
-                let error = unsafe { *__error() };
+                let error = unsafe { *libc::__error() };
                 break if error == 0 {
                     Ok(())
                 } else {
@@ -681,12 +666,12 @@ mod macos {
                 };
             }
             let entry = unsafe { &*entry };
-            let length = usize::from(entry.name_length);
-            if length > entry.name.len() {
+            let length = usize::from(entry.d_namlen);
+            if length > entry.d_name.len() {
                 break Err(failed("candidate directory entry name exceeded bound"));
             }
             let bytes =
-                unsafe { std::slice::from_raw_parts(entry.name.as_ptr().cast::<u8>(), length) };
+                unsafe { std::slice::from_raw_parts(entry.d_name.as_ptr().cast::<u8>(), length) };
             if bytes != b"." && bytes != b".." {
                 if names.len() == limit {
                     break Err(failed("candidate snapshot exceeded entry bound"));
@@ -694,7 +679,7 @@ mod macos {
                 names.push(OsString::from_vec(bytes.to_vec()));
             }
         };
-        let close_result = unsafe { closedir(stream) };
+        let close_result = unsafe { libc::closedir(stream) };
         read_result?;
         if close_result != 0 {
             return Err(failed("candidate directory stream close failed"));

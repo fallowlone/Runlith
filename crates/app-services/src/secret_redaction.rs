@@ -104,70 +104,59 @@ fn is_pem_private_end(line: &str) -> bool {
     normalized.contains("-----end") && normalized.contains("private key-----")
 }
 
-/// Value redaction for the canonical assignment keys. Keeps the name
-/// and separator so the line stays identifiable; replaces the value
-/// (quoted through its close quote, else the non-space run) with the
-/// marker. Repeats until no key fires (several pairs per line).
+/// Redact outer assignment values first, consuming each span once so nested
+/// names cannot change quote boundaries and repeated assignments stay linear.
 fn redact_assignments(line: &str) -> String {
-    let mut current = line.to_string();
-    while let Some((value_start, value_end)) = first_assignment_value(&current) {
-        current.replace_range(value_start..value_end, REDACTED);
-    }
-    current
-}
-
-/// Byte span of the first redactable assignment value, or `None`.
-/// All indices are `char` boundaries by construction (splits only on
-/// ASCII bytes, which are never inside a multi-byte char).
-fn first_assignment_value(line: &str) -> Option<(usize, usize)> {
     let normalized = line.to_ascii_lowercase();
-    for key in ASSIGNMENT_KEYS {
-        for (index, _) in normalized.match_indices(key) {
-            let mut rest = &line[index + key.len()..];
-            rest = rest.trim_start();
-            rest = rest
-                .strip_prefix(['\'', '"'])
-                .map(str::trim_start)
-                .unwrap_or(rest);
-            let Some(sep) = rest.strip_prefix(['=', ':']) else {
-                continue;
-            };
-            let value = sep.trim_start();
-            if value.is_empty() {
-                continue;
-            }
-            let mut value_start = line.len() - value.len();
-            let mut value_end = if value.starts_with(['\'', '"']) {
-                let quote = value.as_bytes()[0];
-                match value[1..].find(quote as char) {
-                    Some(end) => value_start + 1 + end + 1,
-                    None => line.len(),
-                }
-            } else {
-                match value.find(char::is_whitespace) {
-                    Some(end) => value_start + end,
-                    None => line.len(),
-                }
-            };
-            if key.starts_with('_')
-                && value.starts_with(['\'', '"'])
-                && value_end > value_start + 1
-                && line.as_bytes()[value_end - 1] == value.as_bytes()[0]
-            {
-                value_start += 1;
-                value_end -= 1;
-            }
-            // Skip values already consumed by an earlier pass (the
-            // marker itself, possibly abutted by structural punctuation
-            // like a JSON `}`): replacement must terminate, and a
-            // pre-existing literal marker carries no secret bytes.
-            if line[value_start..].starts_with(REDACTED) {
-                continue;
-            }
-            return Some((value_start, value_end));
+    let mut output = String::with_capacity(line.len());
+    let mut copied = 0;
+    for (index, _) in line.char_indices() {
+        if index < copied {
+            continue;
         }
+        let Some(key) = ASSIGNMENT_KEYS
+            .iter()
+            .find(|key| normalized[index..].starts_with(**key))
+        else {
+            continue;
+        };
+        let rest = line[index + key.len()..].trim_start();
+        let rest = rest
+            .strip_prefix(['\'', '"'])
+            .map(str::trim_start)
+            .unwrap_or(rest);
+        let Some(sep) = rest.strip_prefix(['=', ':']) else {
+            continue;
+        };
+        let value = sep.trim_start();
+        if value.is_empty() || value.starts_with(REDACTED) {
+            continue;
+        }
+        let mut value_start = line.len() - value.len();
+        let mut value_end = if value.starts_with(['\'', '"']) {
+            match value[1..].find(char::from(value.as_bytes()[0])) {
+                Some(end) => value_start + end + 2,
+                None => line.len(),
+            }
+        } else {
+            value
+                .find(char::is_whitespace)
+                .map_or(line.len(), |end| value_start + end)
+        };
+        if key.starts_with('_')
+            && value.starts_with(['\'', '"'])
+            && value_end > value_start + 1
+            && line.as_bytes()[value_end - 1] == value.as_bytes()[0]
+        {
+            value_start += 1;
+            value_end -= 1;
+        }
+        output.push_str(&line[copied..value_start]);
+        output.push_str(REDACTED);
+        copied = value_end;
     }
-    None
+    output.push_str(&line[copied..]);
+    output
 }
 
 /// Vendor-prefixed credentials and `Bearer` tokens. Redacts the
@@ -175,16 +164,10 @@ fn first_assignment_value(line: &str) -> Option<(usize, usize)> {
 /// like assignment names) and redacts the token run.
 fn redact_prefixed_tokens(line: &str) -> String {
     let mut current = line.to_string();
-    loop {
-        let before = current.clone();
-        for (prefix, floor) in PREFIX_FLOORS {
-            current = redact_one_prefix(&current, prefix, floor, false);
-        }
-        current = redact_bearer(&current);
-        if current == before {
-            break;
-        }
+    for (prefix, floor) in PREFIX_FLOORS {
+        current = redact_one_prefix(&current, prefix, floor, false);
     }
+    current = redact_bearer(&current);
     current
 }
 
@@ -200,17 +183,25 @@ fn redact_jwts(line: &str) -> String {
                 })
                 .count();
         let token = rest[index..end].trim_end_matches('.');
-        let mut parts = token.split('.');
-        let jwt = (0..3).all(|_| parts.next().is_some_and(|part| !part.is_empty()))
-            && parts.next().is_none();
-        let consumed = if jwt { token.len() } else { 3 };
-        out.push_str(&rest[..index]);
-        out.push_str(if jwt {
-            REDACTED
+        // Only the last three nonempty segments can form a JWT suffix.
+        let mut parts = token.rsplitn(4, '.');
+        let signature = parts.next().unwrap_or_default();
+        let payload = parts.next().unwrap_or_default();
+        let header = parts.next().unwrap_or_default();
+        let header_start = token.len() - signature.len() - payload.len() - header.len();
+        let candidate = if !signature.is_empty() && !payload.is_empty() && !header.is_empty() {
+            header.find("eyJ").map(|offset| header_start - 2 + offset)
         } else {
-            &rest[index..index + consumed]
-        });
-        rest = &rest[index + consumed..];
+            None
+        };
+        if let Some(start) = candidate {
+            out.push_str(&rest[..index + start]);
+            out.push_str(REDACTED);
+            out.push_str(&rest[index + token.len()..end]);
+        } else {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
     }
     out.push_str(rest);
     out
@@ -252,7 +243,8 @@ fn redact_bearer(line: &str) -> String {
     // token run redacts.
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
-    while let Some(index) = rest.to_ascii_lowercase().find("bearer") {
+    let normalized = line.to_ascii_lowercase();
+    while let Some(index) = normalized[line.len() - rest.len()..].find("bearer") {
         // Word boundary on the left (never `keybearer`).
         if index > 0 {
             let before = rest.as_bytes()[index - 1];
@@ -392,6 +384,43 @@ mod tests {
                 format!("{name}=[redacted]")
             );
         }
+    }
+
+    #[test]
+    fn outer_quoted_assignments_consume_nested_assignment_names() {
+        for outer in ASSIGNMENT_KEYS {
+            for inner in ASSIGNMENT_KEYS {
+                let input = format!("{outer}='{inner}=\"sample\" after' ordinary");
+                let value = if outer.starts_with('_') {
+                    "'[redacted]'"
+                } else {
+                    REDACTED
+                };
+                assert_eq!(
+                    redact_assignments(&input),
+                    format!("{outer}={value} ordinary")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jwt_scanning_preserves_invalid_runs_and_redacts_valid_suffixes() {
+        let repeated = "eyJ".repeat(24_000);
+        assert_eq!(redact_jwts(&repeated), repeated);
+        assert_eq!(
+            redact_jwts("eyJ.a.eyJ.b.c... ordinary"),
+            "eyJ.a.[redacted]... ordinary"
+        );
+        assert_eq!(redact_jwts("eyJ..eyJ.a.b"), "eyJ..[redacted]");
+        assert_eq!(redact_jwts("eyJ..sample"), "eyJ..sample");
+    }
+
+    #[test]
+    fn redacts_many_assignments_and_bearer_tokens_on_one_line() {
+        let input = "Token=sample Bearer fictional 😀 ".repeat(24_000);
+        let expected = "Token=[redacted] Bearer [redacted] 😀 ".repeat(24_000);
+        assert_eq!(redact_line(&input), expected);
     }
 
     #[test]

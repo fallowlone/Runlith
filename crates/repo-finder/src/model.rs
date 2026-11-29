@@ -644,6 +644,7 @@ pub struct BoundedHits {
     pub hits: Vec<Hit>,
     pub total_hits: usize,
     pub skipped: Vec<SkippedSource>,
+    pub skipped_omitted: u64,
     pub continuation: Option<ContinuationToken>,
 }
 

@@ -7,8 +7,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use org::mint::{
-    mint_account_id, mint_envelope_id, mint_membership_id, mint_organization_id, mint_policy_id,
-    mint_team_id, mint_usage_id,
+    mint_account_id, mint_membership_id, mint_organization_id, mint_policy_id, mint_team_id,
+    mint_usage_id,
 };
 use org::model::{
     resolve_effective, sum_cost_in_window, AcceptContext, AccountId, AccountRecord,
@@ -417,7 +417,6 @@ impl<S: OrgStorePort> OrgService<S> {
         plaintext: &[u8],
         org_key: &[u8; 32],
         author_secret: &[u8; 32],
-        nonce: [u8; 24],
         now: u64,
     ) -> Result<SyncEnvelope, OrgError> {
         let actor = self.get_membership(actor_id)?;
@@ -428,12 +427,10 @@ impl<S: OrgStorePort> OrgService<S> {
         let author = self.get_account(&actor.account_id)?;
         let head = self.store.sync_head(&actor.org_id)?;
         let envelope = SyncEnvelope::seal(SealRequest {
-            id: mint_envelope_id(now, self.seq()),
             org_id: actor.org_id.clone(),
             author: &author,
             author_secret,
             org_key,
-            nonce,
             kind,
             revision: head
                 .checked_add(1)

@@ -760,6 +760,7 @@ mod tests {
                     total_hits: hits.len(),
                     hits,
                     skipped: Vec::new(),
+                    skipped_omitted: 0,
                     continuation: None,
                 },
             })
@@ -796,6 +797,7 @@ mod tests {
                     total_hits: 5,
                     hits: vec![stub_hit("a.rs", NEEDLE_ALPHA)],
                     skipped: Vec::new(),
+                    skipped_omitted: 0,
                     continuation: None,
                 },
             })
@@ -840,6 +842,7 @@ mod tests {
                     total_hits: hits.len(),
                     hits,
                     skipped: Vec::new(),
+                    skipped_omitted: 0,
                     continuation: None,
                 },
             })
@@ -867,6 +870,7 @@ mod tests {
                 total_hits,
                 hits,
                 skipped: Vec::new(),
+                skipped_omitted: 0,
                 continuation: None,
             },
         }
@@ -1006,6 +1010,7 @@ mod tests {
                 hits: BoundedHits {
                     total_hits: 0,
                     hits: Vec::new(),
+                    skipped_omitted: 0,
                     skipped: vec![SkippedSource {
                         path: PathBuf::from("bin/blob"),
                         reason: SkipReason::Inaccessible {
@@ -1520,6 +1525,7 @@ mod tests {
                     total_hits,
                     hits,
                     skipped,
+                    skipped_omitted: 0,
                     continuation,
                 },
             })

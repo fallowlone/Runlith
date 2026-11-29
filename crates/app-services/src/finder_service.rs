@@ -71,6 +71,7 @@ pub struct FinderPage {
     pub hits: Vec<Hit>,
     pub total_hits: usize,
     pub skipped: Vec<SkippedSource>,
+    pub skipped_omitted: u64,
     pub continuation: Option<ContinuationToken>,
 }
 
@@ -164,6 +165,7 @@ impl FinderService {
             hits,
             total_hits: outcome.hits.total_hits,
             skipped: outcome.hits.skipped,
+            skipped_omitted: outcome.hits.skipped_omitted,
             continuation,
         })
     }

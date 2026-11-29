@@ -653,6 +653,7 @@ the authenticated local IPC only — never stored or logged.
 For `org sync seal`, supply plaintext as a private file with
 `--text-file <path>` or send its raw bytes to `--text-stdin`. Only one
 of the two keys and the plaintext can use stdin in a single invocation.
+Sealing generates a fresh nonce. Supply the printed nonce to `org sync accept`.
 
 ## 21. G16 protocol v13: widget authoring IPC (implemented)
 

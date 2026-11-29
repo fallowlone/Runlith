@@ -101,6 +101,14 @@ impl<C: Clock> HumanDecisionService<C> {
         Ok(self.store.list_pending_human_decisions()?)
     }
 
+    pub fn pending_page(
+        &self,
+        after_seq: i64,
+        limit: u32,
+    ) -> ServiceResult<Vec<(i64, HumanDecisionRequest)>> {
+        Ok(self.store.pending_human_decision_page(after_seq, limit)?)
+    }
+
     pub fn decide(
         &mut self,
         id: &HumanDecisionRequestId,

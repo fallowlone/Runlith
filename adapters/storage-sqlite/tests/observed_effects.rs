@@ -273,11 +273,13 @@ fn candidate_result_and_typed_assessment_survive_restart_as_one_commit() {
             candidate_commit_oid: "3".repeat(40),
             candidate_tree_oid: "4".repeat(40),
             candidate_manifest_sha256: format!("sha256:{}", "d".repeat(64)),
-            deletions: vec![CandidateDeletion {
-                path: b"src/removed.rs".to_vec(),
-                base_mode: 0o100644,
-                base_blob_sha256: format!("sha256:{}", "5".repeat(64)),
-            }],
+            deletions: (0..8_200)
+                .map(|index| CandidateDeletion {
+                    path: format!("src/{index:05}-{}", "x".repeat(240)).into_bytes(),
+                    base_mode: 0o100644,
+                    base_blob_sha256: format!("sha256:{}", "5".repeat(64)),
+                })
+                .collect(),
             checkpoints: [
                 CandidateCheckpointPhase::Selection,
                 CandidateCheckpointPhase::BeforeEvaluation,
@@ -381,10 +383,7 @@ fn candidate_result_and_typed_assessment_survive_restart_as_one_commit() {
             .get_candidate_evidence_for_completion(execution.as_str(), attempt.as_str())
             .unwrap()
             .unwrap();
-        assert_eq!(
-            pending_completion.integrity.deletions[0].path,
-            b"src/removed.rs"
-        );
+        assert_eq!(pending_completion.integrity.deletions, assessment.deletions);
         assert_eq!(
             pending_completion.integrity.invocation_descriptor_version,
             1
@@ -442,7 +441,14 @@ fn candidate_result_and_typed_assessment_survive_restart_as_one_commit() {
         evidence.integrity.candidate_manifest_sha256,
         format!("sha256:{}", "d".repeat(64))
     );
-    assert_eq!(evidence.integrity.deletions[0].path, b"src/removed.rs");
+    assert_eq!(evidence.integrity.deletions.len(), 8_200);
+    assert!(evidence
+        .integrity
+        .deletions
+        .last()
+        .unwrap()
+        .path
+        .starts_with(b"src/08199-"));
     assert_eq!(evidence.integrity.invocation_descriptor_version, 1);
     assert_eq!(
         evidence.integrity.invocation_descriptor_sha256,
@@ -836,7 +842,7 @@ fn cv_2_schema_18_migrates_to_19_with_closed_capture_authority() {
     }
     let store = db.open();
     assert_eq!(store.schema_version().unwrap(), SUPPORTED_SCHEMA_VERSION);
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 40);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 41);
     let connection = rusqlite::Connection::open(&db.path).unwrap();
     let sql: String = connection
         .query_row(
@@ -1980,7 +1986,7 @@ fn upgrade_backfills_fingerprint_for_quarantined_effect() {
         .unwrap();
     // Upgrade must succeed (not fail with Corrupt 'observed effect vanished').
     let store = db.open();
-    assert_eq!(store.schema_version().unwrap(), 40);
+    assert_eq!(store.schema_version().unwrap(), 41);
     // Fingerprint backfilled although the row stays quarantined.
     let fingerprint: Option<String> = raw(&db.path)
         .query_row(
@@ -2285,7 +2291,7 @@ fn migration_repairs_pretrigger_operations_shape() {
         .unwrap();
     }
     let store = db.open();
-    assert_eq!(store.schema_version().unwrap(), 40);
+    assert_eq!(store.schema_version().unwrap(), 41);
     drop(store);
     let conn = raw(&db.path);
     let tables: i64 = conn

@@ -77,6 +77,7 @@ impl RepoSearchPort for StubSearch {
                 total_hits: total,
                 hits,
                 skipped: Vec::new(),
+                skipped_omitted: 0,
                 continuation,
             },
         })

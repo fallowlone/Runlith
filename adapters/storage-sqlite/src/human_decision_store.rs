@@ -340,6 +340,35 @@ impl SqliteStore {
             .collect()
     }
 
+    pub fn pending_human_decision_page(
+        &self,
+        after_seq: i64,
+        limit: u32,
+    ) -> StorageResult<Vec<(i64, HumanDecisionRequest)>> {
+        let connection = self.connection();
+        let transaction = connection.unchecked_transaction()?;
+        let ids = {
+            let mut query = transaction.prepare(
+                "SELECT seq, request_id FROM human_decision_requests
+                 WHERE status = 'PENDING' AND seq > ?1 ORDER BY seq LIMIT ?2",
+            )?;
+            let rows = query.query_map(params![after_seq, limit], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let decisions = ids
+            .into_iter()
+            .map(|(seq, id)| {
+                load_request(&transaction, &id)?
+                    .map(|request| (seq, request))
+                    .ok_or_else(|| StorageError::Corrupt(format!("missing human decision {id}")))
+            })
+            .collect::<StorageResult<_>>()?;
+        transaction.commit()?;
+        Ok(decisions)
+    }
+
     pub fn latest_human_decision_for_scope(
         &self,
         task_id: &TaskId,

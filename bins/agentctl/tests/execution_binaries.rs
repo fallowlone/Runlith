@@ -970,6 +970,29 @@ fn human_decision_cli_lists_gets_and_decides_over_protocol_v4() {
 }
 
 #[test]
+fn human_decision_cli_lists_every_pending_page() {
+    let sandbox = Sandbox::new("human-decision-pages", SUCCESS_BODY);
+    let _daemon = DaemonGuard::spawn(&sandbox);
+    let expected: Vec<_> = (0..65)
+        .map(|number| {
+            let task = format!("T-HD-PAGE-{number}");
+            seed_ready(&sandbox, &format!("P-HD-PAGE-{number}"), &task);
+            seed_human_decision(&sandbox, &task)
+        })
+        .collect();
+
+    let list = sandbox.agentctl(&["human-decision", "list"]);
+    assert!(list.status.success(), "list: {}", stderr(&list));
+    let listed = stdout(&list);
+    let ids: Vec<_> = listed
+        .lines()
+        .filter_map(|line| line.strip_prefix("human-decision "))
+        .map(|record| record.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(ids, expected);
+}
+
+#[test]
 fn human_decision_cli_takeover_decides_on_v8() {
     // TASK-0177: shipped agentctl+agentd negotiate v8, so TAKEOVER now
     // decides. Below-v8 refusal stays pinned by the ipc-control and
@@ -2323,7 +2346,6 @@ fn org_create_team_member_policy_sync_usage_cycle_through_shipped_binaries() {
     // Encrypted sync: the owner seals locally, the daemon accepts.
     // NOTE: the author here is the OWNER account (secret from keygen).
     let org_key = sandbox.key_file("org.key", &"ab".repeat(32));
-    let nonce = "01".repeat(24);
     let mut sealing = sandbox
         .cli_command(&[
             "org",
@@ -2337,8 +2359,6 @@ fn org_create_team_member_policy_sync_usage_cycle_through_shipped_binaries() {
             &org_id,
             "--org-key-file",
             &org_key,
-            "--nonce",
-            &nonce,
             "--kind",
             "ORG_PROFILE",
             "--sensitivity",
@@ -2700,7 +2720,7 @@ fn org_sync_policy_quota_take_effect_between_two_daemon_stores() {
     let member_secret_file = sender.key_file("member.secret", &fixture.member_secret);
     let plaintext = "org-profile-two-store-v1";
     let text_file = sender.key_file("org-payload", plaintext);
-    let seal = |nonce: &str| {
+    let seal = || {
         let sealed = sender.agentctl(&[
             "org",
             "sync",
@@ -2713,8 +2733,6 @@ fn org_sync_policy_quota_take_effect_between_two_daemon_stores() {
             &fixture.org_id,
             "--org-key-file",
             &org_key,
-            "--nonce",
-            nonce,
             "--kind",
             "ORG_PROFILE",
             "--sensitivity",
@@ -2725,7 +2743,7 @@ fn org_sync_policy_quota_take_effect_between_two_daemon_stores() {
         assert!(sealed.status.success(), "seal: {}", stderr(&sealed));
         stdout(&sealed)
     };
-    let sealed_out = seal(&"01".repeat(24));
+    let sealed_out = seal();
     assert!(
         !sealed_out.contains(plaintext),
         "carrier view must not contain plaintext: {sealed_out}"
@@ -2835,7 +2853,7 @@ fn org_sync_policy_quota_take_effect_between_two_daemon_stores() {
         "refusal: {}",
         stderr(&replay)
     );
-    let stale_out = seal(&"02".repeat(24));
+    let stale_out = seal();
     let stale_field = |name: &str| {
         stale_out
             .split_whitespace()
@@ -2851,6 +2869,7 @@ fn org_sync_policy_quota_take_effect_between_two_daemon_stores() {
     let stale_revision = stale_field("revision=");
     let stale_base = stale_field("base=");
     let stale_nonce = stale_field("nonce=");
+    assert_ne!(stale_nonce, field("nonce="));
     let stale_ciphertext = stale_field("ciphertext=");
     let stale_signature = stale_field("signature=");
     let stale_created = stale_field("created=");

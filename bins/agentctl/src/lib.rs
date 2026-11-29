@@ -1802,7 +1802,6 @@ pub fn org_seal_local(
     secret_hex: &str,
     org_id: &str,
     org_key_hex: &str,
-    nonce_hex: &str,
     kind: &str,
     sensitivity: &str,
     plaintext: &[u8],
@@ -1816,7 +1815,6 @@ pub fn org_seal_local(
     let public = hex_decode::<32>(public_key_hex, "public_key")?;
     let secret = zeroize::Zeroizing::new(hex_decode::<32>(secret_hex, "secret")?);
     let org_key = zeroize::Zeroizing::new(hex_decode::<32>(org_key_hex, "org_key")?);
-    let nonce = hex_decode::<24>(nonce_hex, "nonce")?;
     let author = AccountRecord::register(
         AccountId::new(account_id.to_owned()).map_err(|e| e.to_string())?,
         display_name,
@@ -1824,14 +1822,11 @@ pub fn org_seal_local(
         account_created_at,
     )
     .map_err(|e| e.to_string())?;
-    let seq = u128::from_be_bytes(nonce[0..16].try_into().map_err(|_| "nonce".to_owned())?);
     let envelope = SyncEnvelope::seal(SealRequest {
-        id: org::mint::mint_envelope_id(now, seq),
         org_id: OrganizationId::new(org_id.to_owned()).map_err(|e| e.to_string())?,
         author: &author,
         author_secret: &secret,
         org_key: &org_key,
-        nonce,
         kind: EnvelopeKind::parse(kind).map_err(|e| e.to_string())?,
         revision: base_revision.checked_add(1).ok_or("revision overflow")?,
         base_revision,
@@ -2582,7 +2577,7 @@ pub fn parse_memory_args(args: &[String]) -> Result<MemoryCoreRequest, String> {
 pub fn format_memory_response(response: &MemoryCoreResponse) -> Result<String, String> {
     use ipc_contracts::proto::memory_core_response;
     fn line(r: &ipc_contracts::proto::MemoryRecordResponse) -> String {
-        format!(
+        terminal_line(format_args!(
             "{} {} {} conf={} sens={} author={} dedup={} {}",
             r.memory_id,
             r.kind,
@@ -2592,7 +2587,7 @@ pub fn format_memory_response(response: &MemoryCoreResponse) -> Result<String, S
             r.author_ref,
             r.deduplicated,
             r.content
-        )
+        ))
     }
     match &response.payload {
         Some(memory_core_response::Payload::Record(r)) => Ok(line(r)),
@@ -2604,9 +2599,10 @@ pub fn format_memory_response(response: &MemoryCoreResponse) -> Result<String, S
             }
             Ok(out)
         }
-        Some(memory_core_response::Payload::Error(e)) => {
-            Err(format!("memory {}: {}", e.code, e.detail))
-        }
+        Some(memory_core_response::Payload::Error(e)) => Err(terminal_line(format_args!(
+            "memory {}: {}",
+            e.code, e.detail
+        ))),
         None => Err("memory: empty response".to_owned()),
     }
 }
@@ -2793,7 +2789,7 @@ pub fn parse_worker_args(args: &[String]) -> Result<WorkerCoreRequest, String> {
     })
 }
 
-pub const ORG_USAGE: &str = "usage: agentctl org <create|get|archive|account|account-show|team|teams|member|policy|usage|sync|keygen> ...\n  create --name <n> --creator <acc_id> | get <org_id> | archive --org <id> --actor <mem_id> | account --name <n> --public-key <hex64> | account-show <acc_id>\n  team --org <id> --actor <mem_id> --name <n> | teams --org <id>\n  member add --org <id> --actor <mem_id> --account <acc_id> --role <OWNER|ADMIN|MEMBER|VIEWER> [--team <team_id>] | member role --actor <mem_id> --membership <mem_id> --role <R> | member revoke --actor <mem_id> --membership <mem_id> | member list --org <id>\n  policy set --org <id> --actor <mem_id> --ceiling <READ_ONLY|WORKSPACE_WRITE|EXECUTION> --sync-max <PUBLIC|PROJECT|PRIVATE> [--quota <microusd>] --window <seconds> | policy show --org <id>\n  usage record --org <id> --account <acc_id> --kind <EXECUTION|PLANNING|EVALUATION> --units <n> --cost <microusd> --key <k> [--project <ref>] | usage list --org <id> | usage check --org <id> --estimate <microusd>\n  sync head --org <id> | sync seal --account <acc_id> --secret-file <path> (or --secret-stdin) --org <id> --org-key-file <path> (or --org-key-stdin) --nonce <hex48> --kind <KIND> --sensitivity <S> --text-file <path> (or --text-stdin) | sync accept --id <env_id> --org <id> --author <acc_id> --kind <KIND> --revision <n> --base <n> --sensitivity <S> --nonce <hex48> --ciphertext <hex> --signature <hex128> --created <millis> --org-key-file <path> (or --org-key-stdin)\n  keygen --secret-out <path> (local, secret never printed)";
+pub const ORG_USAGE: &str = "usage: agentctl org <create|get|archive|account|account-show|team|teams|member|policy|usage|sync|keygen> ...\n  create --name <n> --creator <acc_id> | get <org_id> | archive --org <id> --actor <mem_id> | account --name <n> --public-key <hex64> | account-show <acc_id>\n  team --org <id> --actor <mem_id> --name <n> | teams --org <id>\n  member add --org <id> --actor <mem_id> --account <acc_id> --role <OWNER|ADMIN|MEMBER|VIEWER> [--team <team_id>] | member role --actor <mem_id> --membership <mem_id> --role <R> | member revoke --actor <mem_id> --membership <mem_id> | member list --org <id>\n  policy set --org <id> --actor <mem_id> --ceiling <READ_ONLY|WORKSPACE_WRITE|EXECUTION> --sync-max <PUBLIC|PROJECT|PRIVATE> [--quota <microusd>] --window <seconds> | policy show --org <id>\n  usage record --org <id> --account <acc_id> --kind <EXECUTION|PLANNING|EVALUATION> --units <n> --cost <microusd> --key <k> [--project <ref>] | usage list --org <id> | usage check --org <id> --estimate <microusd>\n  sync head --org <id> | sync seal --account <acc_id> --secret-file <path> (or --secret-stdin) --org <id> --org-key-file <path> (or --org-key-stdin) --kind <KIND> --sensitivity <S> --text-file <path> (or --text-stdin) | sync accept --id <env_id> --org <id> --author <acc_id> --kind <KIND> --revision <n> --base <n> --sensitivity <S> --nonce <hex48> --ciphertext <hex> --signature <hex128> --created <millis> --org-key-file <path> (or --org-key-stdin)\n  keygen --secret-out <path> (local, secret never printed)";
 
 pub const WIDGET_USAGE: &str =
     "usage: agentctl widget <draft <text>|start <text>|status <job>|cancel <job>>";
@@ -2869,30 +2865,34 @@ pub fn format_widget_response(response: &WidgetCoreResponse) -> Result<String, S
     use ipc_contracts::proto::{widget_core_response::Payload, WidgetDraftState};
     match &response.payload {
         Some(Payload::Status(status)) => {
-            let job = &status.job_id;
+            let job = terminal_field(&status.job_id);
             let state =
                 WidgetDraftState::try_from(status.state).unwrap_or(WidgetDraftState::Unspecified);
             Ok(match state {
                 WidgetDraftState::WidgetDraftRunning => format!("job={job} state=running"),
                 WidgetDraftState::WidgetDraftProposed => format!(
                     "job={job} state=proposed source={} repo={}",
-                    status.source_type,
-                    if status.repo.is_empty() {
+                    terminal_field(&status.source_type),
+                    terminal_field(if status.repo.is_empty() {
                         "-"
                     } else {
                         &status.repo
-                    }
+                    })
                 ),
                 WidgetDraftState::WidgetDraftRefused => format!("job={job} state=refused"),
                 WidgetDraftState::WidgetDraftCancelled => format!("job={job} state=cancelled"),
                 WidgetDraftState::WidgetDraftFailed => format!(
                     "job={job} state=failed code={} detail={}",
-                    status.failure_code, status.failure_detail
+                    terminal_field(&status.failure_code),
+                    terminal_field(&status.failure_detail)
                 ),
                 WidgetDraftState::Unspecified => format!("job={job} state=unknown"),
             })
         }
-        Some(Payload::Error(error)) => Err(format!("widget request refused: {}", error.message)),
+        Some(Payload::Error(error)) => Err(terminal_line(format_args!(
+            "widget request refused: {}",
+            error.message
+        ))),
         None => Err("empty widget reply".to_owned()),
     }
 }
@@ -3058,22 +3058,23 @@ pub fn parse_org_args(args: &[String]) -> Result<OrgCoreRequest, String> {
 pub fn format_org_response(response: &OrgCoreResponse) -> Result<String, String> {
     use ipc_contracts::proto::org_core_response;
     match &response.payload {
-        Some(org_core_response::Payload::Account(a)) => Ok(format!(
+        Some(org_core_response::Payload::Account(a)) => Ok(terminal_line(format_args!(
             "{} {} fp={} public={} created={}",
             a.account_id, a.display_name, a.fingerprint, a.public_key_hex, a.created_at
-        )),
-        Some(org_core_response::Payload::Organization(o)) => Ok(format!(
+        ))),
+        Some(org_core_response::Payload::Organization(o)) => Ok(terminal_line(format_args!(
             "{} {} {} owner_membership={}",
             o.org_id, o.name, o.state, o.owner_membership_id
-        )),
-        Some(org_core_response::Payload::Team(t)) => {
-            Ok(format!("{} {} org={}", t.team_id, t.name, t.org_id))
-        }
-        Some(org_core_response::Payload::Membership(m)) => Ok(format!(
+        ))),
+        Some(org_core_response::Payload::Team(t)) => Ok(terminal_line(format_args!(
+            "{} {} org={}",
+            t.team_id, t.name, t.org_id
+        ))),
+        Some(org_core_response::Payload::Membership(m)) => Ok(terminal_line(format_args!(
             "{} {} {} role={} team={}",
             m.membership_id, m.account_id, m.state, m.role, m.team_id
-        )),
-        Some(org_core_response::Payload::Policy(p)) => Ok(format!(
+        ))),
+        Some(org_core_response::Payload::Policy(p)) => Ok(terminal_line(format_args!(
             "{} v{} ceiling={} sync_max={} quota={} window={} by={}",
             p.policy_id,
             p.version,
@@ -3084,11 +3085,11 @@ pub fn format_org_response(response: &OrgCoreResponse) -> Result<String, String>
                 .unwrap_or_else(|| "none".to_owned()),
             p.quota_window_seconds,
             p.updated_by
-        )),
-        Some(org_core_response::Payload::Usage(u)) => Ok(format!(
+        ))),
+        Some(org_core_response::Payload::Usage(u)) => Ok(terminal_line(format_args!(
             "{} {} {} units={} cost={} key={}",
             u.usage_id, u.account_id, u.kind, u.units, u.cost_microusd, u.idempotency_key
-        )),
+        ))),
         Some(org_core_response::Payload::List(list)) => {
             let mut out = format!(
                 "# teams {} memberships {} usage {}",
@@ -3097,27 +3098,35 @@ pub fn format_org_response(response: &OrgCoreResponse) -> Result<String, String>
                 list.usage.len()
             );
             for t in &list.teams {
-                out.push_str(&format!("\n{} {} org={}", t.team_id, t.name, t.org_id));
+                out.push('\n');
+                out.push_str(&terminal_line(format_args!(
+                    "{} {} org={}",
+                    t.team_id, t.name, t.org_id
+                )));
             }
             for m in &list.memberships {
-                out.push_str(&format!(
-                    "\n{} {} {} role={} team={}",
+                out.push('\n');
+                out.push_str(&terminal_line(format_args!(
+                    "{} {} {} role={} team={}",
                     m.membership_id, m.account_id, m.state, m.role, m.team_id
-                ));
+                )));
             }
             for u in &list.usage {
-                out.push_str(&format!(
-                    "\n{} {} {} cost={} key={}",
+                out.push('\n');
+                out.push_str(&terminal_line(format_args!(
+                    "{} {} {} cost={} key={}",
                     u.usage_id, u.account_id, u.kind, u.cost_microusd, u.idempotency_key
-                ));
+                )));
             }
             Ok(out)
         }
-        Some(org_core_response::Payload::Head(h)) => Ok(format!("{} head={}", h.org_id, h.head)),
-        Some(org_core_response::Payload::Quota(q)) => Ok(format!(
+        Some(org_core_response::Payload::Head(h)) => {
+            Ok(terminal_line(format_args!("{} head={}", h.org_id, h.head)))
+        }
+        Some(org_core_response::Payload::Quota(q)) => Ok(terminal_line(format_args!(
             "{} quota-ok estimate={}",
             q.org_id, q.requested_estimate
-        )),
+        ))),
         Some(org_core_response::Payload::Plaintext(p)) => {
             const MALFORMED: &str = "org: daemon returned malformed plaintext hex";
             if !p.plaintext_hex.len().is_multiple_of(2) || !p.plaintext_hex.is_ascii() {
@@ -3129,13 +3138,15 @@ pub fn format_org_response(response: &OrgCoreResponse) -> Result<String, String>
                         .map_err(|_| MALFORMED.to_owned())
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(format!(
+            Ok(terminal_line(format_args!(
                 "accepted revision={} plaintext={}",
                 p.revision,
                 String::from_utf8_lossy(&bytes)
-            ))
+            )))
         }
-        Some(org_core_response::Payload::Error(e)) => Err(format!("org {}: {}", e.code, e.detail)),
+        Some(org_core_response::Payload::Error(e)) => {
+            Err(terminal_line(format_args!("org {}: {}", e.code, e.detail)))
+        }
         None => Err("org: empty response".to_owned()),
     }
 }
@@ -3186,26 +3197,64 @@ fn dirty_marker(dirty: bool) -> &'static str {
     }
 }
 
+fn terminal_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+}
+
+pub fn terminal_field(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(terminal_control) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if terminal_control(ch) => out.extend(ch.escape_unicode()),
+            ch => out.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn terminal_line(args: std::fmt::Arguments<'_>) -> String {
+    let line = args.to_string();
+    match terminal_field(&line) {
+        std::borrow::Cow::Owned(safe) => safe,
+        std::borrow::Cow::Borrowed(_) => line,
+    }
+}
+
 fn format_text_page(page: &ipc_contracts::proto::FinderPageResponse) -> String {
     let mut out = format!(
         "# finder rev {}{} backend {}/{} total {} returned {}",
-        page.revision,
+        terminal_field(&page.revision),
         dirty_marker(page.dirty),
-        page.backend_name,
-        page.backend_version,
+        terminal_field(&page.backend_name),
+        terminal_field(&page.backend_version),
         page.total_hits,
         page.hits.len()
     );
     for hit in &page.hits {
         out.push_str(&format!(
             "\n{}:{}-{}\t{}\t{}",
-            hit.path, hit.start_line, hit.end_line, hit.evidence_id, hit.excerpt
+            terminal_field(&hit.path),
+            hit.start_line,
+            hit.end_line,
+            terminal_field(&hit.evidence_id),
+            terminal_field(&hit.excerpt)
         ));
     }
     for skipped in &page.skipped {
-        out.push_str(&format!("\n# skip {} {}", skipped.path, skipped.reason));
+        out.push_str(&format!(
+            "\n# skip {} {}",
+            terminal_field(&skipped.path),
+            terminal_field(&skipped.reason)
+        ));
         if !skipped.detail.is_empty() {
-            out.push_str(&format!(" {}", skipped.detail));
+            out.push_str(&format!(" {}", terminal_field(&skipped.detail)));
         }
     }
     if page.skipped_omitted > 0 {
@@ -3215,7 +3264,7 @@ fn format_text_page(page: &ipc_contracts::proto::FinderPageResponse) -> String {
         ));
     }
     if !page.continuation.is_empty() {
-        out.push_str(&format!("\n# next {}", page.continuation));
+        out.push_str(&format!("\n# next {}", terminal_field(&page.continuation)));
     }
     out
 }
@@ -3233,41 +3282,41 @@ fn format_text_span(span: &ipc_contracts::proto::FinderSpanResponse) -> String {
     let mut out = if window_start == span.start_line && window_end == span.end_line {
         format!(
             "# finder {}:{}-{} rev {}{} hash {}",
-            span.path,
+            terminal_field(&span.path),
             span.start_line,
             span.end_line,
-            span.revision,
+            terminal_field(&span.revision),
             dirty_marker(span.dirty),
-            span.content_hash
+            terminal_field(&span.content_hash)
         )
     } else {
         format!(
             "# finder {}:{}-{} core {}-{} rev {}{} hash {}",
-            span.path,
+            terminal_field(&span.path),
             window_start,
             window_end,
             span.start_line,
             span.end_line,
-            span.revision,
+            terminal_field(&span.revision),
             dirty_marker(span.dirty),
-            span.content_hash
+            terminal_field(&span.content_hash)
         )
     };
     for line in &span.lines {
         out.push('\n');
-        out.push_str(line);
+        out.push_str(&terminal_field(line));
     }
     out
 }
 
 fn format_text_error(error: &ipc_contracts::proto::FinderErrorResponse) -> String {
     if error.expected_rev.is_empty() {
-        format!("finder {}: {}", error.code, error.detail)
+        terminal_line(format_args!("finder {}: {}", error.code, error.detail))
     } else {
-        format!(
+        terminal_line(format_args!(
             "finder {}: {} (expected {}, now {})",
             error.code, error.detail, error.expected_rev, error.actual_rev
-        )
+        ))
     }
 }
 
@@ -3374,7 +3423,7 @@ fn escape_json(text: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0c}' => out.push_str("\\f"),
-            ch if (ch as u32) < 0x20 => {
+            ch if terminal_control(ch) => {
                 out.push_str(&format!("\\u{:04x}", ch as u32));
             }
             ch => out.push(ch),
@@ -3386,6 +3435,19 @@ fn escape_json(text: &str) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finder_display_escapes_fields_and_preserves_record_boundaries() {
+        let span = ipc_contracts::proto::FinderSpanResponse {
+            path: "some\nfile.txt".to_owned(),
+            lines: vec!["a\tb\u{2028}c".to_owned(), "héllo".to_owned()],
+            ..Default::default()
+        };
+        let rendered = format_text_span(&span);
+        assert!(rendered.contains("some\\nfile.txt"));
+        assert!(rendered.ends_with("\na\\tb\\u{2028}c\nhéllo"));
+        assert_eq!(escape_json(&span.lines[0]), "a\\tb\\u2028c");
+    }
 
     #[test]
     fn widget_ambiguity_diagnostic_identifies_the_widget_operation() {
