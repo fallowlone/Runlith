@@ -30,6 +30,52 @@ fn sqlite_satisfies_continuity_contract() {
 }
 
 #[test]
+fn one_committed_checkpoint_owns_the_epoch_recovery() {
+    use continuity::port::ContinuityStorePort;
+    use continuity_contract::fixtures::{checkpoint, epoch};
+
+    let db = fresh_db();
+    let mut store = SqliteStore::open(&db).unwrap();
+    let root = epoch(101, "T-R", "E-R", 0);
+    let first = checkpoint(101, &root, vec![]);
+    let second = checkpoint(102, &root, vec![]);
+    store.open_chain(&root).unwrap();
+    store.stage_checkpoint(&first, &[]).unwrap();
+    store.stage_checkpoint(&second, &[]).unwrap();
+    let receipt = store.commit_checkpoint(&first.id, 5_000).unwrap();
+    assert!(store.commit_checkpoint(&second.id, 5_001).is_err());
+    assert_eq!(store.commit_checkpoint(&first.id, 5_002).unwrap(), receipt);
+    let pending = store.pending_activations().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].checkpoint_id, first.id);
+    let successor = epoch(102, "T-R", "E-R", 1);
+    store
+        .activate_successor(&first.id, &successor, 6_000)
+        .unwrap();
+    assert!(store.pending_activations().unwrap().is_empty());
+    drop(store);
+    // Model an outstanding activation written by the old store for a
+    // second checkpoint that never owned the epoch.
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute(
+        "UPDATE continuity_checkpoints SET state = 'COMMITTED', committed_at = 5001,
+         store_revision = 2 WHERE checkpoint_id = ?1",
+        [second.id.as_str()],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO continuity_activations (checkpoint_id, started_at) VALUES (?1, 5001)",
+        [second.id.as_str()],
+    )
+    .unwrap();
+    drop(raw);
+    let reopened = SqliteStore::open(&db).unwrap();
+    assert!(reopened.pending_activations().unwrap().is_empty());
+    drop(reopened);
+    std::fs::remove_file(db).unwrap();
+}
+
+#[test]
 fn checkpoints_do_not_cross_epoch_note_boundaries_or_parent_chains() {
     use continuity::model::ContinuityError;
     use continuity::port::ContinuityStorePort;

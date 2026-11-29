@@ -689,7 +689,61 @@ fn run_git_with_timeout<A: AsRef<OsStr>>(
     args: &[A],
     timeout: Duration,
 ) -> Result<Output, WorkspaceFailure> {
+    run_git_with_limit(executable, cwd, args, timeout, MAX_GIT_OUTPUT_BYTES)
+}
+
+pub(crate) fn run_git_with_stdout_limit<A: AsRef<OsStr>>(
+    executable: &OsStr,
+    cwd: &Path,
+    args: &[A],
+    stdout_limit: usize,
+) -> Result<Output, WorkspaceFailure> {
+    run_git_with_limit(executable, cwd, args, GIT_COMMAND_TIMEOUT, stdout_limit)
+}
+
+fn run_git_with_limit<A: AsRef<OsStr>>(
+    executable: &OsStr,
+    cwd: &Path,
+    args: &[A],
+    timeout: Duration,
+    stdout_limit: usize,
+) -> Result<Output, WorkspaceFailure> {
+    let (output, truncated) = capture_git(executable, cwd, args, timeout, stdout_limit)?;
+    if truncated {
+        return Err(backend_failure(format!(
+            "git-cli: git stdout exceeded {stdout_limit} bytes; refusing incomplete payload"
+        )));
+    }
+    Ok(output)
+}
+
+pub(crate) fn run_git_prefix<A: AsRef<OsStr>>(
+    executable: &OsStr,
+    cwd: &Path,
+    args: &[A],
+) -> Result<(Output, bool), WorkspaceFailure> {
+    capture_git(
+        executable,
+        cwd,
+        args,
+        GIT_COMMAND_TIMEOUT,
+        MAX_GIT_OUTPUT_BYTES,
+    )
+}
+
+fn capture_git<A: AsRef<OsStr>>(
+    executable: &OsStr,
+    cwd: &Path,
+    args: &[A],
+    timeout: Duration,
+    stdout_limit: usize,
+) -> Result<(Output, bool), WorkspaceFailure> {
     let mut command = Command::new(executable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     // The child process receives a controlled Git environment. Repository
     // configuration, hooks, filters, fsmonitor, helpers, and inherited
     // GIT_* variables are attacker-controlled input at this boundary.
@@ -749,26 +803,40 @@ fn run_git_with_timeout<A: AsRef<OsStr>>(
         }
     })?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| backend_failure("git-cli: spawned Git child has no stdout capture pipe"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| backend_failure("git-cli: spawned Git child has no stderr capture pipe"))?;
-    let stdout_handle = thread::spawn(move || read_bounded(stdout, MAX_GIT_OUTPUT_BYTES));
+    let stop = runner::PipeReadStop::default();
+    let pipes = (|| {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout pipe"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
+        Ok::<_, io::Error>((
+            runner::ChildPipe::new(stdout, stop.clone())?,
+            runner::ChildPipe::new(stderr, stop.clone())?,
+        ))
+    })();
+    let (stdout, stderr) = match pipes {
+        Ok(pipes) => pipes,
+        Err(error) => {
+            runner::kill_process_tree(&mut child);
+            return Err(backend_failure(format!(
+                "git-cli: cannot prepare capture pipes: {error}"
+            )));
+        }
+    };
+    let stdout_handle = thread::spawn(move || read_bounded(stdout, stdout_limit));
     let stderr_handle = thread::spawn(move || read_bounded(stderr, MAX_GIT_OUTPUT_BYTES));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
-        match child.try_wait() {
+        match runner::try_wait_process_tree(&mut child) {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                stop.stop();
+                runner::kill_process_tree(&mut child);
                 return Err(backend_failure(format!(
                     "git-cli: git command timed out after {} ms",
                     timeout.as_millis()
@@ -776,25 +844,27 @@ fn run_git_with_timeout<A: AsRef<OsStr>>(
             }
             Ok(None) => thread::sleep(Duration::from_millis(5)),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                stop.stop();
+                runner::kill_process_tree(&mut child);
                 return Err(backend_failure(format!(
                     "git-cli: cannot wait for git process: {error}"
                 )));
             }
         }
     };
+    while !stdout_handle.is_finished() || !stderr_handle.is_finished() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            stop.stop();
+            return Err(backend_failure(
+                "git-cli: git capture timed out waiting for EOF",
+            ));
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
     let stdout = join_capture(stdout_handle, "stdout")?;
     let stderr = join_capture(stderr_handle, "stderr")?;
 
-    if stdout.overflowed {
-        return Err(backend_failure(format!(
-            "git-cli: git stdout exceeded {} bytes; refusing unbounded payload",
-            MAX_GIT_OUTPUT_BYTES
-        )));
-    }
     if stderr.overflowed {
         return Err(backend_failure(format!(
             "git-cli: git stderr exceeded {} bytes; refusing unbounded payload",
@@ -802,11 +872,14 @@ fn run_git_with_timeout<A: AsRef<OsStr>>(
         )));
     }
 
-    Ok(Output {
-        status,
-        stdout: stdout.bytes,
-        stderr: stderr.bytes,
-    })
+    Ok((
+        Output {
+            status,
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
+        },
+        stdout.overflowed,
+    ))
 }
 
 fn git_child_path(executable: &OsStr) -> OsString {

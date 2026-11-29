@@ -478,7 +478,10 @@ fn outcome_response(
             branch,
             Some(plan.revision().revision_seq),
             None,
-            plan.revision().changeset_hash.clone(),
+            match plan.takeover_return_warning() {
+                Some(warning) => format!("{}. {warning}", plan.revision().changeset_hash),
+                None => plan.revision().changeset_hash.clone(),
+            },
         ),
         PlanningProposalOutcome::WaitingForHuman(decision) => success(
             "WAITING_FOR_HUMAN",

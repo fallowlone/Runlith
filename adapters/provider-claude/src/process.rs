@@ -95,8 +95,8 @@ impl CancelFlag {
 ///   the drain threads get `capture_grace` past the reap to observe pipe
 ///   EOF; a double-forked daemon grandchild outliving the CLI while
 ///   holding an inherited pipe then degrades to truncated tail output,
-///   never to an unbounded join. The timeout/cancel paths kill the tree
-///   first, so their joins stay prompt without a grace.
+///   never to an unbounded join. Cancellation and timeout stop capture
+///   immediately and terminate the process tree.
 ///
 /// How one provider invocation reaches its child process (TASK-SEC-R1 R1-H1).
 ///
@@ -298,17 +298,34 @@ pub(crate) fn spawn_and_supervise(
     // Drain threads: bounded shared buffers so a chatty child can
     // neither deadlock on a full pipe nor exceed the capture bound. The
     // +1 byte detects over-bound output for an explicit refusal.
-    let (stdout_buf, stdout_handle) = drain_thread(child.stdout.take(), max_stream_bytes);
-    let (stderr_buf, stderr_handle) = drain_thread(child.stderr.take(), max_stream_bytes);
+    let stop = runner::PipeReadStop::default();
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| runner::ChildPipe::new(pipe, stop.clone()))
+        .transpose();
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| runner::ChildPipe::new(pipe, stop.clone()))
+        .transpose();
+    let (stdout, stderr) = match (stdout, stderr) {
+        (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+        (Err(error), _) | (_, Err(error)) => {
+            kill_tree_and_reap(child);
+            return Err(ClaudeFailure::SpawnFailed {
+                detail: bounded_detail(format!("claude capture setup failed: {error}")),
+            });
+        }
+    };
+    let stdout_drain = drain_thread(stdout, max_stream_bytes);
+    let stderr_drain = drain_thread(stderr, max_stream_bytes);
 
     let start = Instant::now();
     let outcome = loop {
         if cancel.is_cancelled() {
+            stop.stop();
             kill_tree_and_reap(child);
-            // Drain threads joined (not detached): the tree kill closed
-            // every pipe end the child tree held, so joining is prompt.
-            join_drain(stdout_buf, stdout_handle);
-            join_drain(stderr_buf, stderr_handle);
             break ChildOutcome::Cancelled;
         }
         match runner::try_wait_process_tree(child) {
@@ -318,11 +335,8 @@ pub(crate) fn spawn_and_supervise(
                 // Finalize with a bounded grace instead of an unbounded
                 // join: provider plumbing must never block daemon
                 // reconciliation indefinitely.
-                let (stdout, stderr) = join_drains_graceful(
-                    (stdout_buf, stdout_handle),
-                    (stderr_buf, stderr_handle),
-                    capture_grace,
-                );
+                let (stdout, stderr) =
+                    join_drains_graceful(stdout_drain, stderr_drain, capture_grace, &stop);
                 break ChildOutcome::Exited {
                     code: status.code(),
                     stdout,
@@ -331,19 +345,15 @@ pub(crate) fn spawn_and_supervise(
             }
             Ok(None) => {
                 if start.elapsed() > deadline {
+                    stop.stop();
                     kill_tree_and_reap(child);
-                    // Drain threads still joined to avoid leaking them;
-                    // their bytes are discarded on timeout.
-                    join_drain(stdout_buf, stdout_handle);
-                    join_drain(stderr_buf, stderr_handle);
                     break ChildOutcome::TimedOut;
                 }
                 std::thread::sleep(WAIT_POLL_QUANTUM);
             }
             Err(error) => {
+                stop.stop();
                 kill_tree_and_reap(child);
-                join_drain(stdout_buf, stdout_handle);
-                join_drain(stderr_buf, stderr_handle);
                 return Err(ClaudeFailure::SpawnFailed {
                     detail: bounded_detail(format!("claude process wait failed: {error}")),
                 });
@@ -407,15 +417,6 @@ fn take_shared(shared: &SharedCapture) -> Vec<u8> {
     shared.lock().map(|buf| buf.clone()).unwrap_or_default()
 }
 
-/// Blocking join for paths where the whole child tree is already dead
-/// (kill paths): every pipe end is closed, so EOF is prompt.
-fn join_drain(shared: SharedCapture, handle: Option<std::thread::JoinHandle<()>>) -> Vec<u8> {
-    if let Some(handle) = handle {
-        let _ = handle.join();
-    }
-    take_shared(&shared)
-}
-
 /// Bounded joint join for the natural-exit path: waits up to ONE `grace`
 /// total for BOTH drain threads to observe EOF, then finalizes with the
 /// bytes collected so far. A still-blocked thread is detached (its handle
@@ -431,6 +432,7 @@ fn join_drains_graceful(
     stdout_drain: (SharedCapture, Option<std::thread::JoinHandle<()>>),
     stderr_drain: (SharedCapture, Option<std::thread::JoinHandle<()>>),
     grace: Duration,
+    stop: &runner::PipeReadStop,
 ) -> (Vec<u8>, Vec<u8>) {
     let deadline = Instant::now() + grace;
     loop {
@@ -447,6 +449,7 @@ fn join_drains_graceful(
         }
         std::thread::sleep(WAIT_POLL_QUANTUM);
     }
+    stop.stop();
     (take_drain(stdout_drain), take_drain(stderr_drain))
 }
 

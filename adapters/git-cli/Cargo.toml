@@ -10,6 +10,7 @@ name = "git_cli"
 path = "src/lib.rs"
 
 [dependencies]
+runner = { path = "../../crates/runner" }
 workspace = { path = "../../crates/workspace" }
 repo-finder = { path = "../../crates/repo-finder" }
 

@@ -217,44 +217,58 @@ impl<C: Clock> HumanDecisionService<C> {
 
     /// Abandons every expired ACTIVE takeover record (optionally scoped
     /// to one task), unparking each scope. An ACTIVE record on a
-    /// non-Blocked task is impossible through the shipped transitions
-    /// and fails closed instead of abandoning.
+    /// non-Blocked task fails closed. A bad record does not stop other
+    /// scopes from expiring; the first error is returned after the sweep.
     pub fn reconcile_takeover_expiry(
         &mut self,
         task_id: Option<&TaskId>,
     ) -> ServiceResult<Vec<TakeoverAdmission>> {
         let now = self.clock.now_millis();
         let mut abandoned = Vec::new();
+        let mut first_error = None;
         for record in self.store.expired_active_takeovers(task_id, now)? {
-            let task = self
-                .store
-                .get_task(&record.task_id)?
-                .ok_or_else(|| missing_takeover_task(&record.task_id))?;
-            if task.state() != TaskState::Blocked {
-                return Err(StorageError::Corrupt(format!(
-                    "takeover {} is ACTIVE but task {} is {}",
-                    record.id.as_str(),
-                    record.task_id.as_str(),
-                    task.state().as_str(),
-                ))
-                .into());
+            match self.expire_one_takeover(&record, now) {
+                Ok(expired) => abandoned.push(expired),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
-            let mut next = task.clone();
-            next.apply(TransitionCommand::Start)?;
-            let unpark = takeover_unpark_event(
-                now,
-                &task,
-                &next,
-                &record.id,
-                &format!("takeover-expiry:{}:{now}", record.id.as_str()),
-            );
-            abandoned.push(self.store.abandon_takeover(AbandonTakeover {
-                record_id: record.id.clone(),
-                unpark_event: unpark,
-                now_ms: now,
-            })?);
         }
-        Ok(abandoned)
+        first_error.map_or(Ok(abandoned), Err)
+    }
+
+    fn expire_one_takeover(
+        &mut self,
+        record: &TakeoverAdmission,
+        now: u64,
+    ) -> ServiceResult<TakeoverAdmission> {
+        let task = self
+            .store
+            .get_task(&record.task_id)?
+            .ok_or_else(|| missing_takeover_task(&record.task_id))?;
+        if task.state() != TaskState::Blocked {
+            return Err(StorageError::Corrupt(format!(
+                "takeover {} is ACTIVE but task {} is {}",
+                record.id.as_str(),
+                record.task_id.as_str(),
+                task.state().as_str(),
+            ))
+            .into());
+        }
+        let mut next = task.clone();
+        next.apply(TransitionCommand::Start)?;
+        let unpark = takeover_unpark_event(
+            now,
+            &task,
+            &next,
+            &record.id,
+            &format!("takeover-expiry:{}:{now}", record.id.as_str()),
+        );
+        Ok(self.store.abandon_takeover(AbandonTakeover {
+            record_id: record.id.clone(),
+            unpark_event: unpark,
+            now_ms: now,
+        })?)
     }
 
     /// Renders the human-facing handoff packet over the HDR plus the

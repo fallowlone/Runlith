@@ -211,10 +211,20 @@ pub fn classify_replay(original: &ReplayIdentity, candidate: &ReplayIdentity) ->
 fn hash_fields(domain: &[u8], fields: &[&str]) -> String {
     let mut hash = Sha256::new();
     hash.update(domain);
-    hash.update(b"\0");
-    for field in fields {
-        hash.update(field.as_bytes());
+    if fields.iter().any(|field| field.contains('\0')) {
+        // A distinct marker and length framing disambiguate embedded NULs.
+        hash.update(b"/length-prefixed\0");
+        for field in fields {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+    } else {
+        // Preserve hashes of previously recorded ordinary workspace intents.
         hash.update(b"\0");
+        for field in fields {
+            hash.update(field.as_bytes());
+            hash.update(b"\0");
+        }
     }
     format!("sha256:{:x}", hash.finalize())
 }
@@ -690,6 +700,14 @@ mod tests {
         assert_ne!(
             cleanup,
             cleanup_params_hash("/root/ws-1", "ws-1", "e-1", "other-scope")
+        );
+    }
+
+    #[test]
+    fn embedded_nuls_do_not_make_different_parameters_identical() {
+        assert_ne!(
+            cleanup_params_hash("/workspace", "lease\0suffix", "exec", "branch"),
+            cleanup_params_hash("/workspace", "lease", "suffix\0exec", "branch")
         );
     }
 

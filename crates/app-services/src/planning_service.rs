@@ -140,9 +140,15 @@ pub struct AcceptedPlanRevision {
     planning_cost_receipt: PlanningCostReceipt,
     planning_input_snapshot_id: PlanningInputSnapshotId,
     planning_input_fingerprint: String,
+    takeover_return_warning: Option<String>,
 }
 
 impl AcceptedPlanRevision {
+    /// Separate post-commit failure, when the accepted revision could not unpark its takeover.
+    #[must_use]
+    pub fn takeover_return_warning(&self) -> Option<&str> {
+        self.takeover_return_warning.as_deref()
+    }
     #[must_use]
     pub fn revision(&self) -> &PlanRevision {
         &self.revision
@@ -425,6 +431,7 @@ impl<C: Clock> PlanningService<C> {
             planning_cost_receipt: snapshot.planning_cost_receipt,
             planning_input_snapshot_id: snapshot.lineage.planning_input_snapshot_id,
             planning_input_fingerprint: snapshot.lineage.planning_input_fingerprint,
+            takeover_return_warning: None,
         }))
     }
 
@@ -671,9 +678,16 @@ impl<C: Clock> PlanningService<C> {
             || planner.propose_decomposition(request),
             proposal_receipt,
         )?;
-        let outcome = self.conclude_proposal(branch, base, metered, policy, target)?;
-        if let (Some(record_id), PlanningProposalOutcome::Accepted(_)) = (&returning, &outcome) {
-            self.complete_takeover_return(record_id, branch)?;
+        let mut outcome = self.conclude_proposal(branch, base, metered, policy, target)?;
+        if let (Some(record_id), PlanningProposalOutcome::Accepted(accepted)) =
+            (&returning, &mut outcome)
+        {
+            if let Err(error) = self.complete_takeover_return(record_id, branch) {
+                accepted.takeover_return_warning = Some(format!(
+                    "takeover {} return incomplete: {error}",
+                    record_id.as_str()
+                ));
+            }
         }
         Ok(outcome)
     }
@@ -2028,6 +2042,7 @@ impl<C: Clock> PlanningService<C> {
                 planning_cost_receipt: proposal.planning_cost_receipt,
                 planning_input_snapshot_id: snapshot.id,
                 planning_input_fingerprint: snapshot.input_fingerprint,
+                takeover_return_warning: None,
             },
         )))
     }

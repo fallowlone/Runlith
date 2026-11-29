@@ -14,7 +14,6 @@
 //! non-interactive, local only, with bounded capture via `runner`.
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
 
 use workspace::{
     DiffChangeKind, DiffEntry, DiffEvidence, Revision, TrustedCommonGit, WorkspaceFailure,
@@ -23,7 +22,7 @@ use workspace::{
 
 use crate::observe;
 use crate::runner::{
-    absolutize, backend_failure, bounded_detail, run_git, run_git_text,
+    absolutize, backend_failure, bounded_detail, run_git_prefix, run_git_text,
     validate_repository_boundary,
 };
 
@@ -85,25 +84,23 @@ pub fn compute_diff(
     prove_base_present(executable, &abs, lease.base_revision())?;
 
     let mut truncated = false;
-    let mut committed = if head.as_str() == lease.base_revision().as_str() {
+    let committed = if head.as_str() == lease.base_revision().as_str() {
         Vec::new()
     } else {
-        let entries = committed_changes(
+        let (entries, output_truncated) = committed_changes(
             executable,
             &abs,
             lease.base_revision().as_str(),
             head.as_str(),
         )?;
+        truncated |= output_truncated;
         truncate_entries(entries, &mut truncated)
     };
-    let mut working = working_changes(executable, &abs)?;
-    if working.len() > MAX_DIFF_ENTRIES {
-        working.truncate(MAX_DIFF_ENTRIES);
-        truncated = true;
-    }
-    let _ = &mut committed;
+    let (entries, output_truncated) = working_changes(executable, &abs)?;
+    truncated |= output_truncated;
+    let working = truncate_entries(entries, &mut truncated);
 
-    let has_working_tree_changes = !working.is_empty();
+    let has_working_tree_changes = output_truncated || !working.is_empty();
     let summary = diff_summary(
         lease.base_revision(),
         Some(&head),
@@ -155,8 +152,8 @@ fn committed_changes(
     worktree: &std::path::Path,
     base: &str,
     head: &str,
-) -> Result<Vec<DiffEntry>, WorkspaceFailure> {
-    let output = run_git(
+) -> Result<(Vec<DiffEntry>, bool), WorkspaceFailure> {
+    let (output, truncated) = run_git_prefix(
         executable,
         worktree,
         &[
@@ -174,15 +171,18 @@ fn committed_changes(
             "git-cli: cannot compute committed diff for base {base}"
         )));
     }
-    parse_diff_name_status_z(&output.stdout)
+    Ok((
+        parse_diff_name_status_z(&output.stdout, truncated)?,
+        truncated,
+    ))
 }
 
 /// Working-tree/index changes via `status --porcelain=v1 -z`.
 fn working_changes(
     executable: &OsStr,
     worktree: &std::path::Path,
-) -> Result<Vec<DiffEntry>, WorkspaceFailure> {
-    let output = run_git(
+) -> Result<(Vec<DiffEntry>, bool), WorkspaceFailure> {
+    let (output, truncated) = run_git_prefix(
         executable,
         worktree,
         &[
@@ -202,7 +202,10 @@ fn working_changes(
             "git-cli: cannot observe working-tree status for diff",
         ));
     }
-    parse_status_porcelain_z(&output.stdout)
+    Ok((
+        parse_status_porcelain_z(&output.stdout, truncated)?,
+        truncated,
+    ))
 }
 
 fn truncate_entries(mut entries: Vec<DiffEntry>, truncated: &mut bool) -> Vec<DiffEntry> {
@@ -243,9 +246,23 @@ fn diff_summary(
 /// Records: `<status>\0<path>\0` for single-path changes, where `<status>`
 /// is one letter (`A`/`M`/`D`/`T`/`U`/unknown) — or `<R-score>\0<old>\0<new>\0`
 /// / `<C-score>\0<old>\0<new>\0` for renames/copies (old first, new second).
-fn parse_diff_name_status_z(bytes: &[u8]) -> Result<Vec<DiffEntry>, WorkspaceFailure> {
-    let text = String::from_utf8_lossy(bytes);
-    let tokens: Vec<&str> = text.split('\0').collect();
+fn complete_fields(bytes: &[u8], truncated: bool) -> &[u8] {
+    if truncated {
+        &bytes[..bytes
+            .iter()
+            .rposition(|byte| *byte == 0)
+            .map_or(0, |i| i + 1)]
+    } else {
+        bytes
+    }
+}
+
+fn parse_diff_name_status_z(
+    bytes: &[u8],
+    truncated: bool,
+) -> Result<Vec<DiffEntry>, WorkspaceFailure> {
+    let text = String::from_utf8_lossy(complete_fields(bytes, truncated));
+    let tokens: Vec<&str> = text.split_terminator('\0').collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -255,6 +272,10 @@ fn parse_diff_name_status_z(bytes: &[u8]) -> Result<Vec<DiffEntry>, WorkspaceFai
             continue;
         }
         let first = token.as_bytes()[0] as char;
+        let last = i + if matches!(first, 'R' | 'C') { 2 } else { 1 };
+        if truncated && last >= tokens.len() {
+            break;
+        }
         if first == 'R' || first == 'C' {
             let old = tokens.get(i + 1).copied().unwrap_or("");
             let new = tokens.get(i + 2).copied().unwrap_or("");
@@ -310,9 +331,12 @@ fn parse_diff_name_status_z(bytes: &[u8]) -> Result<Vec<DiffEntry>, WorkspaceFai
 /// Records: `XY SP path\0` for single-path entries (`XY` are the index /
 /// worktree codes, `SP` a literal space). Renames/copies in the index are
 /// `R  new\0old\0` (new first, old second — reversed vs `diff`).
-fn parse_status_porcelain_z(bytes: &[u8]) -> Result<Vec<DiffEntry>, WorkspaceFailure> {
-    let text = String::from_utf8_lossy(bytes);
-    let tokens: Vec<&str> = text.split('\0').collect();
+fn parse_status_porcelain_z(
+    bytes: &[u8],
+    truncated: bool,
+) -> Result<Vec<DiffEntry>, WorkspaceFailure> {
+    let text = String::from_utf8_lossy(complete_fields(bytes, truncated));
+    let tokens: Vec<&str> = text.split_terminator('\0').collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -334,6 +358,9 @@ fn parse_status_porcelain_z(bytes: &[u8]) -> Result<Vec<DiffEntry>, WorkspaceFai
             return Err(backend_failure("git-cli: empty path in status output"));
         }
         if x == 'R' || x == 'C' {
+            if truncated && i + 1 >= tokens.len() {
+                break;
+            }
             let old = tokens.get(i + 1).copied().unwrap_or("");
             if old.is_empty() {
                 return Err(backend_failure(
@@ -389,7 +416,6 @@ fn parse_status_porcelain_z(bytes: &[u8]) -> Result<Vec<DiffEntry>, WorkspaceFai
             break;
         }
     }
-    let _ = PathBuf::new();
     Ok(out)
 }
 
@@ -401,7 +427,7 @@ mod tests {
     fn diff_name_status_z_parses_modify_and_rename() {
         // M path, then R-score old new (old first, new second).
         let raw = b"M\0file.txt\0R071\0old.txt\0new.txt\0A\0added.txt\0D\0gone.txt\0";
-        let entries = parse_diff_name_status_z(raw).unwrap();
+        let entries = parse_diff_name_status_z(raw, false).unwrap();
         assert_eq!(entries.len(), 5);
         assert_eq!(entries[0].path, "file.txt");
         assert_eq!(entries[0].kind, DiffChangeKind::Modified);
@@ -417,7 +443,7 @@ mod tests {
     fn status_porcelain_z_parses_dirty_and_untracked() {
         // XY SP path records; rename is new-then-old across two NUL fields.
         let raw = b" M file.txt\0?? new.txt\0R  renamed2.txt\0file.txt\0";
-        let entries = parse_status_porcelain_z(raw).unwrap();
+        let entries = parse_status_porcelain_z(raw, false).unwrap();
         assert_eq!(entries.len(), 4);
         assert_eq!(entries[0].kind, DiffChangeKind::Modified);
         assert_eq!(entries[1].kind, DiffChangeKind::Untracked);
@@ -426,6 +452,26 @@ mod tests {
         assert_eq!(entries[2].path, "renamed2.txt");
         assert_eq!(entries[3].path, "file.txt");
         assert_eq!(entries[3].kind, DiffChangeKind::Deleted);
+    }
+
+    #[test]
+    fn truncated_diff_and_status_keep_only_complete_records() {
+        let changes = parse_diff_name_status_z(b"M\0kept\0R100\0old\0incomplete", true).unwrap();
+        assert_eq!(
+            changes
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
+        let working = parse_status_porcelain_z(b" M kept\0R  renamed\0incomplete", true).unwrap();
+        assert_eq!(
+            working
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
     }
 
     #[test]

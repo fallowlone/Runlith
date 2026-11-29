@@ -605,6 +605,21 @@ impl ContinuityStorePort for SqliteStore {
             });
         }
         checkpoint.validate()?;
+        let epoch_accepts_commit: bool = transaction
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM continuity_epochs
+                    WHERE epoch_id = ?1 AND state = 'ACTIVE' AND checkpointed_by IS NULL
+                 )",
+                params![checkpoint.epoch_ref.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(backend)?;
+        if !epoch_accepts_commit {
+            return Err(ContinuityError::InvalidInput(
+                "epoch is no longer active or already has a committed checkpoint".to_owned(),
+            ));
+        }
         if let Some(parent) = &checkpoint.parent_checkpoint {
             let parent_committed: bool = transaction
                 .query_row(
@@ -992,9 +1007,12 @@ impl ContinuityStorePort for SqliteStore {
         let mut statement = self
             .connection()
             .prepare(
-                "SELECT checkpoint_id, successor, started_at, completed_at
-                 FROM continuity_activations WHERE completed_at IS NULL
-                 ORDER BY checkpoint_id",
+                "SELECT a.checkpoint_id, a.successor, a.started_at, a.completed_at
+                 FROM continuity_activations a
+                 JOIN continuity_checkpoints c ON c.checkpoint_id = a.checkpoint_id
+                 JOIN continuity_epochs e ON e.epoch_id = c.epoch_ref
+                 WHERE a.completed_at IS NULL AND e.checkpointed_by = a.checkpoint_id
+                 ORDER BY a.checkpoint_id",
             )
             .map_err(backend)?;
         let rows: Vec<(String, Option<String>, i64, Option<i64>)> = statement

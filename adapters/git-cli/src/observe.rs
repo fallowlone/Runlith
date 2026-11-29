@@ -13,9 +13,13 @@ use std::path::{Path, PathBuf};
 use workspace::{BranchRef, GitStateSnapshot, TrustedCommonGit, WorkspaceFailure, WorktreeStatus};
 
 use crate::runner::{
-    absolutize, backend_failure, bounded_detail, classify_repository, run_git, run_git_text,
-    stderr_excerpt, validate_repository_boundary, RepoClass,
+    absolutize, backend_failure, bounded_detail, classify_repository, run_git, run_git_prefix,
+    run_git_text, run_git_with_stdout_limit, stderr_excerpt, validate_repository_boundary,
+    RepoClass,
 };
+
+// Exact staged manifests need a larger bound than ordinary Git metadata.
+const MAX_INDEX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 
 /// Canonical metadata source for the protected/default branch.
 ///
@@ -178,7 +182,12 @@ pub fn git_state_snapshot(
             "git-cli: cannot resolve exact HEAD tree for state capture",
         ));
     }
-    let index = run_git(executable, &abs, &["ls-files", "--stage", "-z"])?;
+    let index = run_git_with_stdout_limit(
+        executable,
+        &abs,
+        &["ls-files", "--stage", "-z"],
+        MAX_INDEX_MANIFEST_BYTES,
+    )?;
     if !index.status.success() {
         return Err(backend_failure(format!(
             "git-cli: cannot capture index manifest ({})",
@@ -413,6 +422,13 @@ pub(crate) fn finder_worktree_status(
             "git-cli: cannot determine worktree dirtiness",
         ));
     }
+    // Finder honors per-directory .gitignore and can read files skipped by
+    // info/exclude or core.excludesFile. Such files make its cache ineligible.
+    if status == WorktreeStatus::Clean
+        && has_untracked(executable, &root, "--exclude-per-directory=.gitignore")?
+    {
+        return Ok(WorktreeStatus::DirtyUntracked);
+    }
     Ok(status)
 }
 
@@ -420,7 +436,7 @@ fn worktree_porcelain_status(
     executable: &OsStr,
     path: &Path,
 ) -> Result<WorktreeStatus, WorkspaceFailure> {
-    let status = run_git(
+    let (status, truncated) = run_git_prefix(
         executable,
         path,
         // `--ignore-submodules=all` keeps `status` from spawning a child
@@ -438,9 +454,33 @@ fn worktree_porcelain_status(
     if !status.status.success() {
         return Ok(WorktreeStatus::Invalid);
     }
-    Ok(classify_porcelain(
-        String::from_utf8_lossy(&status.stdout).as_ref(),
-    ))
+    let classified = classify_porcelain(String::from_utf8_lossy(&status.stdout).as_ref());
+    if truncated
+        && classified != WorktreeStatus::DirtyUntracked
+        && has_untracked(executable, path, "--exclude-standard")?
+    {
+        return Ok(WorktreeStatus::DirtyUntracked);
+    }
+    Ok(classified)
+}
+
+fn has_untracked(executable: &OsStr, path: &Path, ignore: &str) -> Result<bool, WorkspaceFailure> {
+    let (output, _) = run_git_prefix(
+        executable,
+        path,
+        &[
+            "ls-files",
+            "--others",
+            "--directory",
+            "--no-empty-directory",
+            ignore,
+            "-z",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(backend_failure("git-cli: cannot list untracked files"));
+    }
+    Ok(!output.stdout.is_empty())
 }
 
 /// Porcelain classifier: `??` counts as untracked dirt, any other entry as

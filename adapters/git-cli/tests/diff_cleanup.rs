@@ -85,6 +85,29 @@ fn diff_clean_worktree_is_empty_with_authoritative_base() {
 }
 
 #[test]
+fn oversized_working_diff_returns_truncated_evidence() {
+    let adapter = GitCli::new();
+    let fx = Fixture::new("diff-large");
+    let anchor = anchor_for(&adapter, &fx.path_str());
+    let base = fx.primary_head();
+    let target = target_path(&fx, "ws-diff-large");
+    let lease = lease_at("dc-large", "agent/e-dc-large", &base, &target);
+    adapter
+        .create_worktree(&lease, &fx.path_str(), target.to_str().unwrap(), &anchor)
+        .unwrap();
+    let suffix = "x".repeat(235);
+    for i in 0..4_500 {
+        std::fs::write(target.join(format!("{i:04}-{suffix}")), b"").unwrap();
+    }
+    let evidence = adapter.compute_diff(&lease, &anchor).unwrap();
+    assert!(evidence.diff.truncated);
+    assert!(evidence.diff.has_working_tree_changes);
+    assert_eq!(evidence.diff.status, WorktreeStatus::DirtyUntracked);
+    assert_eq!(evidence.diff.working.len(), workspace::MAX_DIFF_ENTRIES);
+    assert_eq!(evidence.diff.working[0].path, format!("0000-{suffix}"));
+}
+
+#[test]
 fn diff_detects_tracked_unstaged_modification() {
     let adapter = GitCli::new();
     let fx = Fixture::new("diff-tracked");

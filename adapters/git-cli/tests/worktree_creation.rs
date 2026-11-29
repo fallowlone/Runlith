@@ -268,6 +268,56 @@ fn invalid_revision_creates_nothing() {
 }
 
 #[test]
+fn staged_index_snapshot_above_one_mebibyte_is_exact() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let adapter = GitCli::new();
+    let fx = Fixture::new("large-index");
+    let anchor = anchor_for(&adapter, &fx.path_str());
+    fx.write_tracked("seed.txt", b"fixture");
+    git(&fx.dir, &["add", "seed.txt"]);
+    let oid = git(&fx.dir, &["rev-parse", ":seed.txt"]);
+    let mut child = Command::new("git")
+        .args(["update-index", "-z", "--index-info"])
+        .current_dir(&fx.dir)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let suffix = "x".repeat(220);
+    for i in 0..4_500 {
+        write!(input, "100644 {oid}\t{i:04}-{suffix}\0").unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+
+    let expected = Command::new("git")
+        .args(["ls-files", "--stage", "-z"])
+        .current_dir(&fx.dir)
+        .output()
+        .unwrap();
+    assert!(expected.status.success());
+    assert!(expected.stdout.len() > 1024 * 1024);
+    let shot = adapter.git_state_snapshot(&fx.path_str(), &anchor).unwrap();
+    assert_eq!(shot.index_manifest, expected.stdout);
+}
+
+#[test]
+fn finder_revision_marks_files_from_info_exclude_as_dirty() {
+    use repo_finder::{RepoRevisionPort, RepoRoot};
+
+    let adapter = GitCli::new();
+    let fx = Fixture::new("finder-info-exclude");
+    let root = RepoRoot::new(fx.dir.clone()).unwrap();
+    assert!(!adapter.resolve(&root).unwrap().dirty);
+    std::fs::write(fx.dir.join(".git/info/exclude"), "local-notes.txt\n").unwrap();
+    std::fs::write(fx.dir.join("local-notes.txt"), "locally excluded content").unwrap();
+    assert!(git(&fx.dir, &["status", "--porcelain"]).is_empty());
+    assert!(adapter.resolve(&root).unwrap().dirty);
+}
+
+#[test]
 fn finder_revision_reports_detached_worktree_edits() {
     use repo_finder::{RepoRevisionPort, RepoRoot};
 

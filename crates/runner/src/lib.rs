@@ -23,7 +23,9 @@ use zeroize::Zeroizing;
 
 use policy::{Capability, EffectiveCapabilities, ScopeId};
 
+mod child_pipe;
 mod process_cleanup;
+pub use child_pipe::{ChildPipe, PipeReadStop};
 pub use process_cleanup::{
     kill_process_tree, terminate_process_tree, try_wait_process_tree, OrphanGuard,
 };

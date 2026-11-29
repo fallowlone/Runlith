@@ -829,6 +829,74 @@ fn execution_state_failure_commits_no_event() {
 }
 
 #[test]
+fn attempt_writes_require_the_persisted_journal_scope() {
+    let db = TestDb::new("attempt-journal-scope");
+    let mut store = db.open();
+    let task = seed_task(&mut store, "P-1", "T-1");
+    let other = seed_task(&mut store, "P-2", "T-2");
+    let mut execution = execution(&task, "E-1");
+    store
+        .create_execution_with_event(
+            &execution,
+            &base_event(
+                EventType::ExecutionCreated,
+                &task,
+                Some(execution.id().clone()),
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+    let attempt = open_attempt(&mut execution, "A-1", "executor-a");
+    let created = base_event(
+        EventType::AttemptCreated,
+        &task,
+        Some(execution.id().clone()),
+        Some(attempt.id().clone()),
+        None,
+    );
+    let mut wrong_created = created.clone();
+    wrong_created.task_id = Some(other.id().clone());
+    wrong_created.project_id = Some(other.project_id().clone());
+    assert!(matches!(
+        store.create_attempt_with_event(&attempt, &wrong_created),
+        Err(StorageError::ConstraintViolation(_))
+    ));
+    assert_eq!(journal_len(&store), 1);
+    assert!(store.get_attempt(attempt.id()).unwrap().is_none());
+    store.create_attempt_with_event(&attempt, &created).unwrap();
+
+    let concluded = base_event(
+        EventType::AttemptConcluded,
+        &task,
+        Some(execution.id().clone()),
+        Some(attempt.id().clone()),
+        Some(AttemptOutcome::Failed),
+    );
+    let mut wrong_execution = concluded.clone();
+    wrong_execution.execution_id = Some(ExecutionId::new("E-other").unwrap());
+    let mut wrong_project = concluded.clone();
+    wrong_project.project_id = Some(other.project_id().clone());
+    for event in [wrong_execution, wrong_project] {
+        assert!(matches!(
+            store.conclude_attempt_with_event(
+                attempt.id(),
+                DomainOutcome::Failed,
+                "fixture",
+                &event
+            ),
+            Err(StorageError::ConstraintViolation(_))
+        ));
+        assert!(store.get_attempt(attempt.id()).unwrap().unwrap().is_open());
+        assert_eq!(journal_len(&store), 2);
+    }
+    store
+        .conclude_attempt_with_event(attempt.id(), DomainOutcome::Failed, "fixture", &concluded)
+        .unwrap();
+    assert_eq!(journal_len(&store), 3);
+}
+
+#[test]
 fn attempt_event_failure_rolls_back_the_attempt() {
     let db = TestDb::new("atomic-attempt-event");
     let mut store = db.open();

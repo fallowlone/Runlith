@@ -86,7 +86,7 @@ fn seed_resolved_takeover(
     task_id: &TaskId,
     leave_run_active: bool,
 ) -> Fixture {
-    let branch = PlanBranchId::new("branch-takeover-svc").unwrap();
+    let branch = PlanBranchId::new(format!("branch-{}", task_id.as_str())).unwrap();
     let gate_evidence = vec![evidence("takeover-gate-svc")];
     let snapshot = PlanningInputSnapshot::new(
         branch.clone(),
@@ -306,6 +306,49 @@ fn reconcile_abandons_expired_takeover() {
     let tasks = db.tasks(EXPIRY + 1);
     let task = tasks.get_task(&fixture.task_id).unwrap().unwrap();
     assert_eq!(task.state(), TaskState::Running);
+}
+
+#[test]
+fn malformed_takeover_does_not_block_expiry_for_another_task() {
+    let db = TestDb::new("reconcile-other-after-error");
+    let mut store = db.store();
+    let bad = seed_running_task(&mut store, "task-bad", "legacy takeover");
+    let good = seed_running_task(&mut store, "task-good", "regular takeover");
+    let first = seed_resolved_takeover(&mut store, &bad, false);
+    let second = seed_resolved_takeover(&mut store, &good, false);
+    drop(store);
+    let mut decisions = db.decisions(NOW + 40);
+    let bad_record = decisions.apply_takeover(&first.hdr_id, EXPIRY).unwrap();
+    let good_record = decisions.apply_takeover(&second.hdr_id, EXPIRY).unwrap();
+    drop(decisions);
+    rusqlite::Connection::open(&db.path)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET state = 'RUNNING' WHERE id = 'task-bad'",
+            [],
+        )
+        .unwrap();
+
+    let mut service = db.decisions(EXPIRY + 1);
+    assert!(matches!(
+        service.reconcile_takeover_expiry(None),
+        Err(app_services::ServiceError::Storage(StorageError::Corrupt(
+            _
+        )))
+    ));
+    let store = db.store();
+    assert_eq!(
+        store.get_takeover(&bad_record.id).unwrap().unwrap().status,
+        TakeoverStatus::Active
+    );
+    assert_eq!(
+        store.get_takeover(&good_record.id).unwrap().unwrap().status,
+        TakeoverStatus::Expired
+    );
+    assert_eq!(
+        store.get_task(&good).unwrap().unwrap().state(),
+        TaskState::Running
+    );
 }
 
 #[test]

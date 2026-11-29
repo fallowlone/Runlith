@@ -28,8 +28,10 @@ Derived navigation under [adapters](../AGENTS.md); canonical policy: [AGENT.md](
   inside a gitlink directory whose embedded-repository config was not scanned.
 - [Config admission](src/runner.rs) scans local and enabled per-worktree config without includes;
   executable filters/diff drivers, includes and selected core redirections fail closed.
-- [Runner bounds](src/runner.rs) cap each output stream at 1 MiB and child runtime at 30 seconds;
-  excess output or timeout is an error. Diagnostics are bounded to 500 characters plus truncation marker.
+- [Runner bounds](src/runner.rs) ordinarily cap each output stream at 1 MiB and child runtime
+  and capture at 30 seconds. Exact staged index manifests have a separate 64 MiB stdout cap.
+  Diff and status can use a bounded prefix. Exact reads refuse incomplete output.
+  Diagnostics are bounded to 500 characters plus a truncation marker.
 - [Diff evidence](src/diff.rs) separates committed changes from working changes, bounds entries
   using [workspace limits](../../crates/workspace/src/port.rs), and records truncation explicitly.
 - [Creation](src/create.rs) verifies branch/base/path preconditions and observes postconditions;

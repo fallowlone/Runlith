@@ -4649,6 +4649,43 @@ fn takeover_return_unparks_on_accepted() {
 }
 
 #[test]
+fn takeover_return_failure_reports_the_revision_already_accepted() {
+    let db = TestDb::new("takeover-post-commit-refusal");
+    let record = seed_active_takeover(&db, FIXED_MILLIS + 3_600_000);
+    rusqlite::Connection::open(&db.path).unwrap().execute_batch(
+        "CREATE TRIGGER fail_takeover_completion BEFORE UPDATE ON takeover_admissions
+         WHEN NEW.status = 'COMPLETED' BEGIN SELECT RAISE(ABORT, 'forced completion failure'); END;",
+    ).unwrap();
+    let mut service = db.service();
+    let accepted = service
+        .propose_decomposition(
+            &TestPlanner::new(ProposalCase::Valid),
+            &branch(),
+            request("takeover-return-evidence"),
+            &policy(false),
+        )
+        .unwrap();
+    let PlanningProposalOutcome::Accepted(accepted) = accepted else {
+        panic!("expected the committed planning revision");
+    };
+    assert_eq!(accepted.revision().revision_seq, 2);
+    assert!(accepted
+        .takeover_return_warning()
+        .unwrap()
+        .contains(record.id.as_str()));
+    let store = db.store();
+    assert_eq!(store.get_plan_head(&branch()).unwrap(), Some(2));
+    assert_eq!(
+        store.get_takeover(&record.id).unwrap().unwrap().status,
+        TakeoverStatus::Active
+    );
+    assert_eq!(
+        store.get_task(&record.task_id).unwrap().unwrap().state(),
+        TaskState::Blocked
+    );
+}
+
+#[test]
 fn takeover_return_refuses_moved_anchor() {
     let db = TestDb::new("takeover-return-anchor");
     let record = seed_active_takeover(&db, FIXED_MILLIS + 3_600_000);

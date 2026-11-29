@@ -172,18 +172,7 @@ impl crate::task_store::SqliteStore {
         let transaction = self
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let execution_exists: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM executions WHERE id = ?1)",
-            params![attempt.execution_id().as_str()],
-            |row| row.get(0),
-        )?;
-        if !execution_exists {
-            return Err(StorageError::NotFound(format!(
-                "execution {} does not exist for attempt {}",
-                attempt.execution_id(),
-                attempt.id()
-            )));
-        }
+        require_attempt_scope(&transaction, attempt.execution_id().as_str(), event)?;
         // Attempt-identity reservation discipline (TASK-0051, G5): the
         // atomic entry boundary reserves the future Attempt identity for
         // its owning execution. A reservation held by another execution
@@ -275,16 +264,19 @@ impl crate::task_store::SqliteStore {
         let transaction = self
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let updated = transaction.execute(
-            "UPDATE execution_attempts SET outcome = ?1, detail = ?2
-             WHERE attempt_id = ?3 AND outcome IS NULL",
-            params![
-                AttemptOutcome::from(outcome).as_str(),
-                detail.trim(),
-                attempt_id.as_str(),
-            ],
-        )?;
-        if updated == 0 {
+        let execution_id: Option<String> = transaction
+            .query_row(
+                "UPDATE execution_attempts SET outcome = ?1, detail = ?2
+             WHERE attempt_id = ?3 AND outcome IS NULL RETURNING execution_id",
+                params![
+                    AttemptOutcome::from(outcome).as_str(),
+                    detail.trim(),
+                    attempt_id.as_str(),
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(execution_id) = execution_id else {
             let current: Option<Option<String>> = transaction
                 .query_row(
                     "SELECT outcome FROM execution_attempts WHERE attempt_id = ?1",
@@ -298,7 +290,8 @@ impl crate::task_store::SqliteStore {
                     "attempt {attempt_id} is already concluded; history is immutable"
                 )),
             });
-        }
+        };
+        require_attempt_scope(&transaction, &execution_id, event)?;
         let committed = insert_journal_event(&transaction, event)?;
         transaction.commit()?;
         Ok(committed)
@@ -373,30 +366,17 @@ impl crate::task_store::SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut committed = Vec::with_capacity(attempts.len() + 1);
         for attempt in attempts {
-            let owner: Option<String> = transaction
+            let execution_id: Option<String> = transaction
                 .query_row(
-                    "SELECT e.task_id FROM execution_attempts a
-                     JOIN executions e ON e.id = a.execution_id
-                     WHERE a.attempt_id = ?1",
+                    "SELECT execution_id FROM execution_attempts WHERE attempt_id = ?1",
                     params![attempt.attempt_id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()?;
-            match owner {
-                None => {
-                    return Err(StorageError::NotFound(format!(
-                        "attempt {} does not exist",
-                        attempt.attempt_id
-                    )));
-                }
-                Some(owner) if owner != task_id.as_str() => {
-                    return Err(StorageError::ConstraintViolation(format!(
-                        "attempt {} belongs to task {owner}, not {task_id}",
-                        attempt.attempt_id
-                    )));
-                }
-                Some(_) => {}
-            }
+            let execution_id = execution_id.ok_or_else(|| {
+                StorageError::NotFound(format!("attempt {} does not exist", attempt.attempt_id))
+            })?;
+            require_attempt_scope(&transaction, &execution_id, &attempt.event)?;
             let updated = transaction.execute(
                 "UPDATE execution_attempts SET outcome = ?1, detail = ?2
                  WHERE attempt_id = ?3 AND outcome IS NULL",
@@ -590,6 +570,34 @@ pub(crate) fn require_execution_created_envelope(
 
 /// Validates that `event` is the `attempt.created` evidence for exactly
 /// `attempt` (which must still be open).
+fn require_attempt_scope(
+    connection: &rusqlite::Connection,
+    execution_id: &str,
+    event: &NewJournalEvent,
+) -> StorageResult<()> {
+    let (task_id, project_id): (String, String) = connection
+        .query_row(
+            "SELECT e.task_id, t.project_id FROM executions e JOIN tasks t ON t.id = e.task_id
+         WHERE e.id = ?1",
+            params![execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            StorageError::NotFound(format!("execution {execution_id} does not exist"))
+        })?;
+    if event.execution_id.as_ref().map(|id| id.as_str()) != Some(execution_id)
+        || event.task_id.as_ref().map(|id| id.as_str()) != Some(task_id.as_str())
+        || event.project_id.as_ref().map(|id| id.as_str()) != Some(project_id.as_str())
+    {
+        return Err(StorageError::ConstraintViolation(
+            "attempt event scope does not match the persisted execution, task and project"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn require_attempt_created_envelope(
     attempt: &Attempt,
     event: &NewJournalEvent,
