@@ -69,13 +69,17 @@ impl Sandbox {
     }
 
     fn agentctl(&self, args: &[&str]) -> Output {
-        Command::new(process_fixture::binary(&self.root, "agentctl"))
+        self.cli_command(args).output().expect("run agentctl")
+    }
+
+    fn cli_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(process_fixture::binary(&self.root, "agentctl"));
+        command
             .args(args)
             .env("AI_ENGINEERING_OS_RUNTIME_DIR", self.root.join("run"))
             .env("AI_ENGINEERING_OS_DATA_DIR", self.root.join("data"))
-            .env("PATH", &self.path_env)
-            .output()
-            .expect("run agentctl")
+            .env("PATH", &self.path_env);
+        command
     }
 
     fn key_file(&self, name: &str, key: &str) -> String {
@@ -2320,27 +2324,39 @@ fn org_create_team_member_policy_sync_usage_cycle_through_shipped_binaries() {
     // NOTE: the author here is the OWNER account (secret from keygen).
     let org_key = sandbox.key_file("org.key", &"ab".repeat(32));
     let nonce = "01".repeat(24);
-    let sealed = sandbox.agentctl(&[
-        "org",
-        "sync",
-        "seal",
-        "--account",
-        &account_id,
-        "--secret-file",
-        &secret_arg,
-        "--org",
-        &org_id,
-        "--org-key-file",
-        &org_key,
-        "--nonce",
-        &nonce,
-        "--kind",
-        "ORG_PROFILE",
-        "--sensitivity",
-        "PROJECT",
-        "--text",
-        "org-profile-v1",
-    ]);
+    let mut sealing = sandbox
+        .cli_command(&[
+            "org",
+            "sync",
+            "seal",
+            "--account",
+            &account_id,
+            "--secret-file",
+            &secret_arg,
+            "--org",
+            &org_id,
+            "--org-key-file",
+            &org_key,
+            "--nonce",
+            &nonce,
+            "--kind",
+            "ORG_PROFILE",
+            "--sensitivity",
+            "PROJECT",
+            "--text-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch seal");
+    sealing
+        .stdin
+        .take()
+        .expect("plaintext pipe")
+        .write_all(b"org-profile-v1")
+        .expect("send plaintext");
+    let sealed = sealing.wait_with_output().expect("seal result");
     assert!(sealed.status.success(), "seal: {}", stderr(&sealed));
     let out = stdout(&sealed);
     let field = |name: &str| {
@@ -2683,6 +2699,7 @@ fn org_sync_policy_quota_take_effect_between_two_daemon_stores() {
     let org_key = sender.key_file("org.key", &"cd".repeat(32));
     let member_secret_file = sender.key_file("member.secret", &fixture.member_secret);
     let plaintext = "org-profile-two-store-v1";
+    let text_file = sender.key_file("org-payload", plaintext);
     let seal = |nonce: &str| {
         let sealed = sender.agentctl(&[
             "org",
@@ -2702,8 +2719,8 @@ fn org_sync_policy_quota_take_effect_between_two_daemon_stores() {
             "ORG_PROFILE",
             "--sensitivity",
             "PROJECT",
-            "--text",
-            plaintext,
+            "--text-file",
+            &text_file,
         ]);
         assert!(sealed.status.success(), "seal: {}", stderr(&sealed));
         stdout(&sealed)

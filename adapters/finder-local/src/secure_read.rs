@@ -83,8 +83,9 @@ mod tests {
         .unwrap();
         let finder = LocalFinder::new(Arc::new(RevisionFixture));
         let relative = Path::new("swapped/canary.txt");
-        let mut walked = Vec::new();
-        finder.walk(root, &mut walked).unwrap();
+        let walked = crate::LocalFinder::walk(root)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert!(walked.contains(&relative.to_path_buf()));
         let IngestedFile::Content { lines, .. } = finder.ingest_file(root, relative).unwrap()
         else {
@@ -93,7 +94,14 @@ mod tests {
         assert_eq!(lines, ["inside"]);
         std::fs::rename(&parent, root.join("saved")).unwrap();
         std::os::unix::fs::symlink(outside.root().as_path(), &parent).unwrap();
-        assert!(finder.ingest_file(root, relative).is_err());
+        assert!(matches!(
+            finder.ingest_file(root, relative).unwrap(),
+            IngestedFile::Skipped(_)
+        ));
         assert!(open_beneath(root, Path::new("../canary.txt")).is_err());
+        assert!(matches!(
+            finder.ingest_file(root, Path::new("missing.txt")).unwrap(),
+            IngestedFile::Skipped(_)
+        ));
     }
 }

@@ -32,7 +32,7 @@ use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 mod secret_input;
-pub use secret_input::read_key_input;
+pub use secret_input::{read_key_input, read_seal_plaintext};
 
 #[cfg(unix)]
 use ipc_transport::platform::unix::{
@@ -2793,7 +2793,7 @@ pub fn parse_worker_args(args: &[String]) -> Result<WorkerCoreRequest, String> {
     })
 }
 
-pub const ORG_USAGE: &str = "usage: agentctl org <create|get|archive|account|account-show|team|teams|member|policy|usage|sync|keygen> ...\n  create --name <n> --creator <acc_id> | get <org_id> | archive --org <id> --actor <mem_id> | account --name <n> --public-key <hex64> | account-show <acc_id>\n  team --org <id> --actor <mem_id> --name <n> | teams --org <id>\n  member add --org <id> --actor <mem_id> --account <acc_id> --role <OWNER|ADMIN|MEMBER|VIEWER> [--team <team_id>] | member role --actor <mem_id> --membership <mem_id> --role <R> | member revoke --actor <mem_id> --membership <mem_id> | member list --org <id>\n  policy set --org <id> --actor <mem_id> --ceiling <READ_ONLY|WORKSPACE_WRITE|EXECUTION> --sync-max <PUBLIC|PROJECT|PRIVATE> [--quota <microusd>] --window <seconds> | policy show --org <id>\n  usage record --org <id> --account <acc_id> --kind <EXECUTION|PLANNING|EVALUATION> --units <n> --cost <microusd> --key <k> [--project <ref>] | usage list --org <id> | usage check --org <id> --estimate <microusd>\n  sync head --org <id> | sync seal --account <acc_id> --secret-file <path> (or --secret-stdin) --org <id> --org-key-file <path> (or --org-key-stdin) --nonce <hex48> --kind <KIND> --sensitivity <S> --text <plaintext> | sync accept --id <env_id> --org <id> --author <acc_id> --kind <KIND> --revision <n> --base <n> --sensitivity <S> --nonce <hex48> --ciphertext <hex> --signature <hex128> --created <millis> --org-key-file <path> (or --org-key-stdin)\n  keygen --secret-out <path> (local, secret never printed)";
+pub const ORG_USAGE: &str = "usage: agentctl org <create|get|archive|account|account-show|team|teams|member|policy|usage|sync|keygen> ...\n  create --name <n> --creator <acc_id> | get <org_id> | archive --org <id> --actor <mem_id> | account --name <n> --public-key <hex64> | account-show <acc_id>\n  team --org <id> --actor <mem_id> --name <n> | teams --org <id>\n  member add --org <id> --actor <mem_id> --account <acc_id> --role <OWNER|ADMIN|MEMBER|VIEWER> [--team <team_id>] | member role --actor <mem_id> --membership <mem_id> --role <R> | member revoke --actor <mem_id> --membership <mem_id> | member list --org <id>\n  policy set --org <id> --actor <mem_id> --ceiling <READ_ONLY|WORKSPACE_WRITE|EXECUTION> --sync-max <PUBLIC|PROJECT|PRIVATE> [--quota <microusd>] --window <seconds> | policy show --org <id>\n  usage record --org <id> --account <acc_id> --kind <EXECUTION|PLANNING|EVALUATION> --units <n> --cost <microusd> --key <k> [--project <ref>] | usage list --org <id> | usage check --org <id> --estimate <microusd>\n  sync head --org <id> | sync seal --account <acc_id> --secret-file <path> (or --secret-stdin) --org <id> --org-key-file <path> (or --org-key-stdin) --nonce <hex48> --kind <KIND> --sensitivity <S> --text-file <path> (or --text-stdin) | sync accept --id <env_id> --org <id> --author <acc_id> --kind <KIND> --revision <n> --base <n> --sensitivity <S> --nonce <hex48> --ciphertext <hex> --signature <hex128> --created <millis> --org-key-file <path> (or --org-key-stdin)\n  keygen --secret-out <path> (local, secret never printed)";
 
 pub const WIDGET_USAGE: &str =
     "usage: agentctl widget <draft <text>|start <text>|status <job>|cancel <job>>";

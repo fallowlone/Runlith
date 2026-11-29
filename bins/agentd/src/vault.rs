@@ -86,11 +86,43 @@ fn service(handle: &VaultHandle) -> MutexGuard<'_, VaultService> {
     handle.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Clone, Copy)]
+struct IdleDeadline {
+    active: Instant,
+    continuous: Option<Duration>,
+}
+
+impl IdleDeadline {
+    fn remaining(self, now: Instant, continuous: Option<Duration>) -> Duration {
+        let active = self.active.saturating_duration_since(now);
+        self.continuous
+            .zip(continuous)
+            .map_or(active, |(deadline, now)| {
+                active.min(deadline.saturating_sub(now))
+            })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn continuous_now() -> Option<Duration> {
+    // Darwin's CLOCK_MONOTONIC advances during system sleep.
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    Some(Duration::new(
+        u64::try_from(time.tv_sec).ok()?,
+        u32::try_from(time.tv_nsec).ok()?,
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn continuous_now() -> Option<Duration> {
+    None
+}
+
 pub struct VaultService {
     path: PathBuf,
     vault: Option<VaultBackend>,
     idle: Duration,
-    idle_deadline: Option<Instant>,
+    idle_deadline: Option<IdleDeadline>,
     rate_clock: Option<(Instant, u64)>,
     credential_generation: u64,
     /// The current credential remains refused until it is replaced.
@@ -146,9 +178,23 @@ impl VaultService {
 
     /// Locks the vault once its idle deadline has passed.
     pub fn expire_if_idle(&mut self, now: Instant) {
-        if self.idle_deadline.is_some_and(|deadline| now >= deadline) {
+        self.expire_at(now, continuous_now());
+    }
+
+    fn expire_at(&mut self, now: Instant, continuous: Option<Duration>) {
+        if self
+            .idle_deadline
+            .is_some_and(|deadline| deadline.remaining(now, continuous).is_zero())
+        {
             self.lock();
         }
+    }
+
+    fn reset_idle_deadline(&mut self, now: Instant) {
+        self.idle_deadline = Some(IdleDeadline {
+            active: now + self.idle,
+            continuous: continuous_now().map(|clock| clock.saturating_add(self.idle)),
+        });
     }
 
     /// Drops the data key (idle expiry, explicit lock, daemon shutdown).
@@ -211,7 +257,7 @@ impl VaultService {
             .map_err(|_| SecretBackendError::Unavailable)?
             .ok_or(SecretBackendError::NotFound)?;
         let value = vault.load(&credential)?;
-        self.idle_deadline = Some(now + self.idle);
+        self.reset_idle_deadline(now);
         Ok((value, self.credential_generation))
     }
 
@@ -248,7 +294,7 @@ impl VaultService {
             })
             .collect();
         let unlocked_until_ms = self.idle_deadline.map(|deadline| {
-            unix_millis(SystemTime::now() + deadline.saturating_duration_since(now))
+            unix_millis(SystemTime::now() + deadline.remaining(now, continuous_now()))
         });
         Ok(VaultStatusResponse {
             state: VaultState::VaultUnlocked as i32,
@@ -277,7 +323,7 @@ impl VaultService {
         let (vault, phrase) = create_backend(&self.path, &password).map_err(wire)?;
         self.vault = Some(vault);
         self.idle = idle;
-        self.idle_deadline = Some(now + idle);
+        self.reset_idle_deadline(now);
         self.phrase_response(&phrase, now)
     }
 
@@ -358,7 +404,7 @@ impl VaultService {
         let phrase = self.checked(now, |vault| {
             vault.rotate(&password, secrets_vault::DEFAULT_PHRASE_WORDS)
         })?;
-        self.idle_deadline = Some(now + self.idle);
+        self.reset_idle_deadline(now);
         self.phrase_response(&phrase, now)
     }
 
@@ -419,7 +465,7 @@ impl VaultService {
     }
 
     fn status_after_unlock(&mut self, now: Instant) -> Outcome {
-        self.idle_deadline = Some(now + self.idle);
+        self.reset_idle_deadline(now);
         self.status(now).map(Response::Status)
     }
 
@@ -1075,6 +1121,28 @@ mod tests {
         );
         service.expire_if_idle(start + Duration::from_secs(60));
 
+        assert_eq!(
+            state_of(send(&mut service, status(), start)).state(),
+            VaultState::VaultLocked
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vault_locks_when_the_suspend_clock_reaches_the_idle_deadline() {
+        let start = Instant::now();
+        let (_dir, mut service) = locked_service(start);
+        assert_eq!(
+            state_of(send(&mut service, unlock(PASSWORD, 1), start)).state(),
+            VaultState::VaultUnlocked
+        );
+        let cutoff = service.idle_deadline.unwrap().continuous.unwrap();
+        service.expire_at(start, Some(cutoff - Duration::from_secs(1)));
+        assert_eq!(
+            state_of(send(&mut service, status(), start)).state(),
+            VaultState::VaultUnlocked
+        );
+        service.expire_at(start, Some(cutoff));
         assert_eq!(
             state_of(send(&mut service, status(), start)).state(),
             VaultState::VaultLocked

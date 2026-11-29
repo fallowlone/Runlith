@@ -84,7 +84,7 @@ impl LocalFinder {
     /// and `.git/info/exclude` are deliberately NOT honored, so two
     /// machines index the same root identically. Hidden files are
     /// skipped; symlinks are yielded but never followed.
-    fn walk(&self, root: &Path, out: &mut Vec<PathBuf>) -> Result<(), FinderError> {
+    fn walk(root: &Path) -> impl Iterator<Item = Result<PathBuf, FinderError>> + '_ {
         let mut builder = ignore::WalkBuilder::new(root);
         builder
             .hidden(true)
@@ -96,24 +96,15 @@ impl LocalFinder {
             .follow_links(false)
             .parents(false)
             .sort_by_file_path(std::cmp::Ord::cmp);
-        for entry in builder.build() {
-            let entry = entry.map_err(|error| FinderError::BackendFailure {
+        builder.build().filter_map(move |entry| match entry {
+            Ok(entry) if entry.path() == root || entry.file_type().is_some_and(|t| t.is_dir()) => {
+                None
+            }
+            Ok(entry) => Some(strip(root, entry.path())),
+            Err(error) => Some(Err(FinderError::BackendFailure {
                 detail: bound_detail(&error.to_string()),
-            })?;
-            let path = entry.path();
-            if path == root {
-                continue;
-            }
-            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            // Files and symlinks are collected; symlinks are reported
-            // as denied skips at match time, never followed.
-            // (Sockets, fifos, devices never arrive here: the walker
-            // only yields files, dirs, and symlinks.)
-            out.push(strip(root, path)?);
-        }
-        Ok(())
+            })),
+        })
     }
 
     fn excerpt(&self, line: &str) -> String {
@@ -132,26 +123,62 @@ impl LocalFinder {
     /// callers run [`reject_unrepresentable`] first so invalid paths
     /// report skips without touching the filesystem.
     fn ingest_file(&self, root_path: &Path, relative: &Path) -> Result<IngestedFile, FinderError> {
-        let full = root_path.join(relative);
-        if full.is_symlink() {
-            return Ok(IngestedFile::Skipped(SkippedSource {
+        let denied = |rule: &str| {
+            IngestedFile::Skipped(SkippedSource {
                 path: relative.to_path_buf(),
                 reason: SkipReason::Denied {
-                    rule: "symlink".to_string(),
+                    rule: rule.to_owned(),
                 },
-            }));
-        }
-        let file = secure_read::open_beneath(root_path, relative).map_err(|error| {
-            FinderError::BackendFailure {
-                detail: bound_detail(&error.to_string()),
+            })
+        };
+        let unreadable = |error: std::io::Error| {
+            use std::io::ErrorKind;
+            let file_error = matches!(
+                error.kind(),
+                ErrorKind::NotFound
+                    | ErrorKind::PermissionDenied
+                    | ErrorKind::NotADirectory
+                    | ErrorKind::IsADirectory
+                    | ErrorKind::InvalidInput
+                    | ErrorKind::InvalidData
+            );
+            #[cfg(unix)]
+            let file_error = file_error
+                || error.raw_os_error().is_some_and(|code| {
+                    [
+                        rustix::io::Errno::LOOP,
+                        rustix::io::Errno::IO,
+                        rustix::io::Errno::NXIO,
+                    ]
+                    .iter()
+                    .any(|errno| errno.raw_os_error() == code)
+                });
+            if file_error {
+                Ok(denied("unreadable-file"))
+            } else {
+                Err(FinderError::BackendFailure {
+                    detail: bound_detail(&error.to_string()),
+                })
             }
-        })?;
-        let len = file
-            .metadata()
-            .map_err(|error| FinderError::BackendFailure {
-                detail: bound_detail(&error.to_string()),
-            })?
-            .len();
+        };
+        let metadata = match std::fs::symlink_metadata(root_path.join(relative)) {
+            Ok(metadata) => metadata,
+            Err(error) => return unreadable(error),
+        };
+        if metadata.file_type().is_symlink() {
+            return Ok(denied("symlink"));
+        }
+        if !metadata.is_file() {
+            return Ok(denied("not-a-regular-file"));
+        }
+        let file = match secure_read::open_beneath(root_path, relative) {
+            Ok(file) => file,
+            Err(error) => return unreadable(error),
+        };
+        let len = match file.metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(error) => return unreadable(error),
+        };
         if len > self.max_file_bytes {
             return Ok(IngestedFile::Skipped(SkippedSource {
                 path: relative.to_path_buf(),
@@ -160,11 +187,12 @@ impl LocalFinder {
         }
         use std::io::Read;
         let mut bytes = Vec::new();
-        file.take(self.max_file_bytes.saturating_add(1))
+        if let Err(error) = file
+            .take(self.max_file_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|error| FinderError::BackendFailure {
-                detail: bound_detail(&error.to_string()),
-            })?;
+        {
+            return unreadable(error);
+        }
         if bytes.len() as u64 > self.max_file_bytes {
             return Ok(IngestedFile::Skipped(SkippedSource {
                 path: relative.to_path_buf(),
@@ -605,11 +633,10 @@ impl RepoSearchPort for LocalFinder {
         let (canonical, provenance) = resolve_repository(root, self.revision.as_ref())?;
         let root_path = canonical.as_path();
         let terms: Vec<&str> = query.text().split_whitespace().collect();
-        let mut files = Vec::new();
-        self.walk(root_path, &mut files)?;
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut skipped: Vec<SkippedSource> = Vec::new();
-        for relative in files {
+        for relative in Self::walk(root_path) {
+            let relative = relative?;
             if let Some(skip) = reject_unrepresentable(&relative) {
                 skipped.push(skip);
                 continue;

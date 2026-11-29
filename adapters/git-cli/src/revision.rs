@@ -26,7 +26,7 @@ impl RepoRevisionPort for GitCli {
         let anchor = self
             .establish_trusted_anchor(path)
             .map_err(|failure| map_failure(&failure, root))?;
-        let status = crate::observe::worktree_status(self.exe(), path, &anchor)
+        let status = crate::observe::finder_worktree_status(self.exe(), root.as_path(), &anchor)
             .map_err(|failure| map_failure(&failure, root))?;
         let oid = crate::observe::resolve_revision(self.exe(), path, "HEAD", &anchor)
             .map_err(|failure| map_failure(&failure, root))?;

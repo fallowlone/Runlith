@@ -268,6 +268,22 @@ fn invalid_revision_creates_nothing() {
 }
 
 #[test]
+fn finder_revision_reports_detached_worktree_edits() {
+    use repo_finder::{RepoRevisionPort, RepoRoot};
+
+    let adapter = GitCli::new();
+    let fx = Fixture::new("finder-detached");
+    git(&fx.dir, &["checkout", "--detach", "HEAD"]);
+    let root = RepoRoot::new(fx.dir.clone()).unwrap();
+    let clean = adapter.resolve(&root).unwrap();
+    assert!(!clean.dirty);
+    std::fs::write(fx.dir.join("uncommitted.txt"), "local edit").unwrap();
+    let dirty = adapter.resolve(&root).unwrap();
+    assert!(dirty.dirty);
+    assert_eq!(dirty.revision, clean.revision);
+}
+
+#[test]
 fn bare_repository_fails_explicitly() {
     let adapter = GitCli::new();
     let anchor_dummy_canon = std::fs::canonicalize(std::env::temp_dir()).unwrap();

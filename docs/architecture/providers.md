@@ -290,18 +290,11 @@ Since ADR-0039 P6c the macOS production verdict is `Compatible`: the real
 CLI runs in brokered mode (below) with the Seatbelt profile unchanged, and
 the TASK-0114 refusal is kept only as the rollback value.
 
-Enforcement point: the requirement applies **only to a provider that
-detection recognizes as the real, compatible CLI** — `detect()` reporting
-`AVAILABLE` (§9). Anything else is not asked for authentication, because
-anything else has not claimed to be the working provider: a deterministic
-fixture, a missing binary and an incompatible version are each already
-answered by §9 and none of them owns a credential.
-
-This is deliberately not a test escape hatch. Nothing declares itself exempt;
-the gate is the same installation fact §9 already publishes, and a fixture
-falls outside it for the same reason it would fail any other real-provider
-expectation. A first attempt enforced unconditionally in the shared pre-launch
-path and refused those fixtures, which is how the gate was found.
+The production daemon requires a successful compatible CLI probe
+(`AVAILABLE`, §9) before selecting an authentication mode. A missing,
+incompatible, or inconclusive probe refuses the launch. A deterministic
+fixture supplied explicitly by the daemon's test composition can run without
+authentication when its probe does not identify it as a compatible CLI.
 
 The cost is one extra bounded local probe per provider launch. Both probes
 obey §2: fixed argv, no shell, bounded capture, short timeout.

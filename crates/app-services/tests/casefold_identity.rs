@@ -451,6 +451,30 @@ fn loser_journal_is_clean(store: &SqliteStore, task: &str) {
     }
 }
 
+#[test]
+fn reservation_refuses_case_variant_of_existing_managed_branch() {
+    let env = Env::named("forced-case-variant");
+    env.seed_ready("P-1", "T-A");
+    env.seed_ready("P-2", "T-B");
+    let shared = branch_for_execution(&ExecutionId::new("E-SHARED").unwrap()).unwrap();
+    let (prefix, leaf) = shared.as_str().rsplit_once('/').unwrap();
+    let upper = format!("{prefix}/{}", leaf.to_ascii_uppercase());
+    assert_ne!(upper, shared.as_str());
+    admit_with_branch(&env.db, "T-A", "E-A", "A-A", &upper).unwrap();
+    assert!(matches!(
+        admit_with_branch(&env.db, "T-B", "E-B", "A-B", shared.as_str()),
+        Err(StorageError::Duplicate(_))
+    ));
+    let store = SqliteStore::open(&env.db).unwrap();
+    assert_eq!(
+        store
+            .find_identity_reservation_owner(shared.as_str())
+            .unwrap(),
+        Some(ExecutionId::new("E-A").unwrap())
+    );
+    loser_journal_is_clean(&store, "T-B");
+}
+
 /// Forced digest-collision shape, sequential: two different executions
 /// sharing one managed branch — the second refuses typed BEFORE any Task
 /// mutation, keeping its pre-run state and rerunnability.

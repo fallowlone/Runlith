@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 pub const MAX_QUERY_TEXT_CHARS: usize = 1024;
 /// Hard cap for one query page.
 pub const MAX_QUERY_LIMIT: usize = 200;
-/// Generous bound for evidence identifiers (bytes).
-pub const MAX_EVIDENCE_ID_BYTES: usize = 2048;
+/// Maximum encoded id, including an rf1 hash and two 10-digit line numbers.
+pub const MAX_EVIDENCE_ID_BYTES: usize = 4 + MAX_REVISION_CHARS + 4 + 20 + 64 + 2 * MAX_PATH_BYTES;
 /// Generous bound for hit excerpts (chars). Adapters stay tighter.
 pub const MAX_EXCERPT_CHARS: usize = 4096;
 /// Generous bound for failure detail (chars).
@@ -403,38 +403,15 @@ impl EvidenceId {
                 "content hash must be 64 hex chars".to_string(),
             ));
         }
-        let short = &hash[..16];
-        let revision = parts.revision.as_str();
-        if revision.is_empty()
-            || !revision
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(FinderError::InvalidInput(
-                "revision is not evidence-safe".to_string(),
-            ));
-        }
-        let path = parts
-            .path
-            .to_str()
-            .ok_or_else(|| FinderError::InvalidInput("evidence path must be UTF-8".to_string()))?;
-        let id = format!(
-            "rf2.{revision}.{}.{}.{short}.{}",
-            parts.span.start_line,
-            parts.span.end_line,
-            hex_encode(path.as_bytes())
-        );
-        if id.len() > MAX_EVIDENCE_ID_BYTES {
-            return Err(FinderError::InvalidInput(
-                "evidence id exceeds bound".to_string(),
-            ));
-        }
-        Ok(Self(id))
+        Self::from_validated(parts, &hash[..16])
     }
 
     pub fn parse(text: &str) -> Result<(EvidenceParts, String), FinderError> {
         fn malformed(what: &str) -> FinderError {
             FinderError::InvalidInput(format!("malformed evidence id: {what}"))
+        }
+        if text.len() > MAX_EVIDENCE_ID_BYTES {
+            return Err(malformed("size"));
         }
         let (version, rest) = text
             .strip_prefix("rf2.")
@@ -504,6 +481,12 @@ impl EvidenceId {
             .path
             .to_str()
             .ok_or_else(|| FinderError::InvalidInput("evidence path must be UTF-8".to_string()))?;
+        validate_relative_confined(&parts.path)?;
+        if path.len() > MAX_PATH_BYTES {
+            return Err(FinderError::InvalidInput(
+                "evidence path exceeds bound".to_owned(),
+            ));
+        }
         let id = format!(
             "rf{version}.{revision}.{}.{}.{stored}.{}",
             parts.span.start_line,
@@ -698,6 +681,32 @@ pub struct WindowContent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_round_trips_at_the_maximum_field_lengths() {
+        let mut path = PathBuf::new();
+        for segment in ["a", "b", "c", "d"] {
+            path.push(segment.repeat(250));
+        }
+        path.push("e".repeat(20));
+        assert_eq!(path.as_os_str().len(), MAX_PATH_BYTES);
+        let parts = EvidenceParts::new(
+            Revision::new("a".repeat(MAX_REVISION_CHARS)).unwrap(),
+            path,
+            HitSpan::new(u32::MAX, u32::MAX).unwrap(),
+        )
+        .unwrap();
+        let hash = "b".repeat(64);
+        let current = EvidenceId::mint(&parts, &hash).unwrap();
+        let legacy = EvidenceId::from_validated(&parts, &hash).unwrap();
+        for evidence in [current, legacy] {
+            let (decoded, stored) = EvidenceId::parse(evidence.as_str()).unwrap();
+            assert_eq!(decoded.path, parts.path);
+            assert_eq!(decoded.revision, parts.revision);
+            assert_eq!(decoded.span, parts.span);
+            assert!(EvidenceId::hash_matches(&stored, &hash));
+        }
+    }
 
     #[test]
     fn display_names_the_failure_kind() {

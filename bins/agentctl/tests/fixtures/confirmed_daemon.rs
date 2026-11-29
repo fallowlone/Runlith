@@ -11,17 +11,14 @@ async fn main() -> ExitCode {
     {
         return agentd::run_candidate_helper(&args);
     }
-    let installed = std::env::current_exe()
+    let installation = std::env::current_exe()
         .ok()
-        .and_then(|exe| {
-            exe.parent()
-                .map(|parent| parent.join(".confirmed-test-daemon").is_file())
-        })
-        .unwrap_or(false);
-    if !args.is_empty() || !installed {
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        .filter(|dir| dir.join(".confirmed-test-daemon").is_file());
+    let Some(installation) = installation.filter(|_| args.is_empty()) else {
         eprintln!("confirmed daemon fixture requires a test-owned installation");
         return ExitCode::FAILURE;
-    }
+    };
     let database = match agentd::resolve_database_path() {
         Ok(path) => path,
         Err(error) => {
@@ -29,8 +26,12 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let config =
+    let mut config =
         agentd::DaemonConfig::with_execution(database).with_confirmed_user_presence_for_tests();
+    let fixture = installation.join("../bin/claude");
+    if fixture.is_file() {
+        config = config.with_provider_executable(fixture);
+    }
     match agentd::run(config).await {
         Ok(_) => ExitCode::SUCCESS,
         Err(agentd::DaemonError::AlreadyRunning) => ExitCode::from(2),

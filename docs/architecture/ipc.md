@@ -650,6 +650,9 @@ quota are enforced there, never in the CLI. Account private keys never
 cross the wire: envelope sealing is local (`agentctl org sync seal`,
 `org keygen`), and the org AEAD key is presented per accept call over
 the authenticated local IPC only — never stored or logged.
+For `org sync seal`, supply plaintext as a private file with
+`--text-file <path>` or send its raw bytes to `--text-stdin`. Only one
+of the two keys and the plaintext can use stdin in a single invocation.
 
 ## 21. G16 protocol v13: widget authoring IPC (implemented)
 

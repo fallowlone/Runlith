@@ -553,12 +553,7 @@ impl ExecutionComposition {
         &self,
         executable: &OsStr,
     ) -> Result<ProviderCredential, String> {
-        ProviderCredential::resolve(
-            executable,
-            self.auth_verdict,
-            self.vault.clone(),
-            self.credential_clock,
-        )
+        self.provider_credential_from_detection(provider_claude::detect(executable))
     }
 
     pub(crate) fn provider_credential_from_detection(
@@ -570,6 +565,7 @@ impl ExecutionComposition {
             self.auth_verdict,
             self.vault.clone(),
             self.credential_clock,
+            self.provider_executable.is_some(),
         )
     }
 

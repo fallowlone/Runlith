@@ -23,8 +23,7 @@ const MEASURED_CLI_VERSION: (u64, u64, u64) = (2, 1, 289);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ProviderCredentialMode {
-    /// Not the real, compatible CLI (fixture, unrecognized binary): it has
-    /// not claimed to be the working provider and owns no credential (§9a).
+    /// An explicitly configured fixture that uses no credential (§9a).
     NotRequired,
     /// Real CLI where no mandatory confinement is installed: the operator's
     /// host login, observed by the bounded probe (§9a).
@@ -58,24 +57,20 @@ impl CredentialRejection {
 }
 
 impl ProviderCredential {
-    /// Decides the mode for `executable`. A real CLI under a confinement
-    /// measured unsupported refuses here, before any provider work.
-    pub(crate) fn resolve(
-        executable: &OsStr,
-        verdict: ConfinementAuthVerdict,
-        vault: Option<VaultHandle>,
-        now_s: fn() -> u64,
-    ) -> Result<Self, String> {
-        Self::from_detection(provider_claude::detect(executable), verdict, vault, now_s)
-    }
-
     pub(crate) fn from_detection(
         detection: provider_claude::Detection,
         verdict: ConfinementAuthVerdict,
         vault: Option<VaultHandle>,
         now_s: fn() -> u64,
+        explicit_executable: bool,
     ) -> Result<Self, String> {
         let mode = if detection.status != provider_claude::ProviderAvailability::Available {
+            if !explicit_executable {
+                return Err(format!(
+                    "provider unavailable: compatible Claude CLI probe required ({})",
+                    detection.status.as_str()
+                ));
+            }
             ProviderCredentialMode::NotRequired
         } else {
             match verdict {
@@ -234,6 +229,33 @@ fn unmeasured_version_note(version: Option<&provider_claude::CliVersion>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_launch_refuses_an_inconclusive_or_incompatible_probe() {
+        use provider_claude::{Detection, ProviderAvailability};
+
+        let composition = |executable| {
+            crate::execution::ExecutionComposition::new("fixture.sqlite3".into(), executable)
+        };
+        for status in [
+            ProviderAvailability::Unknown,
+            ProviderAvailability::Incompatible,
+        ] {
+            let detection = Detection {
+                status,
+                version: None,
+                detail: String::new(),
+            };
+            let error = composition(None)
+                .provider_credential_from_detection(detection.clone())
+                .unwrap_err();
+            assert!(error.contains(status.as_str()));
+            let fixture = composition(Some("fixture-provider".into()))
+                .provider_credential_from_detection(detection)
+                .unwrap();
+            assert!(fixture.secret_capability().unwrap().is_none());
+        }
+    }
 
     fn version(patch: u64) -> provider_claude::CliVersion {
         provider_claude::CliVersion {

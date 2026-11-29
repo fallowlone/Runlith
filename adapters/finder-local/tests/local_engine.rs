@@ -107,6 +107,21 @@ fn never_follows_symlinks_reports_denied() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_socket_is_reported_as_a_skip_and_regular_hits_remain_available() {
+    let repo = ContractRepo::build();
+    let socket = repo.root().as_path().join("source.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let query = FinderQuery::new(NEEDLE_ALPHA, 10).unwrap();
+    let result = engine().search(repo.root(), &query).unwrap();
+    assert!(result.hits.total_hits > 0);
+    assert!(result.hits.skipped.iter().any(|skip| {
+        skip.path == Path::new("source.sock")
+            && matches!(&skip.reason, SkipReason::Denied { rule } if rule == "not-a-regular-file")
+    }));
+}
+
 #[test]
 fn pages_with_continuation_to_full_list() {
     let repo = ContractRepo::build();

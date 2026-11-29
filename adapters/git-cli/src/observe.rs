@@ -397,9 +397,32 @@ pub fn worktree_status(
     if !head_ref.status.success() {
         return Ok(WorktreeStatus::Invalid);
     }
+    worktree_porcelain_status(executable, &abs)
+}
+
+/// Observe content dirtiness independently of the attached branch.
+pub(crate) fn finder_worktree_status(
+    executable: &OsStr,
+    path: &Path,
+    expected: &TrustedCommonGit,
+) -> Result<WorktreeStatus, WorkspaceFailure> {
+    let RepoClass::Normal { root } = classify_repository(executable, path, expected)?;
+    let status = worktree_porcelain_status(executable, &root)?;
+    if status == WorktreeStatus::Invalid {
+        return Err(backend_failure(
+            "git-cli: cannot determine worktree dirtiness",
+        ));
+    }
+    Ok(status)
+}
+
+fn worktree_porcelain_status(
+    executable: &OsStr,
+    path: &Path,
+) -> Result<WorktreeStatus, WorkspaceFailure> {
     let status = run_git(
         executable,
-        &abs,
+        path,
         // `--ignore-submodules=all` keeps `status` from spawning a child
         // `git status` inside a gitlink directory: the provider can fill it
         // with an embedded repository whose own config (clean filters,

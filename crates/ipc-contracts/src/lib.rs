@@ -150,28 +150,16 @@ pub fn is_supported_version(version: u32) -> bool {
     SUPPORTED_PROTOCOL_VERSIONS.contains(&version)
 }
 
+fn supports_since(negotiated_version: u32, introduced: u32) -> bool {
+    negotiated_version >= introduced && is_supported_version(negotiated_version)
+}
+
 /// Reports whether a negotiated session version carries business
 /// authority. Version 1 introduced `TaskCoreRequest`; every later version
 /// preserves that surface. Version 0 stays bootstrap-only.
 #[must_use]
 pub fn supports_business_ipc(negotiated_version: u32) -> bool {
-    matches!(
-        negotiated_version,
-        IPC_PROTOCOL_VERSION_V1
-            | IPC_PROTOCOL_VERSION_V2
-            | IPC_PROTOCOL_VERSION_V3
-            | IPC_PROTOCOL_VERSION_V4
-            | IPC_PROTOCOL_VERSION_V5
-            | IPC_PROTOCOL_VERSION_V6
-            | IPC_PROTOCOL_VERSION_V7
-            | IPC_PROTOCOL_VERSION_V8
-            | IPC_PROTOCOL_VERSION_V9
-            | IPC_PROTOCOL_VERSION_V10
-            | IPC_PROTOCOL_VERSION_V11
-            | IPC_PROTOCOL_VERSION_V12
-            | IPC_PROTOCOL_VERSION_V13
-            | IPC_PROTOCOL_VERSION_V14
-    )
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V1)
 }
 
 /// Reports whether a negotiated session version carries execution (G5
@@ -179,43 +167,14 @@ pub fn supports_business_ipc(negotiated_version: u32) -> bool {
 /// version preserves it. A v0/v1 session rejects execution requests.
 #[must_use]
 pub fn supports_execution_ipc(negotiated_version: u32) -> bool {
-    matches!(
-        negotiated_version,
-        IPC_PROTOCOL_VERSION_V2
-            | IPC_PROTOCOL_VERSION_V3
-            | IPC_PROTOCOL_VERSION_V4
-            | IPC_PROTOCOL_VERSION_V5
-            | IPC_PROTOCOL_VERSION_V6
-            | IPC_PROTOCOL_VERSION_V7
-            | IPC_PROTOCOL_VERSION_V8
-            | IPC_PROTOCOL_VERSION_V9
-            | IPC_PROTOCOL_VERSION_V10
-            | IPC_PROTOCOL_VERSION_V11
-            | IPC_PROTOCOL_VERSION_V12
-            | IPC_PROTOCOL_VERSION_V13
-            | IPC_PROTOCOL_VERSION_V14
-    )
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V2)
 }
 
 /// Reports whether a negotiated session carries G6 approval control-plane
 /// authority. Version 3 introduced it and every later version preserves it.
 #[must_use]
 pub fn supports_policy_ipc(negotiated_version: u32) -> bool {
-    matches!(
-        negotiated_version,
-        IPC_PROTOCOL_VERSION_V3
-            | IPC_PROTOCOL_VERSION_V4
-            | IPC_PROTOCOL_VERSION_V5
-            | IPC_PROTOCOL_VERSION_V6
-            | IPC_PROTOCOL_VERSION_V7
-            | IPC_PROTOCOL_VERSION_V8
-            | IPC_PROTOCOL_VERSION_V9
-            | IPC_PROTOCOL_VERSION_V10
-            | IPC_PROTOCOL_VERSION_V11
-            | IPC_PROTOCOL_VERSION_V12
-            | IPC_PROTOCOL_VERSION_V13
-            | IPC_PROTOCOL_VERSION_V14
-    )
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V3)
 }
 
 /// Reports whether a negotiated session carries G7 Human Decision Queue
@@ -223,39 +182,14 @@ pub fn supports_policy_ipc(negotiated_version: u32) -> bool {
 /// version preserves it.
 #[must_use]
 pub fn supports_human_decision_ipc(negotiated_version: u32) -> bool {
-    matches!(
-        negotiated_version,
-        IPC_PROTOCOL_VERSION_V4
-            | IPC_PROTOCOL_VERSION_V5
-            | IPC_PROTOCOL_VERSION_V6
-            | IPC_PROTOCOL_VERSION_V7
-            | IPC_PROTOCOL_VERSION_V8
-            | IPC_PROTOCOL_VERSION_V9
-            | IPC_PROTOCOL_VERSION_V10
-            | IPC_PROTOCOL_VERSION_V11
-            | IPC_PROTOCOL_VERSION_V12
-            | IPC_PROTOCOL_VERSION_V13
-            | IPC_PROTOCOL_VERSION_V14
-    )
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V4)
 }
 
 /// Planning operations are new authority and are never enabled for v0-v4.
 /// Every later version preserves them.
 #[must_use]
 pub fn supports_planning_ipc(negotiated_version: u32) -> bool {
-    matches!(
-        negotiated_version,
-        IPC_PROTOCOL_VERSION_V5
-            | IPC_PROTOCOL_VERSION_V6
-            | IPC_PROTOCOL_VERSION_V7
-            | IPC_PROTOCOL_VERSION_V8
-            | IPC_PROTOCOL_VERSION_V9
-            | IPC_PROTOCOL_VERSION_V10
-            | IPC_PROTOCOL_VERSION_V11
-            | IPC_PROTOCOL_VERSION_V12
-            | IPC_PROTOCOL_VERSION_V13
-            | IPC_PROTOCOL_VERSION_V14
-    )
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V5)
 }
 
 /// Task planning-metadata authoring is new authority and is never enabled for
@@ -263,35 +197,14 @@ pub fn supports_planning_ipc(negotiated_version: u32) -> bool {
 /// Version 7 preserves it.
 #[must_use]
 pub fn supports_task_authoring_ipc(negotiated_version: u32) -> bool {
-    matches!(
-        negotiated_version,
-        IPC_PROTOCOL_VERSION_V6
-            | IPC_PROTOCOL_VERSION_V7
-            | IPC_PROTOCOL_VERSION_V8
-            | IPC_PROTOCOL_VERSION_V9
-            | IPC_PROTOCOL_VERSION_V10
-            | IPC_PROTOCOL_VERSION_V11
-            | IPC_PROTOCOL_VERSION_V12
-            | IPC_PROTOCOL_VERSION_V13
-            | IPC_PROTOCOL_VERSION_V14
-    )
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V6)
 }
 
 /// Repository finder pages and span reopens are new authority and are
 /// never enabled below v7.
 #[must_use]
 pub fn supports_finder_ipc(negotiated_version: u32) -> bool {
-    matches!(
-        negotiated_version,
-        IPC_PROTOCOL_VERSION_V7
-            | IPC_PROTOCOL_VERSION_V8
-            | IPC_PROTOCOL_VERSION_V9
-            | IPC_PROTOCOL_VERSION_V10
-            | IPC_PROTOCOL_VERSION_V11
-            | IPC_PROTOCOL_VERSION_V12
-            | IPC_PROTOCOL_VERSION_V13
-            | IPC_PROTOCOL_VERSION_V14
-    )
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V7)
 }
 
 /// Reports whether a negotiated session version accepts the TAKEOVER
@@ -301,60 +214,50 @@ pub fn supports_finder_ipc(negotiated_version: u32) -> bool {
 /// session refuses TAKEOVER by construction.
 #[must_use]
 pub fn supports_takeover_continuation(negotiated_version: u32) -> bool {
-    negotiated_version >= IPC_PROTOCOL_VERSION_V8
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V8)
 }
 
 /// Structured memory is new authority and is never enabled below v9.
 #[must_use]
 pub fn supports_memory_ipc(negotiated_version: u32) -> bool {
-    negotiated_version >= IPC_PROTOCOL_VERSION_V9
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V9)
 }
 
 /// Background routines are new authority and are never enabled below v10.
 #[must_use]
 pub fn supports_routine_ipc(negotiated_version: u32) -> bool {
-    negotiated_version >= IPC_PROTOCOL_VERSION_V10
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V10)
 }
 
 /// Remote worker is new authority and is never enabled below v11.
 #[must_use]
 pub fn supports_worker_ipc(negotiated_version: u32) -> bool {
-    negotiated_version >= IPC_PROTOCOL_VERSION_V11
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V11)
 }
 
 /// Cloud/team organizations are new authority and never enabled below v12.
 #[must_use]
 pub fn supports_org_ipc(negotiated_version: u32) -> bool {
-    negotiated_version >= IPC_PROTOCOL_VERSION_V12
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V12)
 }
 
 /// Widget authoring starts provider calls and is never enabled below v13.
 #[must_use]
 pub fn supports_widget_ipc(negotiated_version: u32) -> bool {
-    negotiated_version >= IPC_PROTOCOL_VERSION_V13
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V13)
 }
 
 /// The workspace-change intent field (ADR-0051) is never carried below v14.
 #[must_use]
 pub fn supports_workspace_change_intent_ipc(negotiated_version: u32) -> bool {
-    negotiated_version >= IPC_PROTOCOL_VERSION_V14
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V14)
 }
 
 /// The operator credential vault is new authority and is never enabled for
 /// v0-v6 (ADR-0039).
 #[must_use]
 pub fn supports_vault_ipc(negotiated_version: u32) -> bool {
-    matches!(
-        negotiated_version,
-        IPC_PROTOCOL_VERSION_V7
-            | IPC_PROTOCOL_VERSION_V8
-            | IPC_PROTOCOL_VERSION_V9
-            | IPC_PROTOCOL_VERSION_V10
-            | IPC_PROTOCOL_VERSION_V11
-            | IPC_PROTOCOL_VERSION_V12
-            | IPC_PROTOCOL_VERSION_V13
-            | IPC_PROTOCOL_VERSION_V14
-    )
+    supports_since(negotiated_version, IPC_PROTOCOL_VERSION_V7)
 }
 
 /// The one vault entry an operator may store (ADR-0039): the Claude Code
@@ -395,6 +298,22 @@ redacted_debug!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn later_surfaces_require_a_negotiable_protocol() {
+        for supports in [
+            supports_takeover_continuation,
+            supports_memory_ipc,
+            supports_routine_ipc,
+            supports_worker_ipc,
+            supports_org_ipc,
+            supports_widget_ipc,
+            supports_workspace_change_intent_ipc,
+        ] {
+            assert!(supports(IPC_PROTOCOL_VERSION));
+            assert!(!supports(u32::MAX));
+        }
+    }
 
     #[test]
     fn protocol_version_matches_declared_constant() {

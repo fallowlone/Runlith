@@ -269,7 +269,7 @@ impl crate::task_store::SqliteStore {
         // -- managed workspace identity (TASK-0053 B-CF, checked inside
         // the transaction, after the writer serialized at BEGIN IMMEDIATE,
         // so no TOCTOU window) -------------------------------------------
-        // A reservation row for this exact branch owned by another
+        // A reservation row for this case-folded branch owned by another
         // execution: deterministic digest collision or foreign
         // interference — refuse before any Task mutation.
         if let Some(owner) = identity_reservation_owner(&transaction, admission.managed_branch)? {
@@ -495,21 +495,23 @@ fn reservation_owner(
         .optional()?)
 }
 
-/// Owning execution of one managed-identity reservation, if any. Binary
-/// comparison: rows are v2-canonical (lowercase ASCII only, enforced at
-/// the service derivation boundary, which admits no caller-supplied branch
-/// text), so binary equality coincides with ASCII-folded equality.
-fn identity_reservation_owner(
+/// Owning execution of one ASCII case-folded managed-identity reservation.
+pub(crate) fn identity_reservation_owner(
     connection: &rusqlite::Connection,
     branch: &str,
 ) -> StorageResult<Option<String>> {
-    Ok(connection
-        .query_row(
-            "SELECT execution_id FROM managed_identity_reservations WHERE branch_ref = ?1",
-            params![branch],
-            |row| row.get(0),
-        )
-        .optional()?)
+    let (owner, count) = connection.query_row(
+        "SELECT MIN(execution_id), COUNT(*) FROM managed_identity_reservations
+         WHERE branch_ref = ?1 COLLATE NOCASE",
+        params![branch],
+        |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    if count > 1 {
+        return Err(StorageError::Corrupt(format!(
+            "multiple reservations match managed branch {branch}"
+        )));
+    }
+    Ok(owner)
 }
 
 /// Owning execution of one lease whose branch is case-fold-equal, if any.

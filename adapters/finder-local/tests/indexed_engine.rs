@@ -386,6 +386,22 @@ fn indexed_falls_back_to_scan_when_build_fails_out_of_scope() {
 }
 
 #[test]
+fn snapshot_budget_counts_empty_files_and_their_index_overhead() {
+    let repo = ScratchRepo::with_files(&[("empty.txt", b"")]);
+    let indexed = indexed_engine().with_max_snapshot_bytes(64);
+    let query = FinderQuery::new("new-probe", 10).unwrap();
+    assert_eq!(
+        indexed.search(repo.root(), &query).unwrap().hits.total_hits,
+        0
+    );
+    std::fs::write(repo.dir.join("empty.txt"), b"new-probe").unwrap();
+    assert_eq!(
+        indexed.search(repo.root(), &query).unwrap().hits.total_hits,
+        1
+    );
+}
+
+#[test]
 fn indexed_falls_back_to_scan_past_size_cap() {
     // A zero-byte cap forces the scan fallback: results stay correct.
     let repo = ContractRepo::build();

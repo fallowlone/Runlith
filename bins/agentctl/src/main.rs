@@ -1339,16 +1339,22 @@ async fn cmd_org_seal(
         org_core_request, OrgAccountIdRequest, OrgCoreRequest, OrgIdRequest,
     };
     let flag = |name: &str| args.windows(2).find(|p| p[0] == name).map(|p| p[1].clone());
-    let (Some(account_id), Some(org_id), Some(nonce), Some(kind), Some(sensitivity), Some(text)) = (
+    let (Some(account_id), Some(org_id), Some(nonce), Some(kind), Some(sensitivity)) = (
         flag("--account"),
         flag("--org"),
         flag("--nonce"),
         flag("--kind"),
         flag("--sensitivity"),
-        flag("--text"),
     ) else {
         eprintln!("{}", agentctl::ORG_USAGE);
         return ExitCode::FAILURE;
+    };
+    let text = match agentctl::read_seal_plaintext(args) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
     };
     let secret = match agentctl::read_key_input(args, "--secret-file") {
         Ok(secret) => secret,
@@ -1419,7 +1425,7 @@ async fn cmd_org_seal(
         &nonce,
         &kind,
         &sensitivity,
-        text.as_bytes(),
+        &text,
         head,
         now,
     ) {

@@ -3,7 +3,7 @@
 //! inputs to signing only and are never stored in any record.
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 pub const MAX_TEXT_CHARS: usize = 1024;
@@ -189,7 +189,7 @@ pub fn verify_challenge(
         return false;
     };
     verifying
-        .verify(
+        .verify_strict(
             &challenge_message(nonce, job_id),
             &Signature::from_bytes(signature),
         )
@@ -216,9 +216,13 @@ impl DeviceRecord {
         enrolled_by: impl Into<String>,
         now: u64,
     ) -> Result<Self, WorkerError> {
-        // Reject non-points early: ed25519 verifying key must parse.
-        VerifyingKey::from_bytes(public_key)
+        let verifying = VerifyingKey::from_bytes(public_key)
             .map_err(|_| WorkerError::InvalidInput("invalid ed25519 public key".to_owned()))?;
+        if verifying.is_weak() {
+            return Err(WorkerError::InvalidInput(
+                "weak ed25519 public key".to_owned(),
+            ));
+        }
         Ok(Self {
             fingerprint: fingerprint(public_key),
             id,

@@ -9,12 +9,13 @@
 //! lifecycle = ...` clauses make concurrent movers fail instead of
 //! silently overwriting newer state.
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use workspace::{
     ExecutionId, LeaseLifecycle, TrustedCommonGit, WorkspaceFailure, WorkspaceId,
     WorkspaceJournalEvidence, WorkspaceLease, WorkspaceLeaseSnapshot, WorkspaceStore,
 };
 
+use crate::entry_store::identity_reservation_owner;
 use crate::error::StorageError;
 use crate::event::{EventType, NewJournalEvent};
 use crate::journal_store::{insert_journal_event, require_envelope};
@@ -211,15 +212,8 @@ impl crate::task_store::SqliteStore {
         &self,
         branch: &str,
     ) -> Result<Option<ExecutionId>, WorkspaceFailure> {
-        let owner: Option<String> = self
-            .connection()
-            .query_row(
-                "SELECT execution_id FROM managed_identity_reservations WHERE branch_ref = ?1",
-                params![branch],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(storage_failure)?;
+        let owner =
+            identity_reservation_owner(self.connection(), branch).map_err(storage_failure)?;
         owner
             .map(|raw| {
                 ExecutionId::new(raw).map_err(|error| WorkspaceFailure::StorageFailure {
@@ -253,10 +247,7 @@ impl crate::task_store::SqliteStore {
     /// execution refuses as typed [`WorkspaceFailure::BranchCollision`];
     /// an execution attempting a second, different branch refuses as a
     /// storage inconsistency (one execution owns at most one lease).
-    /// The single INSERT plus the PRIMARY KEY / UNIQUE backstops is the
-    /// concurrency guard: concurrent claimants serialize on the
-    /// constraints, and every loser fails closed even after passing the
-    /// read-before-write checks above.
+    /// The transaction serializes the case-fold check with concurrent inserts.
     pub fn claim_managed_branch(
         &mut self,
         branch: &str,
@@ -271,10 +262,15 @@ impl crate::task_store::SqliteStore {
                 });
             }
         }
-        if let Some(owner) = self.find_identity_reservation_owner(branch)? {
-            if owner == *execution {
-                return Ok(());
-            }
+        let transaction = self
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_failure)?;
+        let owner = identity_reservation_owner(&transaction, branch).map_err(storage_failure)?;
+        if let Some(owner) = owner
+            .as_deref()
+            .filter(|owner| *owner != execution.as_str())
+        {
             return Err(WorkspaceFailure::BranchCollision {
                 detail: format!(
                     "managed branch {branch} is already reserved by execution {owner}; \
@@ -282,7 +278,15 @@ impl crate::task_store::SqliteStore {
                 ),
             });
         }
-        if let Some(held) = self.find_identity_reservation_branch(execution)? {
+        let held: Option<String> = transaction
+            .query_row(
+                "SELECT branch_ref FROM managed_identity_reservations WHERE execution_id = ?1",
+                params![execution.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_failure)?;
+        if let Some(held) = held {
             // Sequential detection: this execution already holds a
             // reservation (normally the admission claim for its derived
             // branch). A different branch here is an internal
@@ -298,38 +302,16 @@ impl crate::task_store::SqliteStore {
             }
             return Ok(());
         }
-        self.connection()
+        transaction
             .execute(
                 "INSERT INTO managed_identity_reservations (branch_ref, execution_id, origin)
                  VALUES (?1, ?2, ?3)",
                 params![branch, execution.as_str(), origin],
             )
-            .map_err(|error| match &error {
-                rusqlite::Error::SqliteFailure(failure, _)
-                    if failure.code == rusqlite::ErrorCode::ConstraintViolation =>
-                {
-                    // Residual race: a concurrent claimant committed
-                    // between the checks above and this insert. Re-read
-                    // for an honest owner-naming message; still
-                    // fail-closed when the winner is unreadable.
-                    match self.find_identity_reservation_owner(branch) {
-                        Ok(Some(owner)) => WorkspaceFailure::BranchCollision {
-                            detail: format!(
-                                "managed branch {branch} is already reserved by execution {owner}; \
-                                 refusing reuse"
-                            ),
-                        },
-                        _ => WorkspaceFailure::BranchCollision {
-                            detail: format!(
-                                "managed branch {branch} conflicts with an existing reservation; \
-                                 refusing reuse"
-                            ),
-                        },
-                    }
-                }
-                _ => storage_failure(crate::error::map_constraint(error, "claim managed branch")),
+            .map_err(|error| {
+                storage_failure(crate::error::map_constraint(error, "claim managed branch"))
             })?;
-        Ok(())
+        transaction.commit().map_err(storage_failure)
     }
 
     /// Translates service-minted workspace evidence into a journal fact.

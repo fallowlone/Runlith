@@ -23,9 +23,7 @@ use crate::{
     collect_candidates, reject_unrepresentable, resolve_repository, IngestedFile, LocalFinder,
 };
 
-/// Default cap for one cached snapshot (ingested file bytes, not
-/// index overhead). Past it the engine serves the scan path: same
-/// outputs, no unbounded memory.
+/// Default budget for one cached snapshot, including the index overhead.
 pub const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Max cached `(root, revision)` snapshots. Past it the cache evicts
@@ -63,12 +61,10 @@ fn replay_skips(skips: &[OrderedSkip], scope: Option<&std::path::Path>) -> Vec<S
 }
 
 /// One bound snapshot: walk-order files, walk-order skips
-/// (replayed per query, scope-filtered like the scan path), and the
-/// ingested byte weight the size cap meters.
+/// (replayed per query, scope-filtered like the scan path).
 struct Snapshot {
     files: Vec<SnapshotFile>,
     skips: Vec<OrderedSkip>,
-    bytes: u64,
 }
 
 /// Indexed retrieval engine. Construct with a revision backend like
@@ -111,56 +107,73 @@ impl IndexedFinder {
 
     /// Builds a snapshot with the exact scan ingest path: same walk,
     /// same per-file bytes, same skips, same failures.
-    fn build_snapshot(&self, root_path: &std::path::Path) -> Result<Snapshot, FinderError> {
-        let mut walked = Vec::new();
-        self.scan.walk(root_path, &mut walked)?;
+    fn build_snapshot(&self, root_path: &std::path::Path) -> Result<Option<Snapshot>, FinderError> {
         let mut files = Vec::new();
         let mut skips = Vec::new();
-        let mut bytes = 0u64;
-        for relative in walked {
-            if let Some(skip) = reject_unrepresentable(&relative) {
-                skips.push(OrderedSkip { path: None, skip });
-                continue;
-            }
-            match self.scan.ingest_file(root_path, &relative)? {
-                IngestedFile::Skipped(skip) => skips.push(OrderedSkip {
-                    path: Some(relative),
-                    skip,
-                }),
-                IngestedFile::Content {
-                    lines,
-                    bytes: weight,
-                } => {
-                    bytes += weight;
-                    let mut bloom = TrigramBloom::new(weight as usize);
-                    for line in &lines {
-                        for window in line.as_bytes().windows(3) {
-                            bloom.insert(trigram_key(window));
-                        }
-                    }
-                    // The file name feeds the same Bloom: a term
-                    // matching only the name is still provably
-                    // present, so filename hits survive. Sound: only
-                    // UTF-8 paths reach here (rejected above), so raw
-                    // bytes equal the lossy match bytes.
-                    if let Some(name) = relative.file_name() {
-                        for window in name.as_encoded_bytes().windows(3) {
-                            bloom.insert(trigram_key(window));
-                        }
-                    }
-                    files.push(SnapshotFile {
-                        path: relative,
+        let mut remaining = usize::try_from(self.max_snapshot_bytes).unwrap_or(usize::MAX);
+        for relative in LocalFinder::walk(root_path) {
+            let relative = relative?;
+            let skip = match reject_unrepresentable(&relative) {
+                Some(skip) => OrderedSkip { path: None, skip },
+                None => match self.scan.ingest_file(root_path, &relative)? {
+                    IngestedFile::Skipped(skip) => OrderedSkip {
+                        path: Some(relative),
+                        skip,
+                    },
+                    IngestedFile::Content {
                         lines,
-                        bloom,
-                    });
-                }
-            }
+                        bytes: weight,
+                    } => {
+                        let bloom_bits = TrigramBloom::bit_count(weight as usize);
+                        let retained = 2 * std::mem::size_of::<SnapshotFile>()
+                            + relative.capacity()
+                            + lines.capacity() * std::mem::size_of::<String>()
+                            + lines.iter().map(String::capacity).sum::<usize>()
+                            + bloom_bits / 8;
+                        let Some(budget) = remaining.checked_sub(retained) else {
+                            return Ok(None);
+                        };
+                        remaining = budget;
+                        let mut bloom = TrigramBloom::new(bloom_bits);
+                        for line in &lines {
+                            for window in line.as_bytes().windows(3) {
+                                bloom.insert(trigram_key(window));
+                            }
+                        }
+                        // The file name feeds the same Bloom: a term
+                        // matching only the name is still provably
+                        // present, so filename hits survive. Sound: only
+                        // UTF-8 paths reach here (rejected above), so raw
+                        // bytes equal the lossy match bytes.
+                        if let Some(name) = relative.file_name() {
+                            for window in name.as_encoded_bytes().windows(3) {
+                                bloom.insert(trigram_key(window));
+                            }
+                        }
+                        files.push(SnapshotFile {
+                            path: relative,
+                            lines,
+                            bloom,
+                        });
+                        continue;
+                    }
+                },
+            };
+            let rule_bytes = match &skip.skip.reason {
+                repo_finder::SkipReason::Denied { rule } => rule.capacity(),
+                _ => 0,
+            };
+            let retained = 2 * std::mem::size_of::<OrderedSkip>()
+                + skip.path.as_ref().map_or(0, PathBuf::capacity)
+                + skip.skip.path.capacity()
+                + rule_bytes;
+            let Some(budget) = remaining.checked_sub(retained) else {
+                return Ok(None);
+            };
+            remaining = budget;
+            skips.push(skip);
         }
-        Ok(Snapshot {
-            files,
-            skips,
-            bytes,
-        })
+        Ok(Some(Snapshot { files, skips }))
     }
 
     /// Scan delegation with this engine's identity stamp: the
@@ -238,13 +251,9 @@ impl RepoSearchPort for IndexedFinder {
         // falls back to scan like the size cap does: the scan only
         // touches in-scope files, so out-of-scope breakage must not
         // fail the query.
-        let snapshot = match self.build_snapshot(root_path) {
-            Ok(snapshot) => snapshot,
-            Err(_) => return self.fallback_search(&canonical, root, query),
-        };
-        if snapshot.bytes > self.max_snapshot_bytes {
+        let Ok(Some(snapshot)) = self.build_snapshot(root_path) else {
             return self.fallback_search(&canonical, root, query);
-        }
+        };
         let outcome = self.query_snapshot(provenance, &snapshot, query)?;
         if let Ok(mut guard) = self.cache.write() {
             if guard.len() >= MAX_CACHED_SNAPSHOTS {
@@ -303,9 +312,12 @@ struct TrigramBloom {
 }
 
 impl TrigramBloom {
-    fn new(file_bytes: usize) -> Self {
+    fn bit_count(file_bytes: usize) -> usize {
         let wanted = file_bytes.saturating_mul(8).clamp(1024, 1 << 23);
-        let bits_count = wanted.next_power_of_two();
+        wanted.next_power_of_two()
+    }
+
+    fn new(bits_count: usize) -> Self {
         Self {
             bits: vec![0u64; bits_count / 64],
             mask: (bits_count - 1) as u32,

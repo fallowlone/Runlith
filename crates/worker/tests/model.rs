@@ -9,6 +9,19 @@ fn keypair(seed: u8) -> ([u8; 32], [u8; 32]) {
 }
 
 #[test]
+fn enrollment_refuses_weak_public_keys() {
+    let error = DeviceRecord::enroll(
+        mint_device_id(1_000, 1),
+        "worker",
+        &[0; 32],
+        "operator",
+        1_000,
+    )
+    .unwrap_err();
+    assert!(matches!(error, WorkerError::InvalidInput(_)));
+}
+
+#[test]
 fn device_fingerprint_binds_public_key() {
     let (_, public) = keypair(7);
     let device = DeviceRecord::enroll(
