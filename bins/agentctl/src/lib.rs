@@ -1360,7 +1360,7 @@ where
 pub async fn routine_request(
     endpoint: &UnixEndpoint,
     spawn: impl FnOnce() -> io::Result<Child>,
-    request: RoutineCoreRequest,
+    mut request: RoutineCoreRequest,
 ) -> Result<RoutineCoreResponse, ClientError> {
     use ipc_contracts::proto::routine_core_request::Payload;
 
@@ -1381,39 +1381,72 @@ pub async fn routine_request(
     .await?;
     let absence = absence_note(endpoint);
     let mut transport = session.into_inner();
-    let frame = Bytes::from(
-        ControlRequest {
-            payload: Some(control_request::Payload::RoutineCore(request)),
-        }
-        .encode_to_vec(),
-    );
-    transport.write_frame(frame).await.map_err(|error| {
-        ClientError::RoutineAmbiguous(format!(
-            "RoutineCoreRequest send failed ({error}); endpoint {absence}; not replaying"
-        ))
-    })?;
-    let frame = tokio::time::timeout(response_timeout, transport.read_frame())
-        .await
-        .map_err(|_| {
+    let mut collected = ipc_contracts::proto::RoutineListResponse::default();
+    loop {
+        let cursor = match &request.payload {
+            Some(Payload::List(page)) => Some(page.cursor.clone()),
+            _ => None,
+        };
+        let frame = Bytes::from(
+            ControlRequest {
+                payload: Some(control_request::Payload::RoutineCore(request.clone())),
+            }
+            .encode_to_vec(),
+        );
+        transport.write_frame(frame).await.map_err(|error| {
             ClientError::RoutineAmbiguous(format!(
-                "routine response timeout; endpoint {absence}; not replaying"
-            ))
-        })?
-        .map_err(|error| {
-            ClientError::RoutineAmbiguous(format!(
-                "routine response lost ({error}); endpoint {absence}; not replaying"
+                "RoutineCoreRequest send failed ({error}); endpoint {absence}; not replaying"
             ))
         })?;
-    let response = ControlResponse::decode(&frame[..]).map_err(|error| {
-        ClientError::RoutineAmbiguous(format!(
-            "routine response undecodable ({error}); endpoint {absence}; not replaying"
-        ))
-    })?;
-    match response.payload {
-        Some(control_response::Payload::RoutineCore(response)) => Ok(response),
-        other => Err(ClientError::RoutineAmbiguous(format!(
-            "unexpected routine reply ({other:?}); endpoint {absence}; not replaying"
-        ))),
+        let frame = tokio::time::timeout(response_timeout, transport.read_frame())
+            .await
+            .map_err(|_| {
+                ClientError::RoutineAmbiguous(format!(
+                    "routine response timeout; endpoint {absence}; not replaying"
+                ))
+            })?
+            .map_err(|error| {
+                ClientError::RoutineAmbiguous(format!(
+                    "routine response lost ({error}); endpoint {absence}; not replaying"
+                ))
+            })?;
+        let response = ControlResponse::decode(&frame[..]).map_err(|error| {
+            ClientError::RoutineAmbiguous(format!(
+                "routine response undecodable ({error}); endpoint {absence}; not replaying"
+            ))
+        })?;
+        match response.payload {
+            Some(control_response::Payload::RoutineCore(mut response)) => {
+                if let (
+                    Some(cursor),
+                    Some(ipc_contracts::proto::routine_core_response::Payload::List(page)),
+                ) = (cursor, response.payload.as_mut())
+                {
+                    collected.routines.append(&mut page.routines);
+                    collected.runs.append(&mut page.runs);
+                    if !page.next_cursor.is_empty() {
+                        if page.next_cursor <= cursor {
+                            return Err(ClientError::RoutineAmbiguous(
+                                "routine list cursor did not advance".to_owned(),
+                            ));
+                        }
+                        request.payload =
+                            Some(Payload::List(ipc_contracts::proto::RoutineListRequest {
+                                cursor: page.next_cursor.clone(),
+                                paginated: true,
+                            }));
+                        continue;
+                    }
+                    *page = collected;
+                }
+                return Ok(response);
+            }
+            other => {
+                return Err(ClientError::RoutineAmbiguous(format!(
+                    "unexpected routine reply ({other:?}); endpoint {absence}; not replaying"
+                )))
+            }
+        }
     }
 }
 
@@ -2662,7 +2695,10 @@ pub fn parse_routine_args(args: &[String]) -> Result<RoutineCoreRequest, String>
                 .unwrap_or("evidence:cli-tick")
                 .to_owned(),
         }),
-        "list" => routine_core_request::Payload::List(RoutineListRequest {}),
+        "list" => routine_core_request::Payload::List(RoutineListRequest {
+            paginated: true,
+            ..Default::default()
+        }),
         _ => return Err(usage()),
     };
     Ok(RoutineCoreRequest {
@@ -3990,6 +4026,82 @@ mod tests {
         let (frames_seen, replayed) = server_task.await.expect("join");
         assert_eq!(frames_seen, 1, "exactly one ShutdownRequest may be sent");
         assert!(!replayed, "ShutdownRequest must not be replayed");
+    }
+
+    #[tokio::test]
+    async fn routine_list_follows_cursors_and_aggregates_definitions_and_runs() {
+        use ipc_contracts::proto::{
+            routine_core_request, routine_core_response, RoutineListResponse,
+            RoutineRecordResponse, RoutineRunResponse,
+        };
+        let sandbox = Sandbox::new("routine-pages");
+        let listener = transport_bind(&sandbox.endpoint).unwrap();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut transport = FramedTransport::new(stream);
+            transport.read_frame().await.unwrap();
+            transport
+                .write_frame(accept_frame(ipc_contracts::IPC_PROTOCOL_VERSION_V10))
+                .await
+                .unwrap();
+            for (cursor, page) in [
+                (
+                    "",
+                    RoutineListResponse {
+                        routines: vec![RoutineRecordResponse {
+                            routine_id: "r".into(),
+                            ..Default::default()
+                        }],
+                        next_cursor: "runs:".into(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "runs:",
+                    RoutineListResponse {
+                        runs: vec![RoutineRunResponse {
+                            run_id: "run".into(),
+                            routine_id: "r".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let frame = transport.read_frame().await.unwrap();
+                let request = ControlRequest::decode(&frame[..]).unwrap();
+                let Some(control_request::Payload::RoutineCore(RoutineCoreRequest {
+                    payload: Some(routine_core_request::Payload::List(request)),
+                })) = request.payload
+                else {
+                    panic!("expected list");
+                };
+                assert_eq!(request.cursor, cursor);
+                assert!(request.paginated);
+                let response = ControlResponse {
+                    payload: Some(control_response::Payload::RoutineCore(
+                        RoutineCoreResponse {
+                            payload: Some(routine_core_response::Payload::List(page)),
+                        },
+                    )),
+                };
+                transport
+                    .write_frame(Bytes::from(response.encode_to_vec()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let request = parse_routine_args(&["list".to_owned()]).unwrap();
+        let response = routine_request(&sandbox.endpoint, || panic!("peer is listening"), request)
+            .await
+            .unwrap();
+        peer.await.unwrap();
+        let Some(routine_core_response::Payload::List(page)) = response.payload else {
+            panic!("expected list");
+        };
+        assert_eq!(page.routines[0].routine_id, "r");
+        assert_eq!(page.runs[0].run_id, "run");
+        assert!(page.next_cursor.is_empty());
     }
 
     #[tokio::test]

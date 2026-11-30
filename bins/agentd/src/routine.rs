@@ -1,5 +1,7 @@
 //! Routine IPC dispatch (TASK-0193, G11): RoutineCoreRequest in,
 //! RoutineCoreResponse out over BackgroundService (ADR-0045).
+mod list;
+
 use app_services::background_service::{BackgroundService, DefineRequest};
 use app_services::{Clock, SystemClock};
 use background::model::{
@@ -180,6 +182,7 @@ pub fn dispatch<S: RoutineStorePort>(
             match service.tick_blocked(now, crate::user_presence::REQUIRED_CAUSE) {
                 Ok(runs) => RoutineCoreResponse {
                     payload: Some(routine_core_response::Payload::List(RoutineListResponse {
+                        next_cursor: String::new(),
                         routines: Vec::new(),
                         runs: runs.iter().map(run_response).collect(),
                     })),
@@ -187,24 +190,14 @@ pub fn dispatch<S: RoutineStorePort>(
                 Err(e) => map_error(&e),
             }
         }
-        Some(routine_core_request::Payload::List(_)) => match service.list() {
-            Ok(defs) => {
-                let mut runs = Vec::new();
-                for def in &defs {
-                    match service.list_runs(&def.id) {
-                        Ok(mut r) => runs.append(&mut r),
-                        Err(e) => return map_error(&e),
-                    }
-                }
-                RoutineCoreResponse {
-                    payload: Some(routine_core_response::Payload::List(RoutineListResponse {
-                        routines: defs.iter().map(record_response).collect(),
-                        runs: runs.iter().map(run_response).collect(),
-                    })),
-                }
+        Some(routine_core_request::Payload::List(request)) => {
+            match list::list(service.store(), &request) {
+                Ok(page) => RoutineCoreResponse {
+                    payload: Some(routine_core_response::Payload::List(page)),
+                },
+                Err(error) => map_error(&error),
             }
-            Err(e) => map_error(&e),
-        },
+        }
         None => error_response("invalid_input", "missing routine payload"),
     }
 }

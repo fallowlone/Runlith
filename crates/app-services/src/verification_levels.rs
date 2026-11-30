@@ -73,6 +73,8 @@ pub enum Ecosystem {
     Go,
     /// `pyproject.toml` / `setup.py` / `setup.cfg`.
     Python,
+    /// Multiple ecosystems; commands are derived from the complete scope.
+    Mixed,
     /// No ecosystem signal; commands are never fabricated.
     Unknown,
 }
@@ -89,6 +91,7 @@ impl Ecosystem {
             Self::Bun => "bun",
             Self::Go => "go",
             Self::Python => "python",
+            Self::Mixed => "mixed",
             Self::Unknown => "unknown",
         }
     }
@@ -99,6 +102,8 @@ impl Ecosystem {
 pub struct VerificationCommand {
     /// Program to run.
     pub program: String,
+    /// Workspace-relative package directory; empty means workspace root.
+    pub directory: String,
     /// Arguments in order.
     pub args: Vec<String>,
 }
@@ -111,10 +116,9 @@ pub struct VerificationPlan {
     pub level: VerificationLevel,
     /// Detected ecosystem.
     pub ecosystem: Ecosystem,
-    /// Scope paths in input order (changed paths, or effect subjects
-    /// when no path list is available).
+    /// Scope paths in input order, including additional effect subjects.
     pub scope: Vec<String>,
-    /// Commands derived for (ecosystem, level); empty for V0 and for
+    /// Commands derived for every detected ecosystem; empty for V0 and for
     /// unknown ecosystems.
     pub commands: Vec<VerificationCommand>,
 }
@@ -126,6 +130,7 @@ const LOCKFILES: &[&str] = &[
     "yarn.lock",
     "pnpm-lock.yaml",
     "bun.lockb",
+    "bun.lock",
     "go.sum",
     "poetry.lock",
     "uv.lock",
@@ -218,40 +223,41 @@ pub fn select_verification_level<P: AsRef<str>>(
     }
 }
 
-/// Detects the ecosystem from the first manifest/lockfile signal in
-/// path order; [`Ecosystem::Unknown`] when nothing matches.
+#[path = "verification_ecosystems.rs"]
+mod ecosystems;
+pub(crate) use ecosystems::detect_ecosystems;
+
+/// Detects all supported signals; mixed inputs never choose only the first.
 pub fn detect_ecosystem<P: AsRef<str>>(paths: &[P]) -> Ecosystem {
-    for path in paths {
-        let lower = path.as_ref().to_ascii_lowercase();
-        let file = basename(&lower);
-        if file == "cargo.toml" || file == "cargo.lock" {
-            return Ecosystem::Cargo;
-        }
-        if file == "yarn.lock" {
-            return Ecosystem::Yarn;
-        }
-        if file == "pnpm-lock.yaml" {
-            return Ecosystem::Pnpm;
-        }
-        if file == "bun.lockb" {
-            return Ecosystem::Bun;
-        }
-        if file == "package-lock.json" || file == "package.json" {
-            return Ecosystem::Npm;
-        }
-        if file == "go.mod" || file == "go.sum" {
-            return Ecosystem::Go;
-        }
-        if file == "pyproject.toml" || file == "setup.py" || file == "setup.cfg" {
-            return Ecosystem::Python;
+    match detect_ecosystems(paths).as_slice() {
+        [] => Ecosystem::Unknown,
+        [ecosystem] => *ecosystem,
+        _ => Ecosystem::Mixed,
+    }
+}
+
+/// Derives the full allowlisted command set, including mixed scopes.
+pub(crate) fn derive_plan_commands(plan: &VerificationPlan) -> Vec<VerificationCommand> {
+    let mut targets = ecosystems::targets(&plan.scope);
+    if targets.is_empty() || plan.ecosystem != detect_ecosystem(&plan.scope) {
+        targets = vec![(plan.ecosystem, String::new())];
+    }
+    let mut commands = Vec::new();
+    for (ecosystem, directory) in targets {
+        for mut command in derive_commands(ecosystem, plan.level) {
+            command.directory = directory.clone();
+            if !commands.contains(&command) {
+                commands.push(command);
+            }
         }
     }
-    Ecosystem::Unknown
+    commands
 }
 
 fn command(program: &str, args: &[&str]) -> VerificationCommand {
     VerificationCommand {
         program: program.to_owned(),
+        directory: String::new(),
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
     }
 }
@@ -318,7 +324,7 @@ pub fn derive_commands(ecosystem: Ecosystem, level: VerificationLevel) -> Vec<Ve
                 command("pytest", &[]),
             ],
         },
-        Ecosystem::Unknown => Vec::new(),
+        Ecosystem::Unknown | Ecosystem::Mixed => Vec::new(),
     }
 }
 
@@ -337,7 +343,7 @@ pub fn required_kinds_for_level(level: VerificationLevel) -> Vec<task_domain::Re
 }
 
 /// Plans verification for one change: selects the level, scopes to the
-/// changed paths (or effect subjects when no path list is available),
+/// changed paths and effect subjects,
 /// detects the ecosystem, and derives its commands.
 pub fn plan_verification<P: AsRef<str>>(
     changed_paths: &[P],
@@ -345,25 +351,25 @@ pub fn plan_verification<P: AsRef<str>>(
     risk: RiskTier,
 ) -> VerificationPlan {
     let level = select_verification_level(changed_paths, observed_effects, risk);
-    let scope: Vec<String> = if changed_paths.is_empty() {
-        observed_effects
-            .iter()
-            .map(|effect| effect.subject_ref().as_str().to_owned())
-            .collect()
-    } else {
-        changed_paths
-            .iter()
-            .map(|path| path.as_ref().to_owned())
-            .collect()
-    };
+    let mut scope: Vec<String> = changed_paths
+        .iter()
+        .map(|path| path.as_ref().to_owned())
+        .collect();
+    for effect in observed_effects {
+        let subject = effect.subject_ref().as_str();
+        if !scope.iter().any(|path| path == subject) {
+            scope.push(subject.to_owned());
+        }
+    }
     let ecosystem = detect_ecosystem(&scope);
-    let commands = derive_commands(ecosystem, level);
-    VerificationPlan {
+    let mut plan = VerificationPlan {
         level,
         ecosystem,
         scope,
-        commands,
-    }
+        commands: Vec::new(),
+    };
+    plan.commands = derive_plan_commands(&plan);
+    plan
 }
 
 #[cfg(test)]
@@ -489,15 +495,15 @@ mod tests {
     }
 
     #[test]
-    fn ecosystem_detection_prefers_first_signal() {
+    fn ecosystem_detection_keeps_all_signals() {
         assert_eq!(
             detect_ecosystem(&["Cargo.toml", "package.json"]),
-            Ecosystem::Cargo
+            Ecosystem::Mixed
         );
         assert_eq!(detect_ecosystem(&["yarn.lock"]), Ecosystem::Yarn);
         assert_eq!(detect_ecosystem(&["go.mod"]), Ecosystem::Go);
         assert_eq!(detect_ecosystem(&["pyproject.toml"]), Ecosystem::Python);
-        assert_eq!(detect_ecosystem(&["src/main.rs"]), Ecosystem::Unknown);
+        assert_eq!(detect_ecosystem(&["src/main.rs"]), Ecosystem::Cargo);
     }
 
     #[test]
@@ -528,6 +534,20 @@ mod tests {
             required_kinds_for_level(VerificationLevel::V3),
             vec![RequirementKind::TestSuite, RequirementKind::SecurityCheck,]
         );
+    }
+
+    #[test]
+    fn changed_paths_and_effects_contribute_ecosystems() {
+        let plan = plan_verification(&["src/lib.rs"], &[effect("main.go")], RiskTier::Standard);
+        assert_eq!(plan.ecosystem, Ecosystem::Mixed);
+        assert_eq!(
+            plan.commands
+                .iter()
+                .map(|c| c.program.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cargo", "go"]
+        );
+        crate::verification_execution::validate_plan_commands(&plan).unwrap();
     }
 
     #[test]

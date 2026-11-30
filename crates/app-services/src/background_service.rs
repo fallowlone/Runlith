@@ -136,6 +136,15 @@ impl<S: RoutineStorePort> BackgroundService<S> {
         }
         let mut out = Vec::new();
         for mut def in self.store.list_due(now)? {
+            if self.store.latest_run(&def.id)?.is_some_and(|run| {
+                run.status == background::model::RunStatus::Blocked
+                    && run.evidence_ref.as_deref() == Some(reason)
+            }) {
+                let due = def.next_run_at;
+                advance_blocked_schedule(&mut def, now)?;
+                self.store.defer_tick(&def.id, due, def.next_run_at)?;
+                continue;
+            }
             out.push(self.attempt(&mut def, now, reason)?);
         }
         Ok(out)
@@ -175,14 +184,17 @@ impl<S: RoutineStorePort> BackgroundService<S> {
         let started = RoutineRun::start(mint_run_id(now, seq), def.id.clone(), now)?;
         let mut run = started.clone();
         run.block_with_reason(reason, now)?;
-        def.record_blocked(now);
-        if i64::try_from(def.next_run_at).is_err() {
-            return Err(BackgroundError::InvalidInput(
-                "next run time is outside the durable range".to_owned(),
-            ));
-        }
+        advance_blocked_schedule(def, now)?;
         self.store.start_run(&started)?;
         self.store.finish_run(def, &run)?;
         Ok(run)
     }
+}
+
+fn advance_blocked_schedule(def: &mut RoutineDefinition, now: u64) -> Result<(), BackgroundError> {
+    def.record_blocked(now);
+    i64::try_from(def.next_run_at).map_err(|_| {
+        BackgroundError::InvalidInput("next run time is outside the durable range".to_owned())
+    })?;
+    Ok(())
 }

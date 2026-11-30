@@ -219,6 +219,14 @@ impl RoutineStorePort for SqliteStore {
         Ok(())
     }
 
+    fn defer_tick(&mut self, id: &RoutineId, due: u64, next: u64) -> Result<(), BackgroundError> {
+        self.connection().execute(
+            "UPDATE routines SET next_run_at=?3 WHERE routine_id=?1 AND next_run_at=?2 AND state='AUTHORIZED'",
+            params![id.as_str(), u64_to_i64(due, "due")?, u64_to_i64(next, "next_run_at")?],
+        ).map_err(backend)?;
+        Ok(())
+    }
+
     fn list(&self) -> Result<Vec<RoutineDefinition>, BackgroundError> {
         query_defs(
             self.connection(),
@@ -352,6 +360,41 @@ impl RoutineStorePort for SqliteStore {
             ),
             &[&routine_id.as_str()],
         )
+    }
+
+    fn definitions_page(
+        &self,
+        after: Option<&RoutineId>,
+        limit: u32,
+    ) -> Result<Vec<RoutineDefinition>, BackgroundError> {
+        query_defs(
+            self.connection(),
+            &format!("SELECT {DEF_COLUMNS} FROM routines WHERE routine_id > ?1 ORDER BY routine_id LIMIT ?2"),
+            &[&after.map_or("", RoutineId::as_str), &limit],
+        )
+    }
+
+    fn history_page(
+        &self,
+        after: Option<&RunId>,
+        limit: u32,
+    ) -> Result<Vec<RoutineRun>, BackgroundError> {
+        query_runs(
+            self.connection(),
+            &format!(
+                "SELECT {RUN_COLUMNS} FROM routine_runs WHERE run_id > ?1 ORDER BY run_id LIMIT ?2"
+            ),
+            &[&after.map_or("", RunId::as_str), &limit],
+        )
+    }
+
+    fn latest_run(&self, id: &RoutineId) -> Result<Option<RoutineRun>, BackgroundError> {
+        let mut latest = query_runs(
+            self.connection(),
+            &format!("SELECT {RUN_COLUMNS} FROM routine_runs WHERE routine_id = ?1 ORDER BY started_at DESC, run_id DESC LIMIT 1"),
+            &[&id.as_str()],
+        )?;
+        Ok(latest.pop())
     }
 
     fn list_running(&self) -> Result<Vec<RoutineRun>, BackgroundError> {

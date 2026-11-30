@@ -362,6 +362,7 @@ fn task_dto(task: &Task) -> TaskDto {
         state: task.state().as_str().to_owned(),
         // Dependencies travel only in paged lists (task-list-pages-v1).
         depends_on: Vec::new(),
+        depends_on_truncated: false,
     }
 }
 

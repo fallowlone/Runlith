@@ -74,6 +74,10 @@ refusal. Job execution on the worker still passes through existing
 Policy/execution ports — transport grants no extra authority (W-9).
 Revocation is durable and immediate: a revoked device's challenges
 and results refuse from that moment (W-10).
+Revocation closes outstanding claims as `BLOCKED` in the same transaction.
+Already finished jobs retain their result and evidence. A disconnected
+worker keeps its claim until the coordinator receives a result or revokes
+the device.
 
 ## Alternatives considered
 

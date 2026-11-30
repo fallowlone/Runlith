@@ -94,7 +94,7 @@ fn self_authorization_refused_then_operator_authorizes_and_ticks() {
     // Not due again until interval passes.
     assert!(svc.tick(3_000, "evidence:tick").unwrap().is_empty());
     let runs = svc.tick(2_000 + 3_600_000, "evidence:tick").unwrap();
-    assert_eq!(runs.len(), 1);
+    assert!(runs.is_empty());
     // Blocked runs never exhaust the budget.
     assert_eq!(svc.get(&def.id).unwrap().state, RoutineState::Authorized);
     std::fs::remove_file(db).ok();
@@ -140,4 +140,44 @@ fn reconcile_interrupts_running_runs_and_draining_blocks_tick() {
 #[test]
 fn fixtures_are_usable() {
     let _ = fixtures::definition(1);
+}
+
+#[test]
+fn unchanged_scheduled_blockage_is_not_repeated_after_restart() {
+    let (mut svc, db) = service();
+    let def = svc.define(request(), 1_000).unwrap();
+    svc.authorize(&def.id, "operator", 1_000).unwrap();
+    assert_eq!(svc.tick(2_000, "e").unwrap().len(), 1);
+    drop(svc);
+    let mut svc = BackgroundService::new(SqliteStore::open(&db).unwrap());
+    for interval in 1..=100 {
+        assert!(svc
+            .tick(2_000 + interval * 3_600_000, "e")
+            .unwrap()
+            .is_empty());
+    }
+    assert_eq!(svc.list_runs(&def.id).unwrap().len(), 1);
+    assert_eq!(svc.get(&def.id).unwrap().runs_completed, 0);
+    assert_eq!(
+        svc.tick_blocked(400_000_000, "user_presence_required")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(svc
+        .tick_blocked(404_000_000, "user_presence_required")
+        .unwrap()
+        .is_empty());
+    svc.run_now(&def.id, 408_000_000, "e").unwrap();
+    assert_eq!(svc.list_runs(&def.id).unwrap().len(), 3);
+    assert!(svc.tick_blocked(408_000_001, "changed").unwrap().is_empty());
+    drop(svc);
+    let mut svc = BackgroundService::new(SqliteStore::open(&db).unwrap());
+    assert!(svc.tick(412_000_000, "e").unwrap().is_empty());
+    assert_eq!(svc.get(&def.id).unwrap().next_run_at, 415_600_000);
+    assert!(svc.tick_blocked(412_000_001, "changed").unwrap().is_empty());
+    assert_eq!(svc.tick_blocked(415_600_000, "changed").unwrap().len(), 1);
+    assert_eq!(svc.list_runs(&def.id).unwrap().len(), 4);
+    drop(svc);
+    std::fs::remove_file(db).unwrap();
 }

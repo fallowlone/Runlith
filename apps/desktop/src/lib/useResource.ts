@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { UiError } from "./bindings/UiError";
-import { toUiError, type Loaded, type Source } from "./api";
+import { inTauri, toUiError, type Loaded, type Source } from "./api";
 
 export type Resource<T> =
   | { status: "loading" }
@@ -17,13 +17,21 @@ export function useResource<T>(load: () => Promise<Loaded<T>>, key: string): [Re
 
   useEffect(() => {
     let current = true;
+    let timer: number | undefined;
     setState({ status: "loading" });
-    load().then(
-      (loaded) => current && setState({ status: "ok", data: loaded.data, source: loaded.source }),
-      (error: unknown) => current && setState({ status: "error", error: toUiError(error) }),
-    );
+    const refresh = (): void => {
+      load().then(
+        (loaded) => current && setState({ status: "ok", data: loaded.data, source: loaded.source }),
+        (error: unknown) => current && setState({ status: "error", error: toUiError(error) }),
+      ).then(() => {
+        // Wait for settlement so slow requests never overlap or starve their own results.
+        if (current && inTauri) timer = window.setTimeout(refresh, 5000);
+      });
+    };
+    refresh();
     return () => {
       current = false;
+      window.clearTimeout(timer);
     };
     // `load` is recreated each render; `key` captures what it depends on.
     // eslint-disable-next-line react-hooks/exhaustive-deps

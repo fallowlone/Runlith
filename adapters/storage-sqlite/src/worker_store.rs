@@ -5,7 +5,7 @@ use worker::model::{
     CapabilityScope, Challenge, ChallengeId, DeviceId, DeviceRecord, DeviceState, JobId, JobStatus,
     WorkerError, WorkerJob,
 };
-use worker::port::WorkerStorePort;
+use worker::port::{JobTransition, WorkerStorePort};
 
 use crate::task_store::SqliteStore;
 
@@ -141,6 +141,30 @@ fn load_device(conn: &Connection, id: &DeviceId) -> Result<Option<DeviceRecord>,
     row.map(device_from).transpose()
 }
 
+fn load_job(conn: &Connection, id: &JobId) -> Result<Option<WorkerJob>, WorkerError> {
+    let row = conn
+        .query_row(
+            &format!("SELECT {JOB_COLUMNS} FROM worker_jobs WHERE job_id = ?1"),
+            params![id.as_str()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(backend)?;
+    row.map(job_from).transpose()
+}
+
 impl WorkerStorePort for SqliteStore {
     fn enroll_device(&mut self, d: &DeviceRecord) -> Result<(), WorkerError> {
         d.revalidate()?;
@@ -173,27 +197,31 @@ impl WorkerStorePort for SqliteStore {
         load_device(self.connection(), id)
     }
 
-    fn update_device(&mut self, d: &DeviceRecord) -> Result<(), WorkerError> {
-        d.revalidate()?;
-        let n = self
-            .connection()
+    fn revoke_device(&mut self, id: &DeviceId, now: u64) -> Result<DeviceRecord, WorkerError> {
+        let tx = self
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let mut device =
+            load_device(&tx, id)?.ok_or_else(|| WorkerError::NotFound(id.to_string()))?;
+        let blocked = tx
             .execute(
-                "UPDATE worker_devices SET name=?2, public_key=?3, fingerprint=?4, state=?5, enrolled_by=?6, enrolled_at=?7 WHERE device_id=?1",
-                params![
-                    d.id.as_str(),
-                    d.name,
-                    hex_encode(&d.public_key),
-                    d.fingerprint,
-                    d.state.as_str(),
-                    d.enrolled_by,
-                    u64_to_i64(d.enrolled_at, "enrolled_at")?,
-                ],
+                "UPDATE worker_jobs SET status='BLOCKED', finished_at=max(created_at, ?2)
+             WHERE claimed_by=?1 AND status='CLAIMED'",
+                params![id.as_str(), u64_to_i64(now, "finished_at")?],
             )
             .map_err(backend)?;
-        if n == 0 {
-            return Err(WorkerError::NotFound(d.id.to_string()));
+        // A repeated revoke also retires claims stranded by an older coordinator.
+        if device.is_enrolled() || blocked == 0 {
+            device.revoke()?;
+            tx.execute(
+                "UPDATE worker_devices SET state='REVOKED' WHERE device_id=?1",
+                [id.as_str()],
+            )
+            .map_err(backend)?;
         }
-        Ok(())
+        tx.commit().map_err(backend)?;
+        Ok(device)
     }
 
     fn list_devices(&self) -> Result<Vec<DeviceRecord>, WorkerError> {
@@ -255,55 +283,29 @@ impl WorkerStorePort for SqliteStore {
     }
 
     fn load_job(&self, id: &JobId) -> Result<Option<WorkerJob>, WorkerError> {
-        let row = self
-            .connection()
-            .query_row(
-                &format!("SELECT {JOB_COLUMNS} FROM worker_jobs WHERE job_id = ?1"),
-                params![id.as_str()],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(backend)?;
-        row.map(job_from).transpose()
+        load_job(self.connection(), id)
     }
 
-    fn update_job(&mut self, j: &WorkerJob) -> Result<(), WorkerError> {
-        j.revalidate()?;
-        let n = self
-            .connection()
-            .execute(
-                "UPDATE worker_jobs SET objective=?2, capability_scope=?3, authorized_by=?4, status=?5, claimed_by=?6, created_at=?7, finished_at=?8, evidence_ref=?9 WHERE job_id=?1",
-                params![
-                    j.id.as_str(),
-                    j.objective,
-                    j.capability_scope.as_str(),
-                    j.authorized_by,
-                    j.status.as_str(),
-                    j.claimed_by.as_ref().map(|d| d.as_str()),
-                    u64_to_i64(j.created_at, "created_at")?,
-                    j.finished_at
-                        .map(|v| u64_to_i64(v, "finished_at"))
-                        .transpose()?,
-                    j.evidence_ref,
-                ],
-            )
+    fn transition_job(
+        &mut self,
+        id: &JobId,
+        device_id: &DeviceId,
+        transition: JobTransition<'_>,
+    ) -> Result<WorkerJob, WorkerError> {
+        let tx = self
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(backend)?;
-        if n == 0 {
-            return Err(WorkerError::NotFound(j.id.to_string()));
-        }
-        Ok(())
+        let device = load_device(&tx, device_id)?
+            .ok_or_else(|| WorkerError::NotFound(device_id.to_string()))?;
+        let mut job = load_job(&tx, id)?.ok_or_else(|| WorkerError::NotFound(id.to_string()))?;
+        transition.apply(&mut job, &device)?;
+        tx.execute(
+            "UPDATE worker_jobs SET status=?2, claimed_by=?3, finished_at=?4, evidence_ref=?5 WHERE job_id=?1",
+            params![id.as_str(), job.status.as_str(), device_id.as_str(), job.finished_at.map(|v| u64_to_i64(v, "finished_at")).transpose()?, job.evidence_ref],
+        ).map_err(backend)?;
+        tx.commit().map_err(backend)?;
+        Ok(job)
     }
 
     fn list_jobs(&self) -> Result<Vec<WorkerJob>, WorkerError> {
@@ -376,23 +378,20 @@ impl WorkerStorePort for SqliteStore {
         row.map(challenge_from).transpose()
     }
 
-    fn update_challenge(&mut self, c: &Challenge) -> Result<(), WorkerError> {
-        let n = self
+    fn consume_challenge(&mut self, id: &ChallengeId) -> Result<(), WorkerError> {
+        let changed = self
             .connection()
             .execute(
-                "UPDATE worker_challenges SET device_id=?2, job_id=?3, nonce=?4, used=?5, created_at=?6 WHERE challenge_id=?1",
-                params![
-                    c.id.as_str(),
-                    c.device_id.as_str(),
-                    c.job_id.as_str(),
-                    hex_encode(&c.nonce),
-                    i64::from(c.used),
-                    u64_to_i64(c.created_at, "created_at")?,
-                ],
+                "UPDATE worker_challenges SET used=1 WHERE challenge_id=?1 AND used=0",
+                [id.as_str()],
             )
             .map_err(backend)?;
-        if n == 0 {
-            return Err(WorkerError::NotFound(c.id.to_string()));
+        if changed == 0 {
+            return Err(if self.load_challenge(id)?.is_some() {
+                WorkerError::ChallengeUsed(id.to_string())
+            } else {
+                WorkerError::NotFound(id.to_string())
+            });
         }
         Ok(())
     }

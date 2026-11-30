@@ -8,4 +8,4 @@ state: string,
 /**
  * Direct dependency ids, in id order.
  */
-dependsOn: Array<string>, };
+dependsOn: Array<string>, dependsOnTruncated: boolean, };

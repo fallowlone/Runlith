@@ -75,6 +75,8 @@ escalates — it never self-approves (B-6).
 - TICK: one due routine produces at most one run per tick (B-7).
   Completion advances `next_run_at = completion + interval` and
   increments `runs_completed`.
+  An unchanged scheduled blockage advances the due time without recording
+  another run or consuming budget. An explicit run still records its outcome.
 - DRAINING: a draining daemon refuses new runs; in-flight runs finish
   or are marked on shutdown (B-8).
 - RESTART RECONCILIATION: runs left `RUNNING` by a dead daemon become

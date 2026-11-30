@@ -1,8 +1,8 @@
 //! Verification-plan execution through the G6 runner boundary
 //! (TASK-0162): runner-adapter consumer of [`VerificationPlan`].
 //!
-//! Every command must exactly equal a [`derive_commands`] derivation
-//! for the plan's (ecosystem, level) — anything else (including a
+//! Every command must exactly equal a [`crate::derive_commands`] derivation
+//! for the plan's ecosystems and level — anything else (including a
 //! hand-built plan smuggling `sh -c`) is refused before any process
 //! exists. Execution is argv-only (never a shell), stdout/stderr are
 //! captured bounded, and only digests+sizes persist as
@@ -11,7 +11,7 @@
 //! cannot leak through this path by construction.
 
 use crate::preflight_service::is_executable_file;
-use crate::verification_levels::{derive_commands, VerificationCommand, VerificationPlan};
+use crate::verification_levels::{derive_plan_commands, VerificationCommand, VerificationPlan};
 use crate::{G6Authorization, G6SecurityService};
 
 /// Why a plan was refused before any process existed. Carries positions
@@ -20,14 +20,25 @@ use crate::{G6Authorization, G6SecurityService};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlanRefusal {
     NotDerived { position: usize },
+    UnresolvedEcosystem,
 }
 
-/// Every plan command must exactly equal a [`derive_commands`]
-/// derivation for the plan's (ecosystem, level), in order. Any
+/// Every plan command must exactly equal a [`crate::derive_commands`]
+/// derivation for the plan's ecosystems and level, in order. Any
 /// deviation — smuggled program, appended/swapped arg, command under
 /// V0/Unknown — refuses the whole plan before anything executes.
 pub fn validate_plan_commands(plan: &VerificationPlan) -> Result<(), PlanRefusal> {
-    let derived = derive_commands(plan.ecosystem, plan.level);
+    if plan.ecosystem == crate::Ecosystem::Mixed
+        && crate::verification_levels::detect_ecosystems(&plan.scope)
+            .contains(&crate::Ecosystem::Unknown)
+    {
+        return Err(PlanRefusal::UnresolvedEcosystem);
+    }
+    let detected = crate::detect_ecosystem(&plan.scope);
+    if detected != crate::Ecosystem::Unknown && detected != plan.ecosystem {
+        return Err(PlanRefusal::NotDerived { position: 0 });
+    }
+    let derived = derive_plan_commands(plan);
     if plan.commands.len() != derived.len() {
         return Err(PlanRefusal::NotDerived {
             position: plan.commands.len().min(derived.len()),
@@ -42,7 +53,7 @@ pub fn validate_plan_commands(plan: &VerificationPlan) -> Result<(), PlanRefusal
 }
 
 fn commands_equal(actual: &VerificationCommand, expected: &VerificationCommand) -> bool {
-    actual.program == expected.program && actual.args == expected.args
+    actual == expected
 }
 
 /// Default wall-clock budget per verification command.
@@ -192,6 +203,9 @@ impl<C: crate::Clock + Clone> VerificationRunner<C> {
     ) -> Result<Vec<VerifiedCommand>, VerificationExecutionError> {
         validate_plan_commands(&request.plan).map_err(VerificationExecutionError::PlanRefused)?;
         let workspace = canonical_workspace(&request.workspace)?;
+        for command in &request.plan.commands {
+            command_directory(&workspace, &command.directory)?;
+        }
         let mut verified = Vec::with_capacity(request.plan.commands.len());
         for (position, command) in request.plan.commands.iter().enumerate() {
             if request
@@ -245,7 +259,7 @@ impl<C: crate::Clock + Clone> VerificationRunner<C> {
         let bound = prepared
             .bind(spec)
             .map_err(|_| VerificationExecutionError::LaunchRefused)?;
-        let workspace_path = std::path::PathBuf::from(workspace);
+        let workspace_path = command_directory(workspace, &command.directory)?;
         let mut child = bound
             .spawn(|wire| {
                 wire.current_dir(&workspace_path)
@@ -364,8 +378,12 @@ impl<C: crate::Clock + Clone> VerificationRunner<C> {
     ) -> Result<evaluation::EffectId, VerificationExecutionError> {
         let stdout_digest = digest_bytes(&outcome.stdout);
         let stderr_digest = digest_bytes(&outcome.stderr);
-        let command_digest =
-            digest_text(&format!("{} {}", command.program, command.args.join(" ")));
+        let command_digest = digest_text(&format!(
+            "{}:{} {}",
+            command.directory,
+            command.program,
+            command.args.join(" ")
+        ));
         let payload = evaluation::EffectPayload::ProcessExit {
             exit_code,
             stdout_bytes: outcome.stdout.len() as u64,
@@ -435,6 +453,28 @@ fn resolve_program_on_path(
     paths
         .filter_map(|dir| dir.join(program).canonicalize().ok())
         .find(|canonical| is_executable_file(canonical))
+}
+
+fn command_directory(
+    workspace: &str,
+    directory: &str,
+) -> Result<std::path::PathBuf, VerificationExecutionError> {
+    let relative = std::path::Path::new(directory);
+    if relative
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(VerificationExecutionError::InvalidWorkspace);
+    }
+    let root = std::path::Path::new(workspace);
+    let path = root
+        .join(relative)
+        .canonicalize()
+        .map_err(|_| VerificationExecutionError::InvalidWorkspace)?;
+    if !path.starts_with(root) || !path.is_dir() {
+        return Err(VerificationExecutionError::InvalidWorkspace);
+    }
+    Ok(path)
 }
 
 fn canonical_workspace(workspace: &std::path::Path) -> Result<String, VerificationExecutionError> {
@@ -663,6 +703,7 @@ mod tests {
     #[test]
     fn non_derived_commands_refuse() {
         let smuggled = VerificationCommand {
+            directory: String::new(),
             program: "sh".to_owned(),
             args: vec!["-c".to_owned(), "evil".to_owned()],
         };
@@ -676,6 +717,7 @@ mod tests {
         ));
         // Exact argv: appended or swapped args refuse even for the right program.
         let tampered = VerificationCommand {
+            directory: String::new(),
             program: "cargo".to_owned(),
             args: vec![
                 "test".to_owned(),
@@ -694,6 +736,7 @@ mod tests {
         ));
         // V0 and unknown ecosystems derive nothing: any command refuses.
         let any = VerificationCommand {
+            directory: String::new(),
             program: "cargo".to_owned(),
             args: vec!["check".to_owned()],
         };

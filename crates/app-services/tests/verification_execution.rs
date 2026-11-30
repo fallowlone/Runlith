@@ -291,6 +291,7 @@ fn smuggled_plan_refuses_before_any_execution() {
     );
     let mut plan = cargo_v1();
     plan.commands.push(VerificationCommand {
+        directory: String::new(),
         program: "sh".to_owned(),
         args: vec!["-c".to_owned(), "evil".to_owned()],
     });
@@ -702,4 +703,139 @@ fn unresolved_executable_refuses_without_enforcement() {
     ));
     assert_eq!(backend.enforcements.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.effect_count(), 0);
+}
+
+#[test]
+fn mixed_nested_packages_execute_in_their_own_directories() {
+    let fixture = Fixture::new("mixed-nested");
+    let (task_id, execution_id, attempt_id) = fixture.seed_lineage();
+    std::fs::create_dir_all(fixture.workspace.join("RustPkg")).unwrap();
+    std::fs::create_dir_all(fixture.workspace.join("WebPkg")).unwrap();
+    let script = fixture.script(
+        "verify.sh",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> commands.txt\n",
+    );
+    let backend = Arc::new(RecordingBackend::new());
+    let mut runner = runner_with(&fixture, backend, Arc::new(move |_| Ok(script.clone())));
+    let plan = app_services::plan_verification(
+        &[
+            "RustPkg/Cargo.toml",
+            "RustPkg/src/lib.rs",
+            "WebPkg/package.json",
+            "WebPkg/pnpm-lock.yaml",
+        ],
+        &[],
+        app_services::RiskTier::Standard,
+    );
+    let executed = runner
+        .execute(request(
+            &fixture,
+            plan,
+            &task_id,
+            &execution_id,
+            &attempt_id,
+        ))
+        .unwrap();
+    assert_eq!(executed.len(), 6);
+    assert_eq!(fixture.effect_count(), 6);
+    assert_eq!(std::fs::read_to_string(fixture.workspace.join("RustPkg/commands.txt")).unwrap(),
+        "fmt --all --check\nclippy --workspace --all-targets --locked -- -D warnings\ntest --workspace --locked\n");
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("WebPkg/commands.txt")).unwrap(),
+        "run lint\nrun typecheck\ntest\n"
+    );
+    assert!(!fixture.workspace.join("commands.txt").exists());
+}
+
+#[test]
+fn escaping_package_directories_refuse_before_resolution() {
+    for directory in ["../outside", "/tmp"] {
+        let fixture = Fixture::new("escape-directory");
+        let (task_id, execution_id, attempt_id) = fixture.seed_lineage();
+        let backend = Arc::new(RecordingBackend::new());
+        let mut runner = runner_with(&fixture, backend, panic_resolver());
+        let plan = app_services::plan_verification(
+            &[format!("{directory}/Cargo.toml")],
+            &[],
+            app_services::RiskTier::Standard,
+        );
+        assert_eq!(
+            runner
+                .execute(request(
+                    &fixture,
+                    plan,
+                    &task_id,
+                    &execution_id,
+                    &attempt_id
+                ))
+                .unwrap_err(),
+            VerificationExecutionError::InvalidWorkspace
+        );
+        assert_eq!(fixture.effect_count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_package_outside_workspace_refuses_before_resolution() {
+    let fixture = Fixture::new("symlink-directory");
+    let (task_id, execution_id, attempt_id) = fixture.seed_lineage();
+    std::os::unix::fs::symlink(&fixture.dir, fixture.workspace.join("outside")).unwrap();
+    let backend = Arc::new(RecordingBackend::new());
+    let mut runner = runner_with(&fixture, backend, panic_resolver());
+    let plan = app_services::plan_verification(
+        &["outside/Cargo.toml"],
+        &[],
+        app_services::RiskTier::Standard,
+    );
+    assert_eq!(
+        runner
+            .execute(request(
+                &fixture,
+                plan,
+                &task_id,
+                &execution_id,
+                &attempt_id
+            ))
+            .unwrap_err(),
+        VerificationExecutionError::InvalidWorkspace
+    );
+    assert_eq!(fixture.effect_count(), 0);
+}
+
+#[test]
+fn source_only_plans_execute_all_detected_tools_at_workspace_root() {
+    for paths in [
+        vec!["src/main.rs"],
+        vec!["src/main.rs", "main.go", "main.py"],
+    ] {
+        let fixture = Fixture::new("source-only");
+        let (task_id, execution_id, attempt_id) = fixture.seed_lineage();
+        let script = fixture.script(
+            "verify.sh",
+            "#!/bin/sh\nprintf 'executed\\n' >> commands.txt\n",
+        );
+        let backend = Arc::new(RecordingBackend::new());
+        let mut runner = runner_with(&fixture, backend, Arc::new(move |_| Ok(script.clone())));
+        let plan = app_services::plan_verification(&paths, &[], app_services::RiskTier::Standard);
+        let expected = paths.len();
+        assert_eq!(
+            runner
+                .execute(request(
+                    &fixture,
+                    plan,
+                    &task_id,
+                    &execution_id,
+                    &attempt_id
+                ))
+                .unwrap()
+                .len(),
+            expected
+        );
+        assert_eq!(fixture.effect_count(), i64::try_from(expected).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join("commands.txt")).unwrap(),
+            "executed\n".repeat(expected)
+        );
+    }
 }

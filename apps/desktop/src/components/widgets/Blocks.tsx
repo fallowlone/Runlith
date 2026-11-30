@@ -119,7 +119,7 @@ export function Block({ block, data, index }: { block: BuiltinBlock; data: Block
     case "branch":
       return (
         <section className="card list reveal" aria-labelledby="branch-title" style={order}>
-          <div className="card-head"><Icon name="gitBranch" small className="muted" /><h2 id="branch-title" className="title-4 ellip">{BRANCH}</h2></div>
+          <div className="card-head"><Icon name="gitBranch" small className="muted" /><h2 id="branch-title" className="title-4 ellip">{BRANCH}</h2><SourceChip source="demo" /></div>
           {COMMITS.slice().reverse().map(([hash, , message]) => (
             <div key={hash} className="tr" style={{ gridTemplateColumns: "56px minmax(0,1fr)", gap: 8, minHeight: 32 }}>
               <span className="mono muted">{hash}</span>

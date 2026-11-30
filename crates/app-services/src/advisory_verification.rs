@@ -22,6 +22,9 @@ use crate::verification_execution::{
 use crate::verification_levels::{plan_verification, RiskTier, VerificationLevel};
 use crate::Clock;
 
+#[path = "verification_workspace.rs"]
+mod workspace;
+
 /// Explicit policy knobs for the advisory verification stage. Owned
 /// by the cycle caller (the daemon); nothing is defaulted inside the
 /// stage.
@@ -102,7 +105,7 @@ pub(crate) fn run_advisory_verification<C: Clock + Clone>(
     // Existing TASK-0134 selection, reused verbatim: the cycle carries
     // no risk signal, so the neutral `Standard` tier applies. Anything
     // else would be new selection logic.
-    let plan = plan_verification(
+    let mut plan = plan_verification(
         inputs.changed_paths,
         inputs.attempt_effects,
         RiskTier::Standard,
@@ -110,6 +113,18 @@ pub(crate) fn run_advisory_verification<C: Clock + Clone>(
     if plan.level == VerificationLevel::V0 {
         return AdvisoryVerification::Skipped {
             reason: AdvisorySkipReason::LevelV0,
+        };
+    }
+    if let Err(reason) = workspace::discover(inputs.workspace, &mut plan) {
+        return AdvisoryVerification::Failed {
+            reason: reason.to_owned(),
+        };
+    }
+    if crate::verification_levels::detect_ecosystems(&plan.scope)
+        .contains(&crate::Ecosystem::Unknown)
+    {
+        return AdvisoryVerification::Failed {
+            reason: "verification ecosystem could not be resolved".to_owned(),
         };
     }
     if plan.commands.is_empty() {
@@ -423,8 +438,8 @@ mod tests {
     }
 
     #[test]
-    fn code_without_manifest_skips_empty_plan() {
-        let fixture = Fixture::new("empty-plan-skips");
+    fn code_without_manager_reports_unresolved() {
+        let fixture = Fixture::new("unresolved-manager");
         let mut runner = fixture.runner(Arc::new(|program| {
             panic!("empty plan must never resolve an executable, got {program}")
         }));
@@ -434,18 +449,39 @@ mod tests {
             &mut runner,
             &work,
             &fixture.workspace,
-            &["src/main.rs".to_owned()],
+            &["src/main.ts".to_owned()],
             Duration::from_secs(60),
         );
 
         assert!(
             matches!(
                 report,
-                AdvisoryVerification::Skipped {
-                    reason: scheduler::AdvisorySkipReason::EmptyPlan
-                }
+                AdvisoryVerification::Failed { ref reason }
+                    if reason.contains("ecosystem could not be resolved")
             ),
-            "V2 without an ecosystem signal derives no commands, got {report:?}"
+            "V2 without a manager reports unresolved verification, got {report:?}"
+        );
+        assert_eq!(fixture.effect_count(), 0);
+    }
+
+    #[test]
+    fn unsupported_code_without_a_plan_still_skips() {
+        let fixture = Fixture::new("unsupported-language");
+        let mut runner = fixture.runner(Arc::new(|program| {
+            panic!("empty plan must never resolve an executable, got {program}")
+        }));
+        let report = run_stage(
+            &mut runner,
+            &work_for(&fixture),
+            &fixture.workspace,
+            &["src/main.c".to_owned()],
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            report,
+            AdvisoryVerification::Skipped {
+                reason: scheduler::AdvisorySkipReason::EmptyPlan
+            }
         );
         assert_eq!(fixture.effect_count(), 0);
     }

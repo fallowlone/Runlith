@@ -235,7 +235,7 @@ for (const theme of ["dark", "light"] as const) {
     await expect(page.locator("main h1")).toHaveText(/Карта проекта/);
     const map = await geometry(page, ".canvas");
     expect(map.nodes).toBe(14);
-    expect(map.edges).toBe(18);
+    expect(map.edges).toBe(16);
     expect(map.crossings).toEqual([]);
     expect(map.overlaps).toEqual([]);
     await page.screenshot({ path: `${SHOTS}/map-canvas-${theme}-1440.png` });

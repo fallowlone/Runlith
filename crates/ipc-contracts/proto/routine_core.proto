@@ -39,7 +39,12 @@ message RoutineTickRequest {
   string evidence_ref = 2;
 }
 
-message RoutineListRequest {}
+message RoutineListRequest {
+  // Opaque continuation from the previous response; empty starts enumeration.
+  string cursor = 1;
+  // Legacy clients receive a complete response or an explicit size error.
+  bool paginated = 2;
+}
 
 message RoutineCoreRequest {
   oneof payload {
@@ -80,6 +85,7 @@ message RoutineRunResponse {
 message RoutineListResponse {
   repeated RoutineRecordResponse routines = 1;
   repeated RoutineRunResponse runs = 2;
+  string next_cursor = 3;
 }
 
 message RoutineErrorResponse {

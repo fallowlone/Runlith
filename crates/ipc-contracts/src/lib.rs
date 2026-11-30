@@ -784,6 +784,7 @@ mod contract_tests {
             objective: "ship G2".to_owned(),
             state: "DRAFT".to_owned(),
             depends_on: Vec::new(),
+            depends_on_truncated: false,
         };
         let response = TaskCoreResponse {
             payload: Some(task_core_response::Payload::GetTask(

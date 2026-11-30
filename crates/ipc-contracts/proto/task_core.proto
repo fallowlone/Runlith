@@ -29,6 +29,7 @@ package ai_engineering_os.ipc;
 // team, cloud account, billing, or owner concepts.
 message ProjectDto {
   string id = 1;
+  // Oversized historical names are clipped with an explicit text marker in paged lists.
   string name = 2;
 }
 
@@ -45,6 +46,9 @@ message TaskDto {
   string state = 4;
   // Direct dependency ids in id order; filled only by task-list-pages-v1 lists.
   repeated string depends_on = 5;
+  // True when this list summary contains only a bounded prefix of dependency ids.
+  // Durable dependencies remain unchanged; false preserves the complete-list contract.
+  bool depends_on_truncated = 6;
 }
 
 // Semantic lifecycle operations. Each maps 1:1 onto a trusted
@@ -121,6 +125,9 @@ message ListTasksForProjectRequest {
   string project_id = 1;
   string after_id = 2;
   uint32 page_size = 3;
+  // Paged clients must opt in before dependencies may be summarized.
+  // When false, an unsendable complete dependency list returns an error.
+  bool allow_dependency_truncation = 4;
 }
 
 // Dependency edges carry Task IDs only. The server owns all edge

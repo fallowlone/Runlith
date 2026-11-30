@@ -65,6 +65,11 @@ export function App() {
   const [route, navigate] = useRouter();
   const [connection, observedAt, recheck] = useConnection();
   const [query, setQuery] = useState("");
+  const focusSearch = useRef(false);
+  const onQuery = (value: string): void => {
+    focusSearch.current = route.name !== "tasks" && value.length > 0;
+    setQuery(value);
+  };
   const [projectId, setProjectId] = useState<string | null>(null);
   const [askFiles, setAskFiles] = useState<string[]>([]);
   const [agentDraft, setAgentDraft] = useState("");
@@ -93,7 +98,10 @@ export function App() {
         event.preventDefault();
         const input = document.getElementById("global-search");
         if (input) input.focus();
-        else navigate({ name: "tasks" });
+        else {
+          focusSearch.current = true;
+          navigate({ name: "tasks" });
+        }
       } else if (event.key === "[") {
         event.preventDefault();
         navigate({ name: "tasks" });
@@ -113,7 +121,9 @@ export function App() {
       firstRender.current = false;
       return;
     }
-    document.querySelector<HTMLElement>("main h1")?.focus({ preventScroll: true });
+    const target = focusSearch.current ? "#global-search" : "main h1";
+    document.querySelector<HTMLElement>(target)?.focus({ preventScroll: true });
+    focusSearch.current = false;
   }, [route]);
 
   // Attachments belong to the task being discussed, not to the whole session.
@@ -135,16 +145,16 @@ export function App() {
   let screen;
   switch (route.name) {
     case "overview":
-      screen = <Overview projectName={activeProject?.name ?? null} tasks={tasksForProject} decisions={decisions} reload={reloadAll} navigate={navigate} query={query} onQuery={setQuery} />;
+      screen = <Overview projectName={activeProject?.name ?? null} tasks={tasksForProject} decisions={decisions} reload={reloadAll} navigate={navigate} query={query} onQuery={onQuery} />;
       break;
     case "tasks":
-      screen = <Tasks tasks={tasksForProject} reload={reloadAll} navigate={navigate} query={query} onQuery={setQuery} hasProject={activeProject !== null} />;
+      screen = <Tasks tasks={tasksForProject} reload={reloadAll} navigate={navigate} query={query} onQuery={onQuery} hasProject={activeProject !== null} />;
       break;
     case "task":
       screen = <TaskWorkspace key={route.id} taskId={route.id} connected={isConnected} tab={route.tab} navigate={navigate} onAskFile={askAboutFile} />;
       break;
     case "attention":
-      screen = <Attention decisions={decisions} reload={reloadDecisions} navigate={navigate} query={query} onQuery={setQuery} />;
+      screen = <Attention decisions={decisions} reload={reloadDecisions} navigate={navigate} query={query} onQuery={onQuery} />;
       break;
     case "map":
       screen = <MapView />;

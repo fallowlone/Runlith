@@ -342,6 +342,9 @@ fn print_response(response: TaskCoreResponse) -> ExitCode {
                     "task {} {} {} {:?}",
                     task.id, task.project_id, task.state, task.objective
                 );
+                if task.depends_on_truncated {
+                    eprintln!("task {}: dependency summary truncated", task.id);
+                }
             }
             ExitCode::SUCCESS
         }
@@ -1734,6 +1737,7 @@ fn task_request(args: &[String]) -> Result<TaskCoreRequest, ()> {
                     ListTasksForProjectRequest {
                         project_id: project_id.clone(),
                         page_size: ipc_contracts::MAX_LIST_PAGE_ITEMS,
+                        allow_dependency_truncation: true,
                         ..Default::default()
                     },
                 )),

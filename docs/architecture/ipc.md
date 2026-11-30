@@ -464,11 +464,13 @@ Responses carry `next_after_id`: empty means finished; otherwise the client
 passes the last returned ID into its next request. Each page is a separate
 read, so concurrent changes can require restarting the list.
 
-Creation bounds what a page row can hold: a Task objective is limited to
-900,000 bytes and a Project name to 4,096 bytes, so every accepted row fits a
-page and a create reply. A row stored before those limits that still exceeds
-a page is returned alone with its objective clipped and a truncation marker,
-so the cursor always advances past it.
+Creation limits task objectives to 900,000 bytes and project names to 4,096
+bytes. A list page can shorten a historical oversized name or objective and
+append a visible marker. Clients that set `allow_dependency_truncation`
+also accept a prefix of a task's direct dependency IDs when the full set
+cannot fit one frame. The response sets `depends_on_truncated` in that case.
+Clients requesting complete dependency IDs get a typed error if the set is
+too large. Summarizing a row does not change the stored record.
 
 Omitted page fields preserve the legacy single-response list. A legacy list
 that exceeds one frame returns a typed error requesting pagination; it never
@@ -622,6 +624,11 @@ lifecycle; `agentd` ticks due AUTHORIZED routines once per second with
 no client connected, and restart reconciliation marks leftover RUNNING
 runs INTERRUPTED instead of re-executing them.
 
+The routine list accepts `paginated` and an opaque `cursor`. A client
+collects definitions and historical runs until the response's `next_cursor`
+is empty. An older client receives the complete list if it fits a single
+frame and a typed size error otherwise.
+
 `agentctl` waits up to 45 seconds for `authorize` and `run`, including
 up to 30 seconds for the daemon's OS confirmation.
 
@@ -634,6 +641,8 @@ Protocol version 11 adds the bounded `worker_core` envelope
 `UnsupportedProtocol` refusal. Claim and complete require a fresh,
 single-use ed25519-signed challenge bound to device and job; private
 keys never cross the wire (`agentctl worker keygen|sign` are local).
+Revoking a device blocks all its outstanding claims in the same transaction.
+Repeating the revoke also resolves claims left open by an older coordinator.
 Revoked devices receive no challenges and their results refuse.
 
 ## 20. G13 protocol v12: cloud/team organization IPC (implemented)

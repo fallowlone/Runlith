@@ -41,6 +41,14 @@ impl RoutineStorePort for InMemory {
         inner.defs.insert(def.id.clone(), def.clone());
         Ok(())
     }
+    fn defer_tick(&mut self, id: &RoutineId, due: u64, next: u64) -> Result<(), BackgroundError> {
+        if let Some(def) = self.inner.lock().unwrap().defs.get_mut(id) {
+            if def.state == background::model::RoutineState::Authorized && def.next_run_at == due {
+                def.next_run_at = next;
+            }
+        }
+        Ok(())
+    }
     fn list(&self) -> Result<Vec<RoutineDefinition>, BackgroundError> {
         Ok(self.inner.lock().unwrap().defs.values().cloned().collect())
     }
@@ -101,6 +109,44 @@ impl RoutineStorePort for InMemory {
             .filter(|r| &r.routine_id == routine_id)
             .cloned()
             .collect())
+    }
+    fn definitions_page(
+        &self,
+        after: Option<&RoutineId>,
+        limit: u32,
+    ) -> Result<Vec<RoutineDefinition>, BackgroundError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .defs
+            .values()
+            .filter(|d| after.is_none_or(|a| &d.id > a))
+            .take(usize::try_from(limit).unwrap())
+            .cloned()
+            .collect())
+    }
+    fn history_page(
+        &self,
+        after: Option<&RunId>,
+        limit: u32,
+    ) -> Result<Vec<RoutineRun>, BackgroundError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .runs
+            .values()
+            .filter(|r| after.is_none_or(|a| &r.id > a))
+            .take(usize::try_from(limit).unwrap())
+            .cloned()
+            .collect())
+    }
+    fn latest_run(&self, id: &RoutineId) -> Result<Option<RoutineRun>, BackgroundError> {
+        Ok(self
+            .list_runs(id)?
+            .into_iter()
+            .max_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id))))
     }
     fn list_running(&self) -> Result<Vec<RoutineRun>, BackgroundError> {
         Ok(self

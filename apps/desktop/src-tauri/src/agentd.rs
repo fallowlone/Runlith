@@ -100,6 +100,7 @@ pub async fn list_tasks(project_id: String) -> Result<Vec<TaskDto>, UiError> {
             project_id: project_id.clone(),
             after_id: after_id.clone(),
             page_size: ipc_contracts::MAX_LIST_PAGE_ITEMS,
+            allow_dependency_truncation: true,
         };
         let task_core_response::Payload::ListTasks(reply) =
             task_core(task_core_request::Payload::ListTasksForProject(request)).await?

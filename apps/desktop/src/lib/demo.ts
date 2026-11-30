@@ -58,7 +58,7 @@ export const demo = {
     return empty() ? [] : [{ id: PROJECT, name: "runlith" }];
   },
   get tasks(): TaskDto[] {
-    return empty() ? [] : TASKS.map(([id, objective, state]) => ({ id, projectId: PROJECT, objective, state, dependsOn: DEPENDENCIES[id] ?? [] }));
+    return empty() ? [] : TASKS.map(([id, objective, state]) => ({ id, projectId: PROJECT, objective, state, dependsOn: DEPENDENCIES[id] ?? [], dependsOnTruncated: false }));
   },
   dependencies: DEPENDENCIES,
   get decisions(): DecisionDto[] {

@@ -6,7 +6,8 @@ use prost::Message;
 const BYTE_BUDGET: usize = ipc_transport::MAX_FRAME_BYTES - 1024;
 /// Per-row encoding slack (tag and length prefix) counted on top of a DTO.
 const ROW_OVERHEAD: usize = 10;
-/// Appended to an objective clipped to fit one list page.
+/// Appended to a name clipped to fit one list page.
+const NAME_CLIPPED_MARKER: &str = "\n[name truncated: too large for one list page]";
 const CLIPPED_MARKER: &str = "\n[objective truncated: too large for one list page]";
 
 /// Shortens `text` to at most `max` bytes on a char boundary.
@@ -48,8 +49,19 @@ pub(super) fn projects<C: Clock>(
     let mut bytes = 0;
     let mut more = false;
     for project in available {
-        let dto = project_dto(&project);
-        let cost = dto.encoded_len() + 10;
+        let mut dto = project_dto(&project);
+        let cost = dto.encoded_len() + ROW_OVERHEAD;
+        if !legacy && reply.projects.is_empty() && cost > BYTE_BUDGET {
+            let fixed = cost - dto.name.len();
+            clip_to(
+                &mut dto.name,
+                BYTE_BUDGET.saturating_sub(fixed + NAME_CLIPPED_MARKER.len() + ROW_OVERHEAD),
+            );
+            dto.name.push_str(NAME_CLIPPED_MARKER);
+            reply.projects.push(dto);
+            more = true;
+            break;
+        }
         if (!legacy && reply.projects.len() == request.page_size as usize)
             || bytes + cost > BYTE_BUDGET
         {
@@ -107,6 +119,7 @@ pub(super) fn tasks<C: Clock>(
             objective: task.objective,
             state: task.state.as_str().to_owned(),
             depends_on: task.depends_on.iter().map(ToString::to_string).collect(),
+            depends_on_truncated: false,
         };
         let cost = dto.encoded_len() + ROW_OVERHEAD;
         // A row stored before admission bounded objectives can exceed a
@@ -115,11 +128,35 @@ pub(super) fn tasks<C: Clock>(
         // failing every page that reaches it.
         if !legacy && reply.tasks.is_empty() && cost > BYTE_BUDGET {
             let fixed = cost - dto.objective.len();
-            clip_to(
-                &mut dto.objective,
-                BYTE_BUDGET.saturating_sub(fixed + CLIPPED_MARKER.len() + ROW_OVERHEAD),
-            );
-            dto.objective.push_str(CLIPPED_MARKER);
+            if fixed + CLIPPED_MARKER.len() + ROW_OVERHEAD > BYTE_BUDGET {
+                if !request.allow_dependency_truncation {
+                    return invalid_argument(
+                        "task dependencies exceed the list frame budget; opt in to dependency summaries",
+                    );
+                }
+                // Reserve half the row only when objective clipping cannot
+                // preserve the full dependency list.
+                let mut dependency_bytes = 0;
+                let keep = dto
+                    .depends_on
+                    .iter()
+                    .take_while(|id| {
+                        dependency_bytes += id.len() + ROW_OVERHEAD;
+                        dependency_bytes <= BYTE_BUDGET / 2
+                    })
+                    .count();
+                dto.depends_on_truncated = keep < dto.depends_on.len();
+                dto.depends_on.truncate(keep);
+            }
+            let cost = dto.encoded_len() + ROW_OVERHEAD;
+            if cost > BYTE_BUDGET {
+                let fixed = cost - dto.objective.len();
+                clip_to(
+                    &mut dto.objective,
+                    BYTE_BUDGET.saturating_sub(fixed + CLIPPED_MARKER.len() + ROW_OVERHEAD),
+                );
+                dto.objective.push_str(CLIPPED_MARKER);
+            }
             // The clipped row fills the page and the storage read stops at
             // the oversized row, so whether more rows follow is unknown:
             // hand out the cursor (a last page then ends with an empty one).
@@ -215,6 +252,7 @@ mod tests {
                     project_id: project.to_string(),
                     after_id: after_id.clone(),
                     page_size: 256,
+                    ..Default::default()
                 },
             );
             let envelope = ipc_contracts::proto::ControlResponse {
@@ -229,6 +267,7 @@ mod tests {
             assert_eq!(reply.tasks.len(), 1);
             assert_eq!(reply.tasks[0].objective, "x".repeat(600_000));
             assert_eq!(reply.tasks[0].project_id, project.as_str());
+            assert!(!reply.tasks[0].depends_on_truncated);
             assert_eq!(
                 reply.tasks[0].state,
                 if page == 0 { "READY" } else { "DRAFT" }
@@ -278,6 +317,7 @@ mod tests {
                 project_id: "p".into(),
                 after_id: String::new(),
                 page_size: 256,
+                ..Default::default()
             },
         );
         let Some(task_core_response::Payload::ListTasks(reply)) = response.payload else {
@@ -332,7 +372,21 @@ mod tests {
                 .create_task(&Task::draft(TaskId::new(id).unwrap(), project.clone(), "x").unwrap())
                 .unwrap();
         }
-        let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        let mut connection = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        let dependencies: Vec<_> = (0..3000)
+            .map(|i| format!("z{i:04}{}", "x".repeat(230)))
+            .collect();
+        let transaction = connection.transaction().unwrap();
+        for id in &dependencies {
+            transaction.execute("INSERT INTO tasks(id,project_id,objective,state) VALUES(?1,'p','dependency','DRAFT')", [id]).unwrap();
+            transaction
+                .execute(
+                    "INSERT INTO task_dependencies(task_id,depends_on_id) VALUES('a',?1)",
+                    [id],
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
         connection
             .execute(
                 "UPDATE tasks SET objective = ?1 WHERE id = 'a'",
@@ -342,13 +396,14 @@ mod tests {
 
         let mut after_id = String::new();
         let mut seen = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..16 {
             let response = tasks(
                 &service,
                 ListTasksForProjectRequest {
                     project_id: "p".into(),
                     after_id: after_id.clone(),
                     page_size: 256,
+                    ..Default::default()
                 },
             );
             let envelope = ipc_contracts::proto::ControlResponse {
@@ -360,13 +415,156 @@ mod tests {
             let Some(task_core_response::Payload::ListTasks(reply)) = response.payload else {
                 panic!("listing failed at cursor {after_id:?}: {response:?}");
             };
-            seen.extend(reply.tasks.into_iter().map(|task| task.id));
+            for task in reply.tasks {
+                if task.id == "a" {
+                    assert_eq!(task.depends_on, dependencies);
+                    assert!(!task.depends_on_truncated);
+                    assert!(task.objective.ends_with(CLIPPED_MARKER));
+                }
+                seen.push(task.id);
+            }
             if reply.next_after_id.is_empty() {
                 break;
             }
             after_id = reply.next_after_id;
         }
-        assert_eq!(seen, ["a", "b"]);
+        assert_eq!(
+            seen,
+            ["a".to_owned(), "b".to_owned()]
+                .into_iter()
+                .chain(dependencies)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn stored_oversized_project_name_does_not_block_later_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(dir.path());
+        for id in ["a", "b"] {
+            service
+                .create_project(&Project::new(ProjectId::new(id).unwrap(), id).unwrap())
+                .unwrap();
+        }
+        let original = "界".repeat(400_000);
+        let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        connection
+            .execute("UPDATE projects SET name=?1 WHERE id='a'", [&original])
+            .unwrap();
+        let response = projects(
+            &service,
+            ListProjectsRequest {
+                page_size: 256,
+                ..Default::default()
+            },
+        );
+        assert!(response.encoded_len() < BYTE_BUDGET + 32);
+        let Some(task_core_response::Payload::ListProjects(first)) = response.payload else {
+            panic!("oversized project blocked listing");
+        };
+        assert_eq!(first.projects[0].id, "a");
+        assert!(first.projects[0]
+            .name
+            .ends_with("[name truncated: too large for one list page]"));
+        let response = projects(
+            &service,
+            ListProjectsRequest {
+                page_size: 256,
+                after_id: first.next_after_id,
+            },
+        );
+        let Some(task_core_response::Payload::ListProjects(second)) = response.payload else {
+            panic!("later project hidden");
+        };
+        assert_eq!(second.projects[0].id, "b");
+        let stored: String = connection
+            .query_row("SELECT name FROM projects WHERE id='a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, original);
+    }
+
+    #[test]
+    fn stored_oversized_dependencies_do_not_block_later_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(dir.path());
+        let project = ProjectId::new("p").unwrap();
+        service
+            .create_project(&Project::new(project.clone(), "p").unwrap())
+            .unwrap();
+        for id in ["a", "b"] {
+            service
+                .create_task(
+                    &Task::draft(TaskId::new(id).unwrap(), project.clone(), "objective").unwrap(),
+                )
+                .unwrap();
+        }
+        let mut connection = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        let transaction = connection.transaction().unwrap();
+        for i in 0..5000 {
+            let id = format!("z{i:04}{}", "x".repeat(230));
+            transaction.execute("INSERT INTO tasks(id,project_id,objective,state) VALUES(?1,'p','dependency','DRAFT')", [&id]).unwrap();
+            transaction
+                .execute(
+                    "INSERT INTO task_dependencies(task_id,depends_on_id) VALUES('a',?1)",
+                    [&id],
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        let old_client_response = tasks(
+            &service,
+            ListTasksForProjectRequest::decode(&b"\x0a\x01p\x18\x01"[..]).unwrap(),
+        );
+        let Some(task_core_response::Payload::Error(error)) = old_client_response.payload else {
+            panic!("old paged client silently received incomplete dependencies");
+        };
+        assert_eq!(error.code, BusinessErrorCode::InvalidArgument as i32);
+        let response = tasks(
+            &service,
+            ListTasksForProjectRequest {
+                project_id: "p".into(),
+                page_size: 1,
+                allow_dependency_truncation: true,
+                ..Default::default()
+            },
+        );
+        let envelope = ipc_contracts::proto::ControlResponse {
+            payload: Some(ipc_contracts::proto::control_response::Payload::TaskCore(
+                response.clone(),
+            )),
+        };
+        assert!(
+            envelope.encoded_len() <= ipc_transport::MAX_FRAME_BYTES,
+            "oversized dependency frame: {}",
+            envelope.encoded_len()
+        );
+        let Some(task_core_response::Payload::ListTasks(first)) = response.payload else {
+            panic!("oversized dependencies blocked listing");
+        };
+        assert_eq!(first.tasks[0].id, "a");
+        assert!(first.tasks[0].depends_on_truncated);
+        assert!(!first.tasks[0].depends_on.is_empty());
+        assert!(first.tasks[0].depends_on.len() < 5000);
+        let response = tasks(
+            &service,
+            ListTasksForProjectRequest {
+                project_id: "p".into(),
+                page_size: 1,
+                after_id: first.next_after_id,
+                allow_dependency_truncation: true,
+            },
+        );
+        let Some(task_core_response::Payload::ListTasks(second)) = response.payload else {
+            panic!("later task hidden");
+        };
+        assert_eq!(second.tasks[0].id, "b");
+        assert_eq!(
+            service
+                .list_dependencies(&TaskId::new("a").unwrap())
+                .unwrap()
+                .len(),
+            5000
+        );
     }
 
     #[test]
@@ -396,6 +594,7 @@ mod tests {
                     project_id: project.to_string(),
                     after_id: after_id.clone(),
                     page_size: 2,
+                    ..Default::default()
                 },
             );
             let Some(task_core_response::Payload::ListTasks(reply)) = response.payload else {
@@ -407,6 +606,21 @@ mod tests {
             }
             after_id = reply.next_after_id;
         }
+        let response = dispatch(
+            &mut service,
+            TaskCoreRequest {
+                payload: Some(task_core_request::Payload::ListDependencies(
+                    ipc_contracts::proto::ListDependenciesRequest {
+                        task_id: "c".into(),
+                    },
+                )),
+            },
+            None,
+        );
+        let Some(task_core_response::Payload::ListDependencies(detail)) = response.payload else {
+            panic!("dependency detail failed");
+        };
+        assert_eq!(detail.depends_on_ids, ["a", "b"]);
         assert_eq!(
             seen,
             [

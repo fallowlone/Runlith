@@ -2,12 +2,13 @@
 //! Enrollment, signed-challenge claim/complete, revocation. A result
 //! is accepted only from the claiming device with a fresh, unused,
 //! correctly signed challenge (W-2..W-4, W-8).
+use crate::{Clock, SystemClock};
 use worker::mint::{mint_challenge_id, mint_device_id, mint_job_id};
 use worker::model::{
     verify_challenge, CapabilityScope, Challenge, ChallengeId, DeviceId, DeviceRecord, JobId,
     WorkerError, WorkerJob,
 };
-use worker::port::WorkerStorePort;
+use worker::port::{JobTransition, WorkerStorePort};
 
 #[derive(Debug)]
 pub struct OfferRequest {
@@ -66,10 +67,7 @@ impl<S: WorkerStorePort> WorkerService<S> {
     }
 
     pub fn revoke(&mut self, id: &DeviceId) -> Result<DeviceRecord, WorkerError> {
-        let mut device = self.get_device(id)?;
-        device.revoke()?;
-        self.store.update_device(&device)?;
-        Ok(device)
+        self.store.revoke_device(id, SystemClock.now_millis())
     }
 
     pub fn list_devices(&self) -> Result<Vec<DeviceRecord>, WorkerError> {
@@ -131,8 +129,8 @@ impl<S: WorkerStorePort> WorkerService<S> {
         device_id: &DeviceId,
         challenge_id: &ChallengeId,
         signature: &[u8; 64],
-    ) -> Result<DeviceRecord, WorkerError> {
-        let mut challenge = self
+    ) -> Result<(), WorkerError> {
+        let challenge = self
             .store
             .load_challenge(challenge_id)?
             .ok_or_else(|| WorkerError::NotFound(challenge_id.to_string()))?;
@@ -151,9 +149,7 @@ impl<S: WorkerStorePort> WorkerService<S> {
         if !verify_challenge(&device, &challenge.nonce, job_id, signature) {
             return Err(WorkerError::BadSignature(device_id.to_string()));
         }
-        challenge.consume()?;
-        self.store.update_challenge(&challenge)?;
-        Ok(device)
+        self.store.consume_challenge(challenge_id)
     }
 
     /// CLAIM with signed challenge (W-5, W-7).
@@ -165,11 +161,9 @@ impl<S: WorkerStorePort> WorkerService<S> {
         signature: &[u8; 64],
         _now: u64,
     ) -> Result<WorkerJob, WorkerError> {
-        let device = self.verify_and_consume(job_id, device_id, challenge_id, signature)?;
-        let mut job = self.get_job(job_id)?;
-        job.claim(&device)?;
-        self.store.update_job(&job)?;
-        Ok(job)
+        self.verify_and_consume(job_id, device_id, challenge_id, signature)?;
+        self.store
+            .transition_job(job_id, device_id, JobTransition::Claim)
     }
 
     /// COMPLETE with a fresh signed challenge; only the claimant (W-8).
@@ -183,15 +177,7 @@ impl<S: WorkerStorePort> WorkerService<S> {
         now: u64,
     ) -> Result<WorkerJob, WorkerError> {
         self.verify_and_consume(job_id, device_id, challenge_id, signature)?;
-        let mut job = self.get_job(job_id)?;
-        if job.claimed_by.as_ref() != Some(device_id) {
-            return Err(WorkerError::Unauthorized(format!(
-                "job {} claimed by another device",
-                job_id
-            )));
-        }
-        job.complete(evidence, now)?;
-        self.store.update_job(&job)?;
-        Ok(job)
+        self.store
+            .transition_job(job_id, device_id, JobTransition::Complete { evidence, now })
     }
 }

@@ -6,7 +6,7 @@ use worker::model::{
     sign_challenge, verify_challenge, CapabilityScope, Challenge, DeviceRecord, DeviceState,
     JobStatus, WorkerJob,
 };
-use worker::port::WorkerStorePort;
+use worker::port::{JobTransition, WorkerStorePort};
 
 pub mod fixtures {
     use super::*;
@@ -51,10 +51,11 @@ fn assert_enroll_claim<S: WorkerStorePort>(store: &mut S) {
     );
     assert_eq!(store.load_device(&device.id).unwrap(), Some(device.clone()));
 
-    let mut job = fixtures::job(1);
+    let job = fixtures::job(1);
     store.offer_job(&job).unwrap();
-    job.claim(&device).unwrap();
-    store.update_job(&job).unwrap();
+    store
+        .transition_job(&job.id, &device.id, JobTransition::Claim)
+        .unwrap();
 
     // Signed challenge round-trips and verifies against stored device.
     let challenge = Challenge::issue(
@@ -74,10 +75,26 @@ fn assert_enroll_claim<S: WorkerStorePort>(store: &mut S) {
         &job.id,
         &signature
     ));
+    store.consume_challenge(&challenge.id).unwrap();
+    assert!(store.put_challenge(&challenge).is_err());
+    assert!(matches!(
+        store.consume_challenge(&challenge.id),
+        Err(worker::model::WorkerError::ChallengeUsed(_))
+    ));
 
-    let mut done = job.clone();
-    done.complete("evidence:ok", 2_000).unwrap();
-    store.update_job(&done).unwrap();
+    store
+        .transition_job(
+            &job.id,
+            &device.id,
+            JobTransition::Complete {
+                evidence: "evidence:ok",
+                now: 2_000,
+            },
+        )
+        .unwrap();
+    assert!(store
+        .transition_job(&job.id, &device.id, JobTransition::Claim)
+        .is_err());
     assert_eq!(
         store.load_job(&job.id).unwrap().unwrap().status,
         JobStatus::Completed
@@ -86,17 +103,29 @@ fn assert_enroll_claim<S: WorkerStorePort>(store: &mut S) {
 }
 
 fn assert_revocation_persists<S: WorkerStorePort>(store: &mut S) {
-    let (mut device, _) = fixtures::device(2, 8);
+    let (device, _) = fixtures::device(2, 8);
     store.enroll_device(&device).unwrap();
-    device.revoke().unwrap();
-    store.update_device(&device).unwrap();
+    let job = fixtures::job(2);
+    store.offer_job(&job).unwrap();
+    store
+        .transition_job(&job.id, &device.id, JobTransition::Claim)
+        .unwrap();
+    let device = store.revoke_device(&device.id, 2_500).unwrap();
+    let blocked = store.load_job(&job.id).unwrap().unwrap();
+    assert_eq!(blocked.status, JobStatus::Blocked);
+    assert_eq!(blocked.finished_at, Some(2_500));
     assert_eq!(
         store.load_device(&device.id).unwrap().unwrap().state,
         DeviceState::Revoked
     );
-    let mut job = fixtures::job(2);
-    store.offer_job(&job).unwrap();
-    assert!(job.claim(&device).is_err(), "revoked device never claims");
+    let other_job = fixtures::job(3);
+    store.offer_job(&other_job).unwrap();
+    assert!(
+        store
+            .transition_job(&other_job.id, &device.id, JobTransition::Claim)
+            .is_err(),
+        "revoked device never claims"
+    );
 }
 
 fn assert_reopen_holds<S: WorkerStorePort>(store: &S) {

@@ -117,7 +117,7 @@ function OverviewTab({ task, navigate }: { task: TaskDto; navigate: (route: Rout
         ))}
       </section>
       <section className="card reveal" aria-labelledby="tl-title" style={{ ["--i" as string]: 3 }}>
-        <div className="card-head"><h2 id="tl-title" className="title-4">Хронология ветки</h2><span className="spacer" /><span className="mono muted ellip">{BRANCH} · git log</span></div>
+        <div className="card-head"><h2 id="tl-title" className="title-4">Хронология ветки</h2><span className="spacer" /><span className="mono muted ellip">{BRANCH} · git log</span><SourceChip source="demo" demoLabel={DEMO_NOTE} /></div>
         <ol className="row" style={{ listStyle: "none", margin: 0, padding: 0, gap: 16, alignItems: "flex-start", flexWrap: "wrap" }}>
           {COMMITS.map(([hash, , message]) => (
             <li key={hash} className="stack" style={{ gap: 4, flex: "0 0 140px", minWidth: 0 }}>

@@ -56,6 +56,7 @@ function DependsCell({ task, blockedBy }: { task: TaskDto; blockedBy: string[] }
   return (
     <span role="cell" className="task-dependencies" title={task.dependsOn.join(", ")}>
       {waits && <span className="state wait">ждёт зависимости</span>}
+      {task.dependsOnTruncated && <span className="muted">список зависимостей неполный</span>}
       <span className="mono muted ellip">{task.dependsOn.length === 0 ? "—" : task.dependsOn.join(", ")}</span>
     </span>
   );

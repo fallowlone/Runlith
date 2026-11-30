@@ -85,6 +85,7 @@ pub struct TaskDto {
     pub state: String,
     /// Direct dependency ids, in id order.
     pub depends_on: Vec<String>,
+    pub depends_on_truncated: bool,
 }
 
 impl From<proto::TaskDto> for TaskDto {
@@ -95,6 +96,7 @@ impl From<proto::TaskDto> for TaskDto {
             objective: value.objective,
             state: value.state,
             depends_on: value.depends_on,
+            depends_on_truncated: value.depends_on_truncated,
         }
     }
 }
@@ -147,6 +149,20 @@ impl From<proto::HumanDecisionDto> for DecisionDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_dependency_summary_keeps_truncation_in_json() {
+        for truncated in [false, true] {
+            let dto = TaskDto::from(proto::TaskDto {
+                depends_on: vec!["dependency".to_owned()],
+                depends_on_truncated: truncated,
+                ..Default::default()
+            });
+            let json = serde_json::to_value(dto).unwrap();
+            assert_eq!(json["dependsOn"], serde_json::json!(["dependency"]));
+            assert_eq!(json["dependsOnTruncated"], truncated);
+        }
+    }
 
     #[test]
     fn decision_options_keep_canonical_names_and_surface_unknown_values() {

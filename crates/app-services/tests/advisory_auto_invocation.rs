@@ -419,3 +419,6 @@ fn cycle_without_verification_context_reports_no_stage() {
     );
     assert_eq!(env.effect_count(), 0);
 }
+
+#[path = "support/advisory_source_only.rs"]
+mod source_only;
