@@ -114,6 +114,31 @@ fn state(service: &TaskService<FixedClock>, id: &TaskId) -> TaskState {
 }
 
 #[test]
+fn rejected_task_does_not_prevent_recovery_of_later_tasks() {
+    let db = TestDb::new();
+    let mut service = db.service();
+    let blocked = task_in(&mut service, "P-1", "T-first", TaskState::Submitted);
+    let later = task_in(&mut service, "P-1", "T-later", TaskState::Submitted);
+    let raw = rusqlite::Connection::open(&db.path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER reject_one_task BEFORE UPDATE OF state ON tasks
+         WHEN OLD.id = 'T-first'
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected task'); END;",
+    )
+    .unwrap();
+
+    let report = service.reconcile_stranded().unwrap();
+    assert_eq!(report.routed.as_slice(), std::slice::from_ref(&later));
+    assert!(matches!(report.failed.as_slice(), [(id, error)]
+        if id == &blocked && error.contains("fixture rejected task")));
+    assert_eq!(state(&service, &blocked), TaskState::Submitted);
+    assert_eq!(state(&service, &later), TaskState::AwaitingReview);
+
+    raw.execute_batch("DROP TRIGGER reject_one_task;").unwrap();
+    assert_eq!(service.reconcile_stranded().unwrap().routed, [blocked]);
+}
+
+#[test]
 fn sweep_routes_submitted_and_only_reports_the_rest() {
     let db = TestDb::new();
     let mut service = db.service();

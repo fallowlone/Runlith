@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub const MAX_TEXT_CHARS: usize = 1024;
 pub const MAX_OBJECTIVE_CHARS: usize = 16_384;
+pub const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1_000;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -25,6 +26,7 @@ pub enum WorkerError {
     AlreadyClaimed(String),
     BadSignature(String),
     ChallengeUsed(String),
+    ChallengeExpired(String),
     Conflict(String),
     NotFound(String),
     BackendFailure { detail: String },
@@ -40,6 +42,7 @@ impl fmt::Display for WorkerError {
             Self::AlreadyClaimed(d) => write!(f, "already claimed: {d}"),
             Self::BadSignature(d) => write!(f, "bad signature: {d}"),
             Self::ChallengeUsed(d) => write!(f, "challenge already used: {d}"),
+            Self::ChallengeExpired(d) => write!(f, "challenge expired or not yet valid: {d}"),
             Self::Conflict(d) => write!(f, "conflict: {d}"),
             Self::NotFound(d) => write!(f, "not found: {d}"),
             Self::BackendFailure { detail } => write!(f, "backend failure: {detail}"),
@@ -158,31 +161,54 @@ pub fn keypair_from_secret(secret: &[u8; 32]) -> Result<([u8; 32], [u8; 32]), Wo
     Ok((signing.to_bytes(), signing.verifying_key().to_bytes()))
 }
 
-fn challenge_message(nonce: &[u8; 32], job_id: &JobId) -> Vec<u8> {
-    let mut msg = nonce.to_vec();
-    msg.extend_from_slice(job_id.as_str().as_bytes());
-    msg
+#[derive(Clone, Copy, Debug)]
+pub enum ChallengeAction<'a> {
+    Claim,
+    Complete { evidence: &'a str },
 }
 
-/// Signs `nonce || job_id` with the device secret (W-2).
+fn challenge_message(challenge: &Challenge, action: ChallengeAction<'_>) -> Vec<u8> {
+    let mut message = b"runlith.worker.challenge.v2\0".to_vec();
+    message.extend_from_slice(&challenge.nonce);
+    for field in [
+        challenge.id.as_str(),
+        challenge.device_id.as_str(),
+        challenge.job_id.as_str(),
+    ] {
+        message.extend_from_slice(field.as_bytes());
+        message.push(0);
+    }
+    match action {
+        ChallengeAction::Claim => message.push(1),
+        ChallengeAction::Complete { evidence } => {
+            message.push(2);
+            message.extend_from_slice(&Sha256::digest(evidence.as_bytes()));
+        }
+    }
+    message
+}
+
+/// Signs the challenge and exact job action with the device secret (W-2).
 pub fn sign_challenge(
     secret: &[u8; 32],
-    nonce: &[u8; 32],
-    job_id: &JobId,
+    challenge: &Challenge,
+    action: ChallengeAction<'_>,
 ) -> Result<[u8; 64], WorkerError> {
     let signing = SigningKey::from_bytes(secret);
-    Ok(signing.sign(&challenge_message(nonce, job_id)).to_bytes())
+    Ok(signing
+        .sign(&challenge_message(challenge, action))
+        .to_bytes())
 }
 
 /// Verifies a challenge signature against the enrolled device key.
 #[must_use]
 pub fn verify_challenge(
     device: &DeviceRecord,
-    nonce: &[u8; 32],
-    job_id: &JobId,
+    challenge: &Challenge,
+    action: ChallengeAction<'_>,
     signature: &[u8; 64],
 ) -> bool {
-    if !device.is_enrolled() {
+    if !device.is_enrolled() || device.id != challenge.device_id {
         return false;
     }
     let Ok(verifying) = VerifyingKey::from_bytes(&device.public_key) else {
@@ -190,7 +216,7 @@ pub fn verify_challenge(
     };
     verifying
         .verify_strict(
-            &challenge_message(nonce, job_id),
+            &challenge_message(challenge, action),
             &Signature::from_bytes(signature),
         )
         .is_ok()

@@ -5,8 +5,8 @@
 use crate::{Clock, SystemClock};
 use worker::mint::{mint_challenge_id, mint_device_id, mint_job_id};
 use worker::model::{
-    verify_challenge, CapabilityScope, Challenge, ChallengeId, DeviceId, DeviceRecord, JobId,
-    WorkerError, WorkerJob,
+    verify_challenge, CapabilityScope, Challenge, ChallengeAction, ChallengeId, DeviceId,
+    DeviceRecord, JobId, WorkerError, WorkerJob, CHALLENGE_TTL_MS,
 };
 use worker::port::{JobTermination, JobTransition, WorkerStorePort};
 
@@ -110,7 +110,6 @@ impl<S: WorkerStorePort> WorkerService<S> {
         &mut self,
         device_id: &DeviceId,
         job_id: &JobId,
-        nonce: [u8; 32],
         now: u64,
     ) -> Result<Challenge, WorkerError> {
         let device = self.get_device(device_id)?;
@@ -118,6 +117,10 @@ impl<S: WorkerStorePort> WorkerService<S> {
             return Err(WorkerError::Revoked(device_id.to_string()));
         }
         self.get_job(job_id)?;
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).map_err(|error| WorkerError::BackendFailure {
+            detail: format!("worker challenge entropy unavailable: {error}"),
+        })?;
         let challenge = Challenge::issue(
             mint_challenge_id(now, identity_entropy()?),
             device_id.clone(),
@@ -138,6 +141,8 @@ impl<S: WorkerStorePort> WorkerService<S> {
         device_id: &DeviceId,
         challenge_id: &ChallengeId,
         signature: &[u8; 64],
+        action: ChallengeAction<'_>,
+        now: u64,
     ) -> Result<(), WorkerError> {
         let challenge = self
             .store
@@ -151,11 +156,17 @@ impl<S: WorkerStorePort> WorkerService<S> {
         if challenge.used {
             return Err(WorkerError::ChallengeUsed(challenge_id.to_string()));
         }
+        if now
+            .checked_sub(challenge.created_at)
+            .is_none_or(|age| age >= CHALLENGE_TTL_MS)
+        {
+            return Err(WorkerError::ChallengeExpired(challenge_id.to_string()));
+        }
         let device = self.get_device(device_id)?;
         if !device.is_enrolled() {
             return Err(WorkerError::Revoked(device_id.to_string()));
         }
-        if !verify_challenge(&device, &challenge.nonce, job_id, signature) {
+        if !verify_challenge(&device, &challenge, action, signature) {
             return Err(WorkerError::BadSignature(device_id.to_string()));
         }
         self.store.consume_challenge(challenge_id)
@@ -168,9 +179,16 @@ impl<S: WorkerStorePort> WorkerService<S> {
         device_id: &DeviceId,
         challenge_id: &ChallengeId,
         signature: &[u8; 64],
-        _now: u64,
+        now: u64,
     ) -> Result<WorkerJob, WorkerError> {
-        self.verify_and_consume(job_id, device_id, challenge_id, signature)?;
+        self.verify_and_consume(
+            job_id,
+            device_id,
+            challenge_id,
+            signature,
+            ChallengeAction::Claim,
+            now,
+        )?;
         self.store
             .transition_job(job_id, device_id, JobTransition::Claim)
     }
@@ -185,7 +203,14 @@ impl<S: WorkerStorePort> WorkerService<S> {
         evidence: &str,
         now: u64,
     ) -> Result<WorkerJob, WorkerError> {
-        self.verify_and_consume(job_id, device_id, challenge_id, signature)?;
+        self.verify_and_consume(
+            job_id,
+            device_id,
+            challenge_id,
+            signature,
+            ChallengeAction::Complete { evidence },
+            now,
+        )?;
         self.store
             .transition_job(job_id, device_id, JobTransition::Complete { evidence, now })
     }

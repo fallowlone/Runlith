@@ -1825,26 +1825,27 @@ pub fn worker_keygen() -> Result<(String, String), String> {
 }
 
 /// Signs a challenge locally (worker-side): secret stays in the CLI.
-pub fn worker_sign(secret_hex: &str, nonce_hex: &str, job_id: &str) -> Result<String, String> {
-    fn dec<const N: usize>(raw: &str) -> Result<[u8; N], String> {
-        if raw.len() != N * 2 {
-            return Err("bad hex length".to_owned());
-        }
-        if !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("bad hex".to_owned());
-        }
-        let bytes: Vec<u8> = (0..N)
-            .map(|i| {
-                u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).map_err(|_| "bad hex".to_owned())
-            })
-            .collect::<Result<Vec<u8>, String>>()?;
-        bytes.try_into().map_err(|_| "bad hex length".to_owned())
-    }
-    let secret = zeroize::Zeroizing::new(dec::<32>(secret_hex)?);
-    let nonce = dec::<32>(nonce_hex)?;
-    let job = worker::model::JobId::new(job_id.to_owned()).map_err(|e| e.to_string())?;
-    let sig = worker::model::sign_challenge(&secret, &nonce, &job).map_err(|e| e.to_string())?;
-    Ok(sig.iter().map(|x| format!("{x:02x}")).collect())
+pub fn worker_sign(secret_hex: &str, args: &[String]) -> Result<String, String> {
+    use worker::model::{Challenge, ChallengeAction, ChallengeId, DeviceId, JobId};
+
+    let usage = || WORKER_USAGE.to_owned();
+    let flag = |name| flag_value(args, name).ok_or_else(usage);
+    let action = match (flag("--action")?, flag_value(args, "--evidence")) {
+        ("claim", None) => ChallengeAction::Claim,
+        ("complete", Some(evidence)) => ChallengeAction::Complete { evidence },
+        _ => return Err(usage()),
+    };
+    let challenge = Challenge::issue(
+        ChallengeId::new(flag("--challenge")?).map_err(|error| error.to_string())?,
+        DeviceId::new(flag("--device")?).map_err(|error| error.to_string())?,
+        JobId::new(flag("--job")?).map_err(|error| error.to_string())?,
+        hex_decode::<32>(flag("--nonce")?, "nonce")?,
+        0,
+    );
+    let secret = zeroize::Zeroizing::new(hex_decode::<32>(secret_hex, "secret key")?);
+    let sig = worker::model::sign_challenge(&secret, &challenge, action)
+        .map_err(|error| error.to_string())?;
+    Ok(hex_encode(&sig))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -2840,7 +2841,7 @@ pub fn format_routine_response(response: &RoutineCoreResponse) -> Result<String,
     }
 }
 
-pub const WORKER_USAGE: &str = "usage: agentctl worker <enroll|revoke|device|devices|offer|jobs|challenge|claim|complete|terminate|keygen|sign> ...\n  enroll --name <n> --public-key <hex64> --by <operator> | revoke <dev_id> | device <dev_id> | devices\n  offer --objective <text> --scope EXECUTION --by <operator> | jobs\n  challenge --device <dev_id> --job <job_id> --nonce <hex64> | claim --job <id> --device <id> --challenge <id> --signature <hex128>\n  complete --job <id> --device <id> --challenge <id> --signature <hex128> --evidence <ref>\n  terminate --job <id> --outcome FAILED|BLOCKED (requires local confirmation)\n  keygen --secret-out <path> (local, secret never printed) | sign --secret-file <path> (or --secret-stdin) --nonce <hex64> --job <job_id> (local)";
+pub const WORKER_USAGE: &str = "usage: agentctl worker <enroll|revoke|device|devices|offer|jobs|challenge|claim|complete|terminate|keygen|sign> ...\n  enroll --name <n> --public-key <hex64> --by <operator> | revoke <dev_id> | device <dev_id> | devices\n  offer --objective <text> --scope EXECUTION --by <operator> | jobs\n  challenge --device <dev_id> --job <job_id> | claim --job <id> --device <id> --challenge <id> --signature <hex128>\n  complete --job <id> --device <id> --challenge <id> --signature <hex128> --evidence <ref>\n  terminate --job <id> --outcome FAILED|BLOCKED (requires local confirmation)\n  keygen --secret-out <path> (local, secret never printed)\n  sign --secret-file <path> (or --secret-stdin) --challenge <id> --device <id> --nonce <hex64> --job <id> --action claim|complete [--evidence <ref> for complete]";
 
 pub fn parse_worker_args(args: &[String]) -> Result<WorkerCoreRequest, String> {
     use ipc_contracts::proto::{
@@ -2888,8 +2889,8 @@ pub fn parse_worker_args(args: &[String]) -> Result<WorkerCoreRequest, String> {
         "challenge" => worker_core_request::Payload::IssueChallenge(WorkerChallengeRequest {
             device_id: flag_value(args, "--device").ok_or_else(usage)?.to_owned(),
             job_id: flag_value(args, "--job").ok_or_else(usage)?.to_owned(),
-            nonce_hex: flag_value(args, "--nonce").ok_or_else(usage)?.to_owned(),
-            now_millis: now_millis(),
+            nonce_hex: flag_value(args, "--nonce").unwrap_or_default().to_owned(),
+            now_millis: 0,
         }),
         "claim" => worker_core_request::Payload::Claim(WorkerClaimRequest {
             job_id: flag_value(args, "--job").ok_or_else(usage)?.to_owned(),

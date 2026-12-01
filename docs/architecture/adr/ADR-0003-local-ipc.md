@@ -64,7 +64,8 @@ G1 implementation direction. Full operational semantics live in
   `tauri-host` and `agentctl` (descriptive only, never authentication);
   capabilities may be empty with no closed registry.
 - Endpoints: per-user private directories (Linux XDG with `0700` fallback,
-  macOS `$TMPDIR`, `agentd.sock` at `0600`); Windows SID-suffixed pipe name
+  macOS Darwin per-user temporary directory, `agentd.sock` at `0600`);
+  Windows SID-suffixed pipe name
   with explicit user+SYSTEM DACL, byte mode, remote rejection;
   first-instance singleton on both platforms; verified stale-socket cleanup;
   connect-first start races.

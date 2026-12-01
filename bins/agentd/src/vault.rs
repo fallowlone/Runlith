@@ -97,6 +97,7 @@ struct RateClock {
     active: Instant,
     continuous: Option<Duration>,
     epoch_ms: u64,
+    boot_id: Option<backoff::BootId>,
 }
 
 impl RateClock {
@@ -134,7 +135,16 @@ fn continuous_now() -> Option<Duration> {
     ))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn continuous_now() -> Option<Duration> {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Some(Duration::new(
+        u64::try_from(time.tv_sec).ok()?,
+        u32::try_from(time.tv_nsec).ok()?,
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn continuous_now() -> Option<Duration> {
     None
 }
@@ -437,23 +447,48 @@ impl VaultService {
         now: Instant,
         check: impl FnOnce(&VaultBackend) -> Result<T, VaultError>,
     ) -> Result<T, WireError> {
-        self.checked_at(now, continuous_now(), check)
+        self.checked_at(now, continuous_now(), backoff::boot_id(), check)
     }
 
     fn checked_at<T>(
         &mut self,
         now: Instant,
         continuous: Option<Duration>,
+        boot_id: Option<backoff::BootId>,
         check: impl FnOnce(&VaultBackend) -> Result<T, VaultError>,
     ) -> Result<T, WireError> {
-        let clock = *self.rate_clock.get_or_insert_with(|| RateClock {
-            active: now,
-            continuous,
-            epoch_ms: unix_millis(SystemTime::now()),
-        });
+        let sample = boot_id.zip(continuous);
+        if self
+            .rate_clock
+            .is_none_or(|clock| clock.boot_id != sample.map(|(id, _)| id))
+        {
+            let (boot_id, epoch_ms) = match sample {
+                Some((id, uptime)) => (
+                    Some(id),
+                    u64::try_from(uptime.as_millis()).unwrap_or(u64::MAX),
+                ),
+                None => (None, unix_millis(SystemTime::now())),
+            };
+            self.rate_clock = Some(RateClock {
+                active: now,
+                continuous,
+                epoch_ms,
+                boot_id,
+            });
+        }
+        let clock = self.rate_clock.expect("rate clock initialized");
         let now_ms = clock.now_ms(now, continuous);
         let guard = backoff::Guard::open(&self.path)?;
         let mut previous = guard.load()?;
+        if previous.retry_at_ms != 0 && previous.boot_id != clock.boot_id {
+            if clock.boot_id.is_none() {
+                return Err(backoff::unavailable());
+            }
+            // A legacy or previous-boot deadline has no comparable timebase.
+            previous.retry_at_ms = now_ms.saturating_add(failure_delay_ms(previous.failures));
+            previous.boot_id = clock.boot_id;
+            guard.save(previous)?;
+        }
         if previous.retry_at_ms > now_ms {
             let latest_retry = now_ms.saturating_add(MAX_BACKOFF.as_millis() as u64);
             if previous.retry_at_ms > latest_retry {
@@ -479,13 +514,11 @@ impl VaultService {
                 let mut state = backoff::State {
                     failures,
                     retry_at_ms: 0,
+                    boot_id: clock.boot_id,
                 };
-                if let Some(exponent) = failures.checked_sub(FREE_FAILURES) {
-                    let delay = 1_u64.checked_shl(exponent).unwrap_or(u64::MAX);
-                    state.retry_at_ms = now_ms.saturating_add(
-                        u64::try_from(Duration::from_secs(delay).min(MAX_BACKOFF).as_millis())
-                            .unwrap_or(u64::MAX),
-                    );
+                let delay = failure_delay_ms(failures);
+                if delay != 0 {
+                    state.retry_at_ms = now_ms.saturating_add(delay);
                 }
                 guard.save(state)?;
                 Err(wire(VaultError::UnlockFailed))
@@ -523,6 +556,13 @@ impl VaultService {
         }
         Ok(self.vault.as_ref())
     }
+}
+
+fn failure_delay_ms(failures: u32) -> u64 {
+    failures.checked_sub(FREE_FAILURES).map_or(0, |exponent| {
+        let delay = 1_u64.checked_shl(exponent).unwrap_or(u64::MAX);
+        Duration::from_secs(delay).min(MAX_BACKOFF).as_millis() as u64
+    })
 }
 
 /// Why a brokered provider launch is refused before any provider work. Each
@@ -787,6 +827,7 @@ mod tests {
             .save(backoff::State {
                 failures: 1,
                 retry_at_ms: 0,
+                boot_id: None,
             })
             .unwrap();
 
@@ -896,7 +937,11 @@ mod tests {
         service.rate_clock = Some(RateClock {
             active: now,
             continuous: None,
-            epoch_ms: unix_millis(SystemTime::now()),
+            epoch_ms: continuous_now().map_or_else(
+                || unix_millis(SystemTime::now()),
+                |uptime| uptime.as_millis() as u64,
+            ),
+            boot_id: backoff::boot_id(),
         });
         (dir, service)
     }
@@ -1107,6 +1152,7 @@ mod tests {
             .save(backoff::State {
                 failures: 40,
                 retry_at_ms: 0,
+                boot_id: None,
             })
             .unwrap();
         drop(guard);
@@ -1118,33 +1164,36 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_rollback_caps_the_stored_deadline_without_extending_it_on_retry() {
+    fn a_legacy_deadline_is_capped_once_when_it_moves_to_the_boot_clock() {
         let start = Instant::now();
         let (_dir, mut service) = locked_service(start);
         let epoch = 1_000_000;
-        service.rate_clock = Some(RateClock {
-            active: start,
-            continuous: None,
-            epoch_ms: epoch,
-        });
+        let boot_id = Some(*b"11111111-1111-1111-1111-111111111111");
+        let uptime = Duration::from_secs(30);
         let guard = backoff::Guard::open(&service.path).unwrap();
         guard
             .save(backoff::State {
                 failures: 40,
                 retry_at_ms: epoch + 3_600_000,
+                boot_id: None,
             })
             .unwrap();
         drop(guard);
 
-        let limited = error_of(send(&mut service, unlock(PASSWORD, 0), start));
+        let limited = service
+            .checked_at::<()>(start, Some(uptime), boot_id, |_| unreachable!())
+            .unwrap_err();
         assert_eq!(limited.retry_after_ms, Some(MAX_BACKOFF.as_millis() as u64));
         let pending = start + MAX_BACKOFF - Duration::from_secs(1);
-        let limited = error_of(send(&mut service, unlock(PASSWORD, 0), pending));
+        let limited = service
+            .checked_at::<()>(pending, Some(uptime), boot_id, |_| unreachable!())
+            .unwrap_err();
         assert_eq!(limited.retry_after_ms, Some(1_000));
-        assert_eq!(
-            state_of(send(&mut service, unlock(PASSWORD, 0), start + MAX_BACKOFF)).state(),
-            VaultState::VaultUnlocked
-        );
+        service
+            .checked_at(start + MAX_BACKOFF, Some(uptime), boot_id, |vault| {
+                vault.unlock(&Password::new(PASSWORD.to_owned()).unwrap())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -1157,28 +1206,85 @@ mod tests {
             active,
             continuous: Some(continuous),
             epoch_ms,
+            boot_id: None,
         });
         let guard = backoff::Guard::open(&service.path).unwrap();
         guard
             .save(backoff::State {
                 failures: FREE_FAILURES,
                 retry_at_ms: epoch_ms + 2_000,
+                boot_id: None,
             })
             .unwrap();
         drop(guard);
         let refuse = service
-            .checked_at::<()>(active, Some(continuous + Duration::from_secs(1)), |_| {
-                panic!("authentication ran while backoff was in effect")
-            })
+            .checked_at::<()>(
+                active,
+                Some(continuous + Duration::from_secs(1)),
+                None,
+                |_| panic!("authentication ran while backoff was in effect"),
+            )
             .unwrap_err();
         assert_eq!(refuse.retry_after_ms, Some(1_000));
         let password = Password::new(PASSWORD.to_owned()).unwrap();
         service
-            .checked_at(active, Some(continuous + Duration::from_secs(2)), |vault| {
-                vault.unlock(&password)
-            })
+            .checked_at(
+                active,
+                Some(continuous + Duration::from_secs(2)),
+                None,
+                |vault| vault.unlock(&password),
+            )
             .unwrap();
         assert!(service.backend().unwrap().unwrap().is_unlocked());
+    }
+
+    #[test]
+    fn restart_uses_boot_uptime_for_expiry_and_reboot_rearms_once() {
+        let start = Instant::now();
+        let (dir, service) = locked_service(start);
+        let first = Some(*b"11111111-1111-1111-1111-111111111111");
+        let second = Some(*b"22222222-2222-2222-2222-222222222222");
+        let path = dir.path().join(VAULT_FILE_NAME);
+        let guard = backoff::Guard::open(&path).unwrap();
+        guard
+            .save(backoff::State {
+                failures: FREE_FAILURES + 2,
+                retry_at_ms: 14_000,
+                boot_id: first,
+            })
+            .unwrap();
+        drop(guard);
+        drop(service);
+
+        let mut restarted = VaultService::new(path.clone());
+        let remaining = restarted
+            .checked_at::<()>(
+                start,
+                Some(Duration::from_secs(12)),
+                first,
+                |_| unreachable!(),
+            )
+            .unwrap_err();
+        assert_eq!(remaining.retry_after_ms, Some(2_000));
+        drop(restarted);
+
+        let mut rebooted = VaultService::new(path.clone());
+        let remaining = rebooted
+            .checked_at::<()>(
+                start,
+                Some(Duration::from_secs(1)),
+                second,
+                |_| unreachable!(),
+            )
+            .unwrap_err();
+        assert_eq!(remaining.retry_after_ms, Some(4_000));
+        drop(rebooted);
+        let mut restarted_after_reboot = VaultService::new(path);
+        restarted_after_reboot
+            .checked_at(start, Some(Duration::from_secs(5)), second, |vault| {
+                vault.unlock(&Password::new(PASSWORD.to_owned()).unwrap())
+            })
+            .unwrap();
     }
 
     #[test]

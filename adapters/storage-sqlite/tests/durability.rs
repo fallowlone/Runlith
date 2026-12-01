@@ -675,7 +675,7 @@ fn fresh_database_migrates_to_current() {
     let db = TestDb::new("fresh");
     let store = db.open();
     assert_eq!(store.schema_version().unwrap(), SUPPORTED_SCHEMA_VERSION);
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 42);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 43);
 }
 
 #[test]
@@ -702,11 +702,17 @@ fn schema_21_upgrades_through_candidate_assessments_to_current_34_and_reopens() 
     secure_raw_fixture(&db.path);
     {
         let upgraded = db.open();
-        assert_eq!(upgraded.schema_version().unwrap(), 42);
-        assert_eq!(SUPPORTED_SCHEMA_VERSION, 42);
+        assert_eq!(
+            upgraded.schema_version().unwrap(),
+            storage_sqlite::SUPPORTED_SCHEMA_VERSION
+        );
+        assert_eq!(SUPPORTED_SCHEMA_VERSION, 43);
     }
     let reopened = db.open();
-    assert_eq!(reopened.schema_version().unwrap(), 42);
+    assert_eq!(
+        reopened.schema_version().unwrap(),
+        storage_sqlite::SUPPORTED_SCHEMA_VERSION
+    );
     let assessment_columns: i64 = rusqlite::Connection::open(&db.path)
         .unwrap()
         .query_row(
@@ -752,11 +758,17 @@ fn schema_22_upgrades_through_claim_verification_to_current_34_and_reopens() {
     secure_raw_fixture(&db.path);
     {
         let upgraded = db.open();
-        assert_eq!(upgraded.schema_version().unwrap(), 42);
-        assert_eq!(SUPPORTED_SCHEMA_VERSION, 42);
+        assert_eq!(
+            upgraded.schema_version().unwrap(),
+            storage_sqlite::SUPPORTED_SCHEMA_VERSION
+        );
+        assert_eq!(SUPPORTED_SCHEMA_VERSION, 43);
     }
     let reopened = db.open();
-    assert_eq!(reopened.schema_version().unwrap(), 42);
+    assert_eq!(
+        reopened.schema_version().unwrap(),
+        storage_sqlite::SUPPORTED_SCHEMA_VERSION
+    );
     for (table, columns) in [
         ("agent_claims", 11),
         ("claim_verifications", 13),
@@ -911,7 +923,9 @@ fn save_task_persists_domain_operation_outcome() {
     let mut task = draft_task("P-1", "T-1");
     store.create_task(&task).unwrap();
     task.mark_ready().unwrap();
+    store.save_task(&task).unwrap();
     task.claim().unwrap();
+    store.save_task(&task).unwrap();
     task.start().unwrap();
     store.save_task(&task).unwrap();
     let reloaded = store.get_task(task.id()).unwrap().expect("stored task");
@@ -1165,7 +1179,8 @@ fn unknown_persisted_state_is_corruption() {
         let connection = rusqlite::Connection::open(&db.path).unwrap();
         connection
             .execute_batch(
-                "PRAGMA ignore_check_constraints = ON;
+                "DROP TRIGGER task_transition_guard;
+             PRAGMA ignore_check_constraints = ON;
              UPDATE tasks SET state = 'BOGUS' WHERE id = 'T-1';
              PRAGMA ignore_check_constraints = OFF;",
             )
@@ -1176,6 +1191,42 @@ fn unknown_persisted_state_is_corruption() {
     match store.get_task(&TaskId::new("T-1").unwrap()) {
         Err(StorageError::Corrupt(_)) => {}
         other => panic!("expected Corrupt, got {other:?}"),
+    }
+}
+
+#[test]
+fn sqlite_enforces_the_canonical_lifecycle_transition_table() {
+    let db = TestDb::new("transition-guard");
+    let mut store = db.open();
+    stored_project(&mut store, "P-1");
+    for (index, from) in TaskState::all().into_iter().enumerate() {
+        store
+            .create_task(&task_in_state("P-1", &format!("T-{index}"), from))
+            .unwrap();
+    }
+    drop(store);
+    let mut connection = rusqlite::Connection::open(&db.path).unwrap();
+    connection
+        .execute_batch("DROP TRIGGER task_transition_guard; PRAGMA user_version = 42;")
+        .unwrap();
+    let current = db.open();
+    assert_eq!(current.schema_version().unwrap(), 43);
+    for (index, from) in TaskState::all().into_iter().enumerate() {
+        let id = TaskId::new(format!("T-{index}")).unwrap();
+        assert_eq!(current.get_task(&id).unwrap().unwrap().state(), from);
+        for to in TaskState::all() {
+            let tx = connection.transaction().unwrap();
+            let update = tx.execute(
+                "UPDATE tasks SET state = ?1 WHERE id = ?2",
+                [to.as_str(), id.as_str()],
+            );
+            assert_eq!(
+                update.is_ok(),
+                from == to || task_domain::can_transition(from, to),
+                "{from} -> {to}: {update:?}"
+            );
+            tx.rollback().unwrap();
+        }
     }
 }
 

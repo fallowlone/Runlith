@@ -93,6 +93,8 @@ pub const CAPTURE_GRACE: Duration = Duration::from_secs(5);
 const PROVIDER_LAUNCH_REQUESTER: &str = "agent-runtime";
 static NEXT_CANDIDATE_OPERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_CANDIDATE_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static ACTIVE_CANDIDATE_SNAPSHOTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub(crate) const PROVIDER_AUTH_CONFINEMENT_UNSUPPORTED: &str =
     "provider_authentication_unsupported_in_mandatory_confinement";
 
@@ -1760,6 +1762,8 @@ impl CandidateInputEvaluator {
         let pid = std::process::id();
         let seq = NEXT_CANDIDATE_SNAPSHOT.fetch_add(1, Ordering::Relaxed);
         let snapshot_name = format!("candidate-snapshot-{nanos}-{pid}-{seq}");
+        #[cfg(target_os = "macos")]
+        let _active_snapshot = ActiveCandidateSnapshot::register(&snapshot_name);
         let snapshot_input = encode_snapshot_files(&candidate.files)?;
         let snapshot_writer = match &self.evaluator_executable_override {
             Some(path) => path.clone(),
@@ -5117,6 +5121,30 @@ fn mint_id(prefix: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
+struct ActiveCandidateSnapshot<'a>(&'a str);
+
+#[cfg(target_os = "macos")]
+impl<'a> ActiveCandidateSnapshot<'a> {
+    fn register(name: &'a str) -> Self {
+        ACTIVE_CANDIDATE_SNAPSHOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name.to_owned());
+        Self(name)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ActiveCandidateSnapshot<'_> {
+    fn drop(&mut self) {
+        ACTIVE_CANDIDATE_SNAPSHOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|name| name != self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn reap_candidate_snapshots(db_path: &Path) {
     let Some(parent) = db_path
         .parent()
@@ -5201,10 +5229,17 @@ fn reap_abandoned_snapshots(
         ) else {
             continue;
         };
-        if pid <= 0
-            || now_nanos.saturating_sub(created) < ORPHAN_GRACE.as_nanos()
-            || !owner_is_gone(pid)
-        {
+        if pid <= 0 || now_nanos.saturating_sub(created) < ORPHAN_GRACE.as_nanos() {
+            continue;
+        }
+        let abandoned = if u32::try_from(pid) == Ok(std::process::id()) {
+            ACTIVE_CANDIDATE_SNAPSHOTS
+                .lock()
+                .is_ok_and(|active| active.iter().all(|entry| entry != name))
+        } else {
+            owner_is_gone(pid)
+        };
+        if !abandoned {
             continue;
         }
         if let Err(error) = effect_capture_local::remove_candidate_snapshot(parent, name) {
@@ -5226,21 +5261,26 @@ fn abandoned_snapshot_reaper_preserves_live_recent_and_unknown_entries() {
     }];
     let now = Duration::from_secs(300).as_nanos();
     let recent = Duration::from_secs(280).as_nanos();
+    let (gone_pid, live_pid) = if matches!(std::process::id(), 12 | 13) {
+        (14, 15)
+    } else {
+        (12, 13)
+    };
     let old = effect_capture_local::materialize_candidate_snapshot(
         parent.path(),
-        "candidate-snapshot-1-12-0",
+        &format!("candidate-snapshot-1-{gone_pid}-0"),
         &files,
     )
     .unwrap();
     let live = effect_capture_local::materialize_candidate_snapshot(
         parent.path(),
-        "candidate-snapshot-1-13-0",
+        &format!("candidate-snapshot-1-{live_pid}-0"),
         &files,
     )
     .unwrap();
     let stranded_recently = effect_capture_local::materialize_candidate_snapshot(
         parent.path(),
-        &format!("candidate-snapshot-{recent}-12-1"),
+        &format!("candidate-snapshot-{recent}-{gone_pid}-1"),
         &files,
     )
     .unwrap();
@@ -5250,8 +5290,16 @@ fn abandoned_snapshot_reaper_preserves_live_recent_and_unknown_entries() {
         &files,
     )
     .unwrap();
-    reap_abandoned_snapshots(parent.path(), now, |pid| pid == 12).unwrap();
+    let name = format!("candidate-snapshot-1-{}-0", std::process::id());
+    let active = ActiveCandidateSnapshot::register(&name);
+    let same_process =
+        effect_capture_local::materialize_candidate_snapshot(parent.path(), &name, &files).unwrap();
+    reap_abandoned_snapshots(parent.path(), now, |pid| pid == gone_pid).unwrap();
     assert!(!old.exists());
+    assert!(same_process.exists());
+    drop(active);
+    reap_abandoned_snapshots(parent.path(), now, |pid| pid == gone_pid).unwrap();
+    assert!(!same_process.exists());
     for preserved in [live, stranded_recently, unknown] {
         assert_eq!(
             std::fs::read(preserved.join("input.txt")).unwrap(),

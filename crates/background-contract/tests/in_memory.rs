@@ -72,6 +72,41 @@ impl RoutineStorePort for InMemory {
         inner.runs.insert(run.id.clone(), run.clone());
         Ok(())
     }
+    fn record_blocked_attempt(
+        &mut self,
+        def: &RoutineDefinition,
+        expected_due: u64,
+        run: &RoutineRun,
+    ) -> Result<(), BackgroundError> {
+        def.revalidate()?;
+        run.revalidate()?;
+        if run.routine_id != def.id
+            || run.status != background::model::RunStatus::Blocked
+            || def.state != background::model::RoutineState::Authorized
+        {
+            return Err(BackgroundError::InvalidInput(
+                "invalid blocked attempt".to_owned(),
+            ));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let current = inner
+            .defs
+            .get(&def.id)
+            .ok_or_else(|| BackgroundError::NotFound(def.id.to_string()))?;
+        if current.state != def.state
+            || current.next_run_at != expected_due
+            || current.runs_completed != def.runs_completed
+            || current.budget_max_runs != def.budget_max_runs
+            || inner.runs.contains_key(&run.id)
+        {
+            return Err(BackgroundError::Conflict(run.id.to_string()));
+        }
+        let mut updated = current.clone();
+        updated.next_run_at = def.next_run_at;
+        inner.defs.insert(def.id.clone(), updated);
+        inner.runs.insert(run.id.clone(), run.clone());
+        Ok(())
+    }
     fn finish_run(
         &mut self,
         def: &RoutineDefinition,

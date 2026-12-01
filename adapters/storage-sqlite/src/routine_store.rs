@@ -151,6 +151,24 @@ fn query_defs(
     Ok(out)
 }
 
+fn insert_run(conn: &Connection, run: &RoutineRun) -> Result<(), BackgroundError> {
+    conn.execute(
+        &format!("INSERT INTO routine_runs ({RUN_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6)"),
+        params![
+            run.id.as_str(),
+            run.routine_id.as_str(),
+            run.status.as_str(),
+            u64_to_i64(run.started_at, "started_at")?,
+            run.finished_at
+                .map(|v| u64_to_i64(v, "finished_at"))
+                .transpose()?,
+            run.evidence_ref,
+        ],
+    )
+    .map_err(backend)?;
+    Ok(())
+}
+
 fn query_runs(
     conn: &Connection,
     sql: &str,
@@ -245,22 +263,48 @@ impl RoutineStorePort for SqliteStore {
         if load_def(self.connection(), &run.routine_id)?.is_none() {
             return Err(BackgroundError::NotFound(run.routine_id.to_string()));
         }
-        self.connection()
+        insert_run(self.connection(), run)
+    }
+
+    fn record_blocked_attempt(
+        &mut self,
+        def: &RoutineDefinition,
+        expected_due: u64,
+        run: &RoutineRun,
+    ) -> Result<(), BackgroundError> {
+        def.revalidate()?;
+        run.revalidate()?;
+        if run.routine_id != def.id
+            || run.status != RunStatus::Blocked
+            || def.state != RoutineState::Authorized
+        {
+            return Err(BackgroundError::InvalidInput(
+                "invalid blocked attempt".to_owned(),
+            ));
+        }
+        let tx = self
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let updated = tx
             .execute(
-                &format!("INSERT INTO routine_runs ({RUN_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6)"),
+                "UPDATE routines SET next_run_at=?3
+                 WHERE routine_id=?1 AND next_run_at=?2 AND state='AUTHORIZED'
+                 AND runs_completed=?4 AND budget_max_runs=?5",
                 params![
-                    run.id.as_str(),
-                    run.routine_id.as_str(),
-                    run.status.as_str(),
-                    u64_to_i64(run.started_at, "started_at")?,
-                    run.finished_at
-                        .map(|v| u64_to_i64(v, "finished_at"))
-                        .transpose()?,
-                    run.evidence_ref,
+                    def.id.as_str(),
+                    u64_to_i64(expected_due, "expected_due")?,
+                    u64_to_i64(def.next_run_at, "next_run_at")?,
+                    i64::from(def.runs_completed),
+                    i64::from(def.budget_max_runs),
                 ],
             )
             .map_err(backend)?;
-        Ok(())
+        if updated == 0 {
+            return Err(BackgroundError::Conflict(run.id.to_string()));
+        }
+        insert_run(&tx, run)?;
+        tx.commit().map_err(backend)
     }
 
     fn finish_run(

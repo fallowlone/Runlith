@@ -300,6 +300,19 @@ impl SqliteStore {
         load_task(&self.connection, id)
     }
 
+    pub fn list_reconciliation_task_ids(&self) -> StorageResult<Vec<TaskId>> {
+        let mut query = self.connection.prepare(
+            "SELECT id FROM tasks
+             WHERE state IN ('SUBMITTED', 'AWAITING_REVIEW', 'VERIFYING', 'RETRY_READY', 'RUNNING')
+             ORDER BY project_id, id",
+        )?;
+        let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|row| {
+            TaskId::new(row?).map_err(|error| StorageError::DomainReconstruction(error.to_string()))
+        })
+        .collect()
+    }
+
     /// Lists every stored task of one project, fully hydrated, in id order.
     pub fn list_tasks_for_project(&self, project_id: &ProjectId) -> StorageResult<Vec<Task>> {
         list_project_tasks(&self.connection, project_id)
@@ -384,6 +397,7 @@ impl SqliteStore {
     /// Persists a validated task, inserting or replacing its stored image
     /// (row, metadata, edges) atomically. The task object stays the source
     /// of truth; cross-project or unknown-reference content fails first.
+    /// An existing task's state can move by one canonical transition.
     pub fn save_task(&mut self, task: &Task) -> StorageResult<()> {
         self.require_project(task.project_id())?;
         self.require_dependency_targets(task)?;

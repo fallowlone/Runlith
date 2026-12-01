@@ -40,6 +40,7 @@ pub enum MemoryError {
     AlreadySuperseded(String),
     Conflict(String),
     NotFound(String),
+    CorruptRecord { detail: String },
     BackendFailure { detail: String },
 }
 
@@ -55,6 +56,7 @@ impl fmt::Display for MemoryError {
             Self::AlreadySuperseded(d) => write!(f, "already superseded: {d}"),
             Self::Conflict(d) => write!(f, "conflict: {d}"),
             Self::NotFound(d) => write!(f, "not found: {d}"),
+            Self::CorruptRecord { detail } => write!(f, "malformed stored memory data: {detail}"),
             Self::BackendFailure { detail } => write!(f, "backend failure: {detail}"),
         }
     }

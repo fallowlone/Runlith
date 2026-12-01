@@ -1,7 +1,7 @@
 //! Deterministic checked-in migrations with an explicit schema version.
 //!
 //! Versioning uses SQLite `PRAGMA user_version`: 0 means a fresh database,
-//! 42 is the supported version (`0001_task_core.sql`, then
+//! 43 is the supported version (`0001_task_core.sql`, then
 //! `0002_event_journal.sql`, then `0003_event_scope.sql`, then
 //! `0004_runtime_core.sql`, then `0005_workspace_leases.sql`, then
 //! `0006_attempt_reservations.sql`, then
@@ -24,7 +24,7 @@
 //! `0037_organizations.sql`, then `0038_task_acceptance_statements.sql`, then
 //! `0039_task_requires_workspace_change.sql`, then
 //! `0040_requirement_statement.sql`, `0041_candidate_deletion_capacity.sql`
-//! and `0042_review_supersession_scope.sql`). Newer
+//! `0042_review_supersession_scope.sql` and `0043_task_transition_guard.sql`). Newer
 //! versions fail closed; re-opening the current version is a no-op (never
 //! destructively re-applied). Executing migrations inside one SQLite
 //! transaction is storage consistency only — not TASK-0024 event atomicity.
@@ -34,7 +34,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::{StorageError, StorageResult};
 
 /// Schema version this adapter understands.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 42;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 43;
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_task_core.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_event_journal.sql");
@@ -79,6 +79,7 @@ const MIGRATION_0039: &str = include_str!("../migrations/0039_task_requires_work
 const MIGRATION_0040: &str = include_str!("../migrations/0040_requirement_statement.sql");
 const MIGRATION_0041: &str = include_str!("../migrations/0041_candidate_deletion_capacity.sql");
 const MIGRATION_0042: &str = include_str!("../migrations/0042_review_supersession_scope.sql");
+const MIGRATION_0043: &str = include_str!("../migrations/0043_task_transition_guard.sql");
 pub(crate) const MIGRATION_0032_GUARD: &str =
     include_str!("../migrations/0032_journal_hash_chain_guard.sql");
 
@@ -390,6 +391,11 @@ pub(crate) fn migrate(connection: &mut Connection) -> StorageResult<u32> {
             StorageError::Migration(format!(
                 "0042_review_supersession_scope.sql failed: {error}"
             ))
+        })?;
+    }
+    if current < 43 {
+        transaction.execute_batch(MIGRATION_0043).map_err(|error| {
+            StorageError::Migration(format!("0043_task_transition_guard.sql failed: {error}"))
         })?;
     }
     guard::verify_integrity(&transaction, fk_baseline)?;

@@ -23,7 +23,7 @@ fn backend(error: rusqlite::Error) -> MemoryError {
 }
 
 fn stored<T>(parsed: Result<T, MemoryError>, what: &str) -> Result<T, MemoryError> {
-    parsed.map_err(|err| MemoryError::BackendFailure {
+    parsed.map_err(|err| MemoryError::CorruptRecord {
         detail: format!("stored {what} is malformed: {err}"),
     })
 }
@@ -33,9 +33,20 @@ fn u64_to_i64(value: u64, field: &str) -> Result<i64, MemoryError> {
 }
 
 fn i64_to_u64(value: i64, field: &str) -> Result<u64, MemoryError> {
-    u64::try_from(value).map_err(|_| MemoryError::BackendFailure {
+    u64::try_from(value).map_err(|_| MemoryError::CorruptRecord {
         detail: format!("stored {field} is negative"),
     })
+}
+
+fn decode_error(error: rusqlite::Error) -> MemoryError {
+    match error {
+        rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..) => {
+            MemoryError::CorruptRecord {
+                detail: error.to_string(),
+            }
+        }
+        other => backend(other),
+    }
 }
 
 const RECORD_COLUMNS: &str = "memory_id, kind, content, content_hash, confidence, \
@@ -128,7 +139,7 @@ fn decode_record(connection: &Connection, id: &str) -> Result<Option<MemoryRecor
             },
         )
         .optional()
-        .map_err(backend)?;
+        .map_err(decode_error)?;
     let Some((
         id_raw,
         kind_raw,
@@ -164,7 +175,7 @@ fn decode_record(connection: &Connection, id: &str) -> Result<Option<MemoryRecor
         .map_err(backend)?;
     let mut source_refs = Vec::new();
     for row in source_rows {
-        let (kind, reference, revision) = row.map_err(backend)?;
+        let (kind, reference, revision) = row.map_err(decode_error)?;
         let kind = stored(SourceRefKind::parse(&kind), "source ref kind")?;
         source_refs.push(stored(
             SourceRef::new(kind, reference, revision),
@@ -189,7 +200,7 @@ fn decode_record(connection: &Connection, id: &str) -> Result<Option<MemoryRecor
         .map_err(backend)?;
     let mut anchors = Vec::new();
     for row in anchor_rows {
-        let (kind, reference, fingerprint) = row.map_err(backend)?;
+        let (kind, reference, fingerprint) = row.map_err(decode_error)?;
         let kind = stored(AnchorKind::parse(&kind), "anchor kind")?;
         anchors.push(stored(
             AnchorFingerprint::new(kind, reference, fingerprint),
@@ -227,7 +238,7 @@ fn decode_record(connection: &Connection, id: &str) -> Result<Option<MemoryRecor
             .transpose()?,
         supersedes,
     };
-    record.revalidate_persisted()?;
+    stored(record.revalidate_persisted(), "memory record")?;
     Ok(Some(record))
 }
 
@@ -528,7 +539,7 @@ impl MemoryStorePort for SqliteStore {
     }
 
     fn list_eligible(&self, now: u64) -> Result<Vec<MemoryRecord>, MemoryError> {
-        self.query_eligible(now, None, -1)
+        self.query_eligible(now, None, usize::MAX)
     }
 
     fn eligible_page(
@@ -537,7 +548,7 @@ impl MemoryStorePort for SqliteStore {
         after: Option<&MemoryId>,
         limit: u32,
     ) -> Result<Vec<MemoryRecord>, MemoryError> {
-        self.query_eligible(now, after, i64::from(limit))
+        self.query_eligible(now, after, limit as usize)
     }
 }
 
@@ -546,10 +557,12 @@ impl SqliteStore {
         &self,
         now: u64,
         after: Option<&MemoryId>,
-        limit: i64,
+        limit: usize,
     ) -> Result<Vec<MemoryRecord>, MemoryError> {
         let tx = self.connection().unchecked_transaction().map_err(backend)?;
-        let ids = {
+        let mut records = Vec::new();
+        {
+            let mut after = after.map_or("", MemoryId::as_str).to_owned();
             let mut query = tx
                 .prepare(
                     "SELECT memory_id FROM memories
@@ -561,29 +574,46 @@ impl SqliteStore {
                  ORDER BY memory_id LIMIT ?3",
                 )
                 .map_err(backend)?;
-            let rows = query
-                .query_map(
-                    params![
-                        i64::try_from(now).unwrap_or(i64::MAX),
-                        after.map_or("", MemoryId::as_str),
-                        limit
-                    ],
-                    |row| row.get::<_, String>(0),
-                )
-                .map_err(backend)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(backend)?
-        };
-        let mut records = Vec::with_capacity(ids.len());
-        for id in ids {
-            let record = decode_record(&tx, &id)?.ok_or_else(|| MemoryError::BackendFailure {
-                detail: "eligible memory disappeared from its read snapshot".to_owned(),
-            })?;
-            if !record.is_context_eligible(now) {
-                return Err(MemoryError::BackendFailure {
-                    detail: "stored eligible memory failed domain validation".to_owned(),
-                });
+            while records.len() < limit {
+                let batch_size = (limit - records.len()).min(128);
+                let rows = query
+                    .query_map(
+                        params![
+                            i64::try_from(now).unwrap_or(i64::MAX),
+                            after,
+                            batch_size as i64
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(backend)?;
+                let ids = rows.collect::<Result<Vec<_>, _>>().map_err(backend)?;
+                let exhausted = ids.len() < batch_size;
+                for id in ids {
+                    after = id;
+                    match decode_record(&tx, &after) {
+                        Ok(Some(record)) if record.is_context_eligible(now) => records.push(record),
+                        Ok(Some(_)) | Err(MemoryError::CorruptRecord { .. }) => {
+                            if let Ok(id) = MemoryId::new(after.as_str()) {
+                                eprintln!("runlith: skipping malformed eligible memory {id}");
+                            } else {
+                                eprintln!(
+                                    "runlith: skipping eligible memory with an invalid identifier"
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            return Err(MemoryError::BackendFailure {
+                                detail: "eligible memory disappeared from its read snapshot"
+                                    .to_owned(),
+                            })
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if exhausted {
+                    break;
+                }
             }
-            records.push(record);
         }
         tx.commit().map_err(backend)?;
         Ok(records)

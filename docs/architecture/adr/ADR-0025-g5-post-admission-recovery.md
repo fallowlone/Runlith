@@ -257,8 +257,9 @@ open attempt `Failed` (journaling `attempt.concluded`) and moves the task
 `RUNNING -> BLOCKED` (journaling the accepted Reconciler `Block`
 transition with a bounded reason). The two writes are atomic: a crash in
 the middle leaves either the old state (the next startup retries) or the
-new one. The sweep is idempotent and fail-closed: a storage error aborts
-startup like every other sweep failure. No new task state, edge, event
+new one. The sweep reports per-task validation and constraint failures
+and continues recovering other tasks. Database-wide and journal integrity
+errors still abort startup. No new task state, edge, event
 type or schema change. Operator exits afterwards are the existing ones:
 `BLOCKED -> RUNNING`, then takeover (which no longer refuses on an open
 attempt), or inspection of the preserved workspace. Pre-attempt strands

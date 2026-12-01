@@ -55,6 +55,7 @@ const MIGRATIONS: &[(u32, &[&str])] = &[
     (40, &[MIGRATION_0040]),
     (41, &[MIGRATION_0041]),
     (42, &[MIGRATION_0042]),
+    (43, &[MIGRATION_0043]),
 ];
 
 // The reference table must reach `SUPPORTED_SCHEMA_VERSION` without gaps.

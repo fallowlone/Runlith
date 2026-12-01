@@ -1266,27 +1266,13 @@ async fn cmd_worker(args: Vec<String>) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let nonce = args
-                .windows(2)
-                .find(|p| p[0] == "--nonce")
-                .map(|p| p[1].as_str());
-            let job = args
-                .windows(2)
-                .find(|p| p[0] == "--job")
-                .map(|p| p[1].as_str());
-            return match (nonce, job) {
-                (Some(nonce), Some(job)) => match agentctl::worker_sign(&secret, nonce, job) {
-                    Ok(sig) => {
-                        println!("{sig}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("{e}");
-                        ExitCode::FAILURE
-                    }
-                },
-                _ => {
-                    eprintln!("{}", agentctl::WORKER_USAGE);
+            return match agentctl::worker_sign(&secret, &args) {
+                Ok(sig) => {
+                    println!("{sig}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("{error}");
                     ExitCode::FAILURE
                 }
             };

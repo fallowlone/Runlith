@@ -33,12 +33,13 @@ the wire, logs or IPC payloads. Device identity is the public key:
 
 ### 2. Authentication (W-2, W-3)
 
-Challenge-response: the coordinator issues a random 32-byte challenge;
-the worker signs `challenge || job_id`; the coordinator verifies with
-the enrolled public key before accepting any claim or result. A bad
-signature, an unknown device, or a revoked device refuses typed.
-Challenges are single-use: a claimed challenge can never be replayed
-to accept a second result (W-4).
+The coordinator generates each 32-byte nonce from OS randomness. New
+challenges expire after five minutes on the coordinator's clock. The
+worker signs a versioned message binding the nonce, challenge, device,
+job, and action. For completion it also signs the digest of the evidence
+reference. The coordinator verifies the signature against the enrolled
+key and consumes the challenge once before accepting a claim or result.
+Invalid, expired, used, or revoked challenges return typed errors.
 
 ### 3. Jobs (W-5..W-8)
 

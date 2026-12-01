@@ -17,6 +17,7 @@ fn independent_owners_are_serialized_and_state_survives_reopen() {
         .save(State {
             failures: 8,
             retry_at_ms: 9000,
+            boot_id: boot_id(),
         })
         .unwrap();
     let error = match Guard::open(&vault) {
@@ -29,6 +30,7 @@ fn independent_owners_are_serialized_and_state_survives_reopen() {
     let stored = reopened.load().unwrap();
     assert_eq!(stored.failures, 8);
     assert_eq!(stored.retry_at_ms, 9000);
+    assert_eq!(stored.boot_id, boot_id());
 }
 
 #[test]
@@ -42,6 +44,7 @@ fn invalid_missing_and_unsafe_state_never_reset_the_counter() {
             .save(State {
                 failures: 8,
                 retry_at_ms: 9000,
+                boot_id: None,
             })
             .unwrap();
         drop(guard);

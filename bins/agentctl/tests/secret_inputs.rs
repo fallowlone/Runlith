@@ -55,7 +55,21 @@ fn worker_sign_accepts_private_file_and_stdin_and_rejects_raw_arguments() {
     let key = "ab".repeat(32);
     let nonce = "cd".repeat(32);
     let job = worker::mint::mint_job_id(1000, 1).to_string();
-    let expected = agentctl::worker_sign(&key, &nonce, &job).unwrap();
+    let device = worker::mint::mint_device_id(1000, 1).to_string();
+    let challenge = worker::mint::mint_challenge_id(1000, 1).to_string();
+    let signing_args = [
+        "--nonce",
+        &nonce,
+        "--job",
+        &job,
+        "--device",
+        &device,
+        "--challenge",
+        &challenge,
+        "--action",
+        "claim",
+    ];
+    let expected = agentctl::worker_sign(&key, &signing_args.map(str::to_owned)).unwrap();
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -66,7 +80,7 @@ fn worker_sign_accepts_private_file_and_stdin_and_rejects_raw_arguments() {
     let output = Command::new(binary())
         .args(["worker", "sign", "--secret-file"])
         .arg(&path)
-        .args(["--nonce", &nonce, "--job", &job])
+        .args(signing_args)
         .output()
         .unwrap();
     assert!(
@@ -76,15 +90,8 @@ fn worker_sign_accepts_private_file_and_stdin_and_rejects_raw_arguments() {
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
     let mut child = Command::new(binary())
-        .args([
-            "worker",
-            "sign",
-            "--secret-stdin",
-            "--nonce",
-            &nonce,
-            "--job",
-            &job,
-        ])
+        .args(["worker", "sign", "--secret-stdin"])
+        .args(signing_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -95,12 +102,13 @@ fn worker_sign_accepts_private_file_and_stdin_and_rejects_raw_arguments() {
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
     let refused = Command::new(binary())
-        .args([
-            "worker", "sign", "--secret", &key, "--nonce", &nonce, "--job", &job,
-        ])
+        .args(["worker", "sign", "--secret", &key])
+        .args(signing_args)
         .output()
         .unwrap();
     assert!(!refused.status.success());
     assert!(!String::from_utf8_lossy(&refused.stderr).contains(&key));
-    assert!(agentctl::worker_sign(&key, &"\u{1f600}".repeat(16), &job).is_err());
+    let mut malformed = signing_args.map(str::to_owned);
+    malformed[1] = "\u{1f600}".repeat(16);
+    assert!(agentctl::worker_sign(&key, &malformed).is_err());
 }

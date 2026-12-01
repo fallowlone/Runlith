@@ -1,7 +1,7 @@
-use worker::mint::{mint_device_id, mint_job_id};
+use worker::mint::{mint_challenge_id, mint_device_id, mint_job_id};
 use worker::model::{
-    sign_challenge, verify_challenge, CapabilityScope, DeviceRecord, JobStatus, WorkerError,
-    WorkerJob,
+    sign_challenge, verify_challenge, CapabilityScope, Challenge, ChallengeAction, DeviceRecord,
+    JobStatus, WorkerError, WorkerJob,
 };
 
 fn keypair(seed: u8) -> ([u8; 32], [u8; 32]) {
@@ -52,13 +52,20 @@ fn signed_challenge_verifies_only_for_enrolled_key() {
         1_000,
     )
     .unwrap();
-    let nonce = [42u8; 32];
-    let signature = sign_challenge(&secret, &nonce, &job.id).unwrap();
-    assert!(verify_challenge(&device, &nonce, &job.id, &signature));
+    let challenge = Challenge::issue(
+        mint_challenge_id(1_000, 1),
+        device.id.clone(),
+        job.id.clone(),
+        [42; 32],
+        1_000,
+    );
+    let action = ChallengeAction::Claim;
+    let signature = sign_challenge(&secret, &challenge, action).unwrap();
+    assert!(verify_challenge(&device, &challenge, action, &signature));
     // Wrong key signature refuses.
     let (bad_secret, _) = keypair(9);
-    let bad = sign_challenge(&bad_secret, &nonce, &job.id).unwrap();
-    assert!(!verify_challenge(&device, &nonce, &job.id, &bad));
+    let bad = sign_challenge(&bad_secret, &challenge, action).unwrap();
+    assert!(!verify_challenge(&device, &challenge, action, &bad));
     // Signature for another job refuses.
     let job2 = WorkerJob::offer(
         mint_job_id(1_000, 2),
@@ -68,7 +75,11 @@ fn signed_challenge_verifies_only_for_enrolled_key() {
         1_000,
     )
     .unwrap();
-    assert!(!verify_challenge(&device, &nonce, &job2.id, &signature));
+    let other_job = Challenge {
+        job_id: job2.id,
+        ..challenge
+    };
+    assert!(!verify_challenge(&device, &other_job, action, &signature));
 }
 
 #[test]

@@ -2071,36 +2071,40 @@ fn worker_enroll_claim_complete_cycle_through_shipped_binaries() {
         .to_owned();
     assert!(job_id.starts_with("job_"), "id {job_id}");
 
-    // Claim: coordinator issues challenge, worker signs locally.
-    let nonce1 = "aa".repeat(32);
-    let ch = sandbox.agentctl(&[
-        "worker",
-        "challenge",
-        "--device",
-        &device_id,
-        "--job",
-        &job_id,
-        "--nonce",
-        &nonce1,
-    ]);
-    assert!(ch.status.success(), "challenge: {}", stderr(&ch));
-    let challenge_id = stdout(&ch)
-        .split_whitespace()
-        .next()
-        .expect("challenge id")
-        .to_owned();
-    let sig = sandbox.agentctl(&[
-        "worker",
-        "sign",
-        "--secret-file",
-        &secret_arg,
-        "--nonce",
-        &nonce1,
-        "--job",
-        &job_id,
-    ]);
-    assert!(sig.status.success(), "sign: {}", stderr(&sig));
-    let signature = stdout(&sig).trim().to_owned();
+    let sign = |job: &str, action: &str, evidence: Option<&str>| {
+        let output =
+            sandbox.agentctl(&["worker", "challenge", "--device", &device_id, "--job", job]);
+        assert!(output.status.success(), "challenge: {}", stderr(&output));
+        let issued = stdout(&output);
+        let id = issued.split_whitespace().next().unwrap();
+        let nonce = issued
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("nonce="))
+            .unwrap();
+        let mut args = vec![
+            "worker",
+            "sign",
+            "--secret-file",
+            &secret_arg,
+            "--challenge",
+            id,
+            "--nonce",
+            nonce,
+            "--device",
+            &device_id,
+            "--job",
+            job,
+            "--action",
+            action,
+        ];
+        if let Some(evidence) = evidence {
+            args.extend(["--evidence", evidence]);
+        }
+        let signed = sandbox.agentctl(&args);
+        assert!(signed.status.success(), "sign: {}", stderr(&signed));
+        (id.to_owned(), stdout(&signed).trim().to_owned())
+    };
+    let (challenge_id, signature) = sign(&job_id, "claim", None);
 
     // A bad signature refuses through the shipped binaries.
     let bad_sig = "00".repeat(64);
@@ -2143,33 +2147,7 @@ fn worker_enroll_claim_complete_cycle_through_shipped_binaries() {
     );
 
     // Complete with a fresh challenge; replaying it must refuse.
-    let nonce2 = "bb".repeat(32);
-    let ch2 = sandbox.agentctl(&[
-        "worker",
-        "challenge",
-        "--device",
-        &device_id,
-        "--job",
-        &job_id,
-        "--nonce",
-        &nonce2,
-    ]);
-    let challenge2_id = stdout(&ch2)
-        .split_whitespace()
-        .next()
-        .expect("challenge2 id")
-        .to_owned();
-    let sig2 = sandbox.agentctl(&[
-        "worker",
-        "sign",
-        "--secret-file",
-        &secret_arg,
-        "--nonce",
-        &nonce2,
-        "--job",
-        &job_id,
-    ]);
-    let signature2 = stdout(&sig2).trim().to_owned();
+    let (challenge2_id, signature2) = sign(&job_id, "complete", Some("evidence:release-built"));
     let done = sandbox.agentctl(&[
         "worker",
         "complete",
@@ -2219,37 +2197,7 @@ fn worker_enroll_claim_complete_cycle_through_shipped_binaries() {
             .next()
             .unwrap()
             .to_owned();
-        let challenge = sandbox.agentctl(&[
-            "worker",
-            "challenge",
-            "--device",
-            &device_id,
-            "--job",
-            &job,
-            "--nonce",
-            &nonce1,
-        ]);
-        assert!(
-            challenge.status.success(),
-            "challenge: {}",
-            stderr(&challenge)
-        );
-        let challenge = stdout(&challenge)
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .to_owned();
-        let signature = sandbox.agentctl(&[
-            "worker",
-            "sign",
-            "--secret-file",
-            &secret_arg,
-            "--nonce",
-            &nonce1,
-            "--job",
-            &job,
-        ]);
-        assert!(signature.status.success(), "sign: {}", stderr(&signature));
+        let (challenge, signature) = sign(&job, "claim", None);
         let claimed = sandbox.agentctl(&[
             "worker",
             "claim",
@@ -2260,7 +2208,7 @@ fn worker_enroll_claim_complete_cycle_through_shipped_binaries() {
             "--challenge",
             &challenge,
             "--signature",
-            stdout(&signature).trim(),
+            &signature,
         ]);
         assert!(claimed.status.success(), "claim: {}", stderr(&claimed));
         let terminated =

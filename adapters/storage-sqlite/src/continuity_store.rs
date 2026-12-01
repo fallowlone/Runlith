@@ -1606,7 +1606,12 @@ impl ContinuityStorePort for SqliteStore {
     }
 
     fn record_budget_event(&mut self, event: &BudgetEvent) -> Result<(), ContinuityError> {
-        self.connection()
+        const BUDGET_EVENT_RETENTION: i64 = 4096;
+        let transaction = self
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        transaction
             .execute(
                 "INSERT INTO continuity_budget_events (plan_ref, hard, recorded_at)
                  VALUES (?1, ?2, ?3)",
@@ -1617,6 +1622,13 @@ impl ContinuityStorePort for SqliteStore {
                 ],
             )
             .map_err(backend)?;
-        Ok(())
+        transaction
+            .execute(
+                "DELETE FROM continuity_budget_events
+                 WHERE event_id <= last_insert_rowid() - ?1",
+                [BUDGET_EVENT_RETENTION],
+            )
+            .map_err(backend)?;
+        transaction.commit().map_err(backend)
     }
 }

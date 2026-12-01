@@ -841,7 +841,7 @@ fn cv_2_schema_18_migrates_to_19_with_closed_capture_authority() {
     }
     let store = db.open();
     assert_eq!(store.schema_version().unwrap(), SUPPORTED_SCHEMA_VERSION);
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 42);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 43);
     let connection = rusqlite::Connection::open(&db.path).unwrap();
     let sql: String = connection
         .query_row(
@@ -1958,7 +1958,7 @@ fn upgrade_backfills_fingerprint_for_quarantined_effect() {
     // Rewind to the pre-0033 shape: fingerprint column gone.
     raw(&db.path)
         .execute_batch(
-            "DROP TRIGGER review_record_supersession_scope;
+            "DROP TRIGGER task_transition_guard; DROP TRIGGER review_record_supersession_scope;
              ALTER TABLE observed_effects DROP COLUMN record_fingerprint;
              DROP TABLE IF EXISTS entity_links;
              DROP TABLE IF EXISTS entities;
@@ -1986,7 +1986,10 @@ fn upgrade_backfills_fingerprint_for_quarantined_effect() {
         .unwrap();
     // Upgrade must succeed (not fail with Corrupt 'observed effect vanished').
     let store = db.open();
-    assert_eq!(store.schema_version().unwrap(), 42);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        storage_sqlite::SUPPORTED_SCHEMA_VERSION
+    );
     // Fingerprint backfilled although the row stays quarantined.
     let fingerprint: Option<String> = raw(&db.path)
         .query_row(
@@ -2286,12 +2289,16 @@ fn migration_repairs_pretrigger_operations_shape() {
              ALTER TABLE event_journal DROP COLUMN previous_hash;
              ALTER TABLE event_journal DROP COLUMN record_hash;
              ALTER TABLE observed_effects DROP COLUMN record_fingerprint;
+             DROP TRIGGER task_transition_guard;
              PRAGMA user_version = 22;",
         )
         .unwrap();
     }
     let store = db.open();
-    assert_eq!(store.schema_version().unwrap(), 42);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        storage_sqlite::SUPPORTED_SCHEMA_VERSION
+    );
     drop(store);
     let conn = raw(&db.path);
     let tables: i64 = conn

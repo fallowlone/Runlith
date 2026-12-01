@@ -2,7 +2,7 @@
 //! with signed challenges; state survives coordinator restart.
 use app_services::worker_service::{OfferRequest, WorkerService};
 use storage_sqlite::SqliteStore;
-use worker::model::{sign_challenge, CapabilityScope, JobStatus};
+use worker::model::{sign_challenge, CapabilityScope, ChallengeAction, JobStatus};
 
 #[test]
 fn remote_job_cycle_across_coordinator_restart() {
@@ -31,20 +31,23 @@ fn remote_job_cycle_across_coordinator_restart() {
             )
             .unwrap();
         job_id = job.id.clone();
-        let ch = svc
-            .issue_challenge(&device_id, &job_id, [5u8; 32], 1_100)
-            .unwrap();
-        let sig = sign_challenge(&secret, &ch.nonce, &job_id).unwrap();
+        let ch = svc.issue_challenge(&device_id, &job_id, 1_100).unwrap();
+        let sig = sign_challenge(&secret, &ch, ChallengeAction::Claim).unwrap();
         svc.claim(&job_id, &device_id, &ch.id, &sig, 1_200).unwrap();
     }
     // Coordinator restart: claim durable, completion still requires signer.
     {
         let mut svc = WorkerService::new(SqliteStore::open(&db).unwrap());
         assert_eq!(svc.get_job(&job_id).unwrap().status, JobStatus::Claimed);
-        let ch = svc
-            .issue_challenge(&device_id, &job_id, [6u8; 32], 1_300)
-            .unwrap();
-        let sig = sign_challenge(&secret, &ch.nonce, &job_id).unwrap();
+        let ch = svc.issue_challenge(&device_id, &job_id, 1_300).unwrap();
+        let sig = sign_challenge(
+            &secret,
+            &ch,
+            ChallengeAction::Complete {
+                evidence: "evidence:release-built",
+            },
+        )
+        .unwrap();
         let done = svc
             .complete(
                 &job_id,

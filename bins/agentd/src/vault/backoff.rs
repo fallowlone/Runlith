@@ -5,10 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{wire, VaultError, VaultErrorCode, WireError};
 
+pub(super) type BootId = [u8; 36];
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct State {
     pub failures: u32,
     pub retry_at_ms: u64,
+    pub boot_id: Option<BootId>,
 }
 
 pub(super) struct Guard {
@@ -76,14 +79,15 @@ impl Guard {
     fn read_state(&self) -> io::Result<State> {
         let file = private_options()?.open(&self.path)?;
         admit_file(&file)?;
-        let mut bytes = Vec::with_capacity(21);
-        file.take(21).read_to_end(&mut bytes)?;
-        let bytes: [u8; 20] = bytes
-            .try_into()
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-        if &bytes[..8] != b"RLVBAK01" {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        let mut bytes = Vec::with_capacity(57);
+        file.take(57).read_to_end(&mut bytes)?;
+        let boot_id = match (bytes.get(..8), bytes.len()) {
+            (Some(b"RLVBAK01"), 20) => None,
+            (Some(b"RLVBAK02"), 56) => {
+                Some(parse_boot_id(&bytes[20..]).ok_or(io::ErrorKind::InvalidData)?)
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
         Ok(State {
             failures: u32::from_be_bytes(
                 bytes[8..12]
@@ -95,6 +99,7 @@ impl Guard {
                     .try_into()
                     .map_err(|_| io::ErrorKind::InvalidData)?,
             ),
+            boot_id,
         })
     }
 
@@ -108,10 +113,20 @@ impl Guard {
                 SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ),
         );
-        let mut bytes = [0; 20];
-        bytes[..8].copy_from_slice(b"RLVBAK01");
+        let mut bytes = [0; 56];
+        bytes[..8].copy_from_slice(if state.boot_id.is_some() {
+            b"RLVBAK02"
+        } else {
+            b"RLVBAK01"
+        });
         bytes[8..12].copy_from_slice(&state.failures.to_be_bytes());
         bytes[12..20].copy_from_slice(&state.retry_at_ms.to_be_bytes());
+        let length = if let Some(boot_id) = state.boot_id {
+            bytes[20..].copy_from_slice(&boot_id);
+            bytes.len()
+        } else {
+            20
+        };
         let mut file = private_options()
             .map_err(|_| unavailable())?
             .write(true)
@@ -119,7 +134,7 @@ impl Guard {
             .open(&temp)
             .map_err(|_| unavailable())?;
         let result = (|| {
-            file.write_all(&bytes)?;
+            file.write_all(&bytes[..length])?;
             file.sync_all()?;
             fs::rename(&temp, &self.path)?;
             File::open(self.path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
@@ -136,6 +151,59 @@ impl Guard {
         }
         result.map_err(|_: io::Error| unavailable())
     }
+}
+
+pub(super) fn boot_id() -> Option<BootId> {
+    static ID: std::sync::OnceLock<BootId> = std::sync::OnceLock::new();
+    ID.get().copied().or_else(|| {
+        let id = platform_boot_id()?;
+        Some(*ID.get_or_init(|| id))
+    })
+}
+
+fn parse_boot_id(bytes: &[u8]) -> Option<BootId> {
+    let id: BootId = bytes.try_into().ok()?;
+    id.iter()
+        .enumerate()
+        .all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+        .then_some(id)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_boot_id() -> Option<BootId> {
+    let mut buffer = [0u8; 37];
+    let mut length = buffer.len();
+    // Darwin writes the boot-session UUID and its terminator into this buffer.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 || length != buffer.len() || buffer[36] != 0 {
+        return None;
+    }
+    parse_boot_id(&buffer[..36])
+}
+
+#[cfg(target_os = "linux")]
+fn platform_boot_id() -> Option<BootId> {
+    let bytes = fs::read("/proc/sys/kernel/random/boot_id").ok()?;
+    parse_boot_id(bytes.strip_suffix(b"\n").unwrap_or(&bytes))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn platform_boot_id() -> Option<BootId> {
+    None
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -205,7 +273,7 @@ pub(super) fn limited(delay: u64) -> WireError {
     }
 }
 
-fn unavailable() -> WireError {
+pub(super) fn unavailable() -> WireError {
     wire(VaultError::Io)
 }
 

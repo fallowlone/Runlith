@@ -188,6 +188,17 @@ impl std::error::Error for StorageError {
     }
 }
 
+impl StorageError {
+    pub fn is_constraint_violation(&self) -> bool {
+        matches!(self, Self::ConstraintViolation(_))
+            || matches!(
+                self,
+                Self::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::ConstraintViolation
+            )
+    }
+}
+
 impl From<rusqlite::Error> for StorageError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite(error)

@@ -181,12 +181,11 @@ impl<S: RoutineStorePort> BackgroundService<S> {
         reason: &str,
     ) -> Result<RoutineRun, BackgroundError> {
         let seq = u128::from(self.id_seq.fetch_add(1, Ordering::SeqCst));
-        let started = RoutineRun::start(mint_run_id(now, seq), def.id.clone(), now)?;
-        let mut run = started.clone();
+        let mut run = RoutineRun::start(mint_run_id(now, seq), def.id.clone(), now)?;
         run.block_with_reason(reason, now)?;
+        let due = def.next_run_at;
         advance_blocked_schedule(def, now)?;
-        self.store.start_run(&started)?;
-        self.store.finish_run(def, &run)?;
+        self.store.record_blocked_attempt(def, due, &run)?;
         Ok(run)
     }
 }

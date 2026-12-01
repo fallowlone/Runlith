@@ -30,6 +30,49 @@ fn sqlite_satisfies_continuity_contract() {
 }
 
 #[test]
+fn recording_budget_telemetry_caps_retained_events() {
+    use context_engine::mint::mint_plan_id;
+    use continuity::model::BudgetEvent;
+    use continuity::port::ContinuityStorePort;
+
+    let db = fresh_db();
+    let mut store = SqliteStore::open(&db).unwrap();
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    let plan = mint_plan_id(1, 0);
+    raw.execute(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 4096)
+         INSERT INTO continuity_budget_events (plan_ref, hard, recorded_at)
+         SELECT ?1, 0, n FROM seq",
+        [plan.as_str()],
+    )
+    .unwrap();
+    store
+        .record_budget_event(&BudgetEvent {
+            plan_ref: plan,
+            hard: true,
+            recorded_at: 1,
+        })
+        .unwrap();
+    let retained = raw
+        .query_row(
+            "SELECT count(*), min(event_id), sum(hard) FROM continuity_budget_events",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(retained, (4096, 2, 1));
+    drop(raw);
+    drop(store);
+    std::fs::remove_file(db).unwrap();
+}
+
+#[test]
 fn one_committed_checkpoint_owns_the_epoch_recovery() {
     use continuity::port::ContinuityStorePort;
     use continuity_contract::fixtures::{checkpoint, epoch};

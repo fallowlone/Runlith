@@ -18,7 +18,10 @@ fn fresh_db() -> PathBuf {
 fn sqlite_satisfies_worker_contract() {
     let db = fresh_db();
     let mut store = SqliteStore::open(&db).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 42);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        storage_sqlite::SUPPORTED_SCHEMA_VERSION
+    );
     let path = db.clone();
     run_worker_store_contract(&mut store, || SqliteStore::open(&path).unwrap());
     drop(store);

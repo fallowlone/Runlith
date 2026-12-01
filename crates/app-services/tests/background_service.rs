@@ -143,6 +143,42 @@ fn fixtures_are_usable() {
 }
 
 #[test]
+fn rejected_blocked_attempt_leaves_schedule_and_history_unchanged() {
+    let (mut svc, db) = service();
+    let def = svc.define(request(), 1_000).unwrap();
+    svc.authorize(&def.id, "operator", 1_000).unwrap();
+    let before = svc.get(&def.id).unwrap();
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER reject_terminal_run BEFORE INSERT ON routine_runs
+         WHEN NEW.status = 'BLOCKED'
+         BEGIN SELECT RAISE(ABORT, 'blocked run write failed'); END;
+         CREATE TRIGGER reject_terminal_update BEFORE UPDATE ON routine_runs
+         WHEN NEW.status = 'BLOCKED'
+         BEGIN SELECT RAISE(ABORT, 'blocked run write failed'); END;",
+    )
+    .unwrap();
+    assert!(matches!(
+        svc.tick(2_000, "evidence:tick"),
+        Err(BackgroundError::BackendFailure { detail })
+            if detail.contains("blocked run write failed")
+    ));
+    drop(svc);
+    let mut svc = BackgroundService::new(SqliteStore::open(&db).unwrap());
+    assert_eq!(svc.get(&def.id).unwrap(), before);
+    assert!(svc.list_runs(&def.id).unwrap().is_empty());
+    raw.execute_batch("DROP TRIGGER reject_terminal_run; DROP TRIGGER reject_terminal_update;")
+        .unwrap();
+    let runs = svc.tick(2_000, "evidence:tick").unwrap();
+    assert_eq!(svc.list_runs(&def.id).unwrap(), runs);
+    assert_eq!(runs[0].status, RunStatus::Blocked);
+    assert_eq!(svc.get(&def.id).unwrap().next_run_at, 3_602_000);
+    drop(raw);
+    drop(svc);
+    std::fs::remove_file(db).unwrap();
+}
+
+#[test]
 fn unchanged_scheduled_blockage_is_not_repeated_after_restart() {
     let (mut svc, db) = service();
     let def = svc.define(request(), 1_000).unwrap();

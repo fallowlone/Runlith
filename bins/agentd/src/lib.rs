@@ -393,6 +393,9 @@ fn open_business_service(config: &DaemonConfig) -> Result<Option<BusinessHandle>
     for (id, state) in &report.needs_operator {
         eprintln!("agentd: task {id} is stranded in {state}; operator action required");
     }
+    for (id, error) in &report.failed {
+        eprintln!("agentd: recovery refused for task {id}; operator action required: {error}");
+    }
     Ok(Some(Arc::new(tokio::sync::Mutex::new(service))))
 }
 
@@ -1363,10 +1366,6 @@ mod unix_daemon {
     }
 
     fn lock_data_directory(config: &DaemonConfig) -> DaemonResult<Option<std::fs::File>> {
-        use rustix::fs::{open, Mode, OFlags};
-        use std::fs::{File, TryLockError};
-        use std::os::unix::fs::MetadataExt;
-
         let Some(path) = config.database_path.as_ref() else {
             return Ok(None);
         };
@@ -1374,9 +1373,17 @@ mod unix_daemon {
             DaemonError::DataDir("database path has no parent directory".to_owned())
         })?;
         data_dir::ensure_data_dir(parent)?;
+        lock_private_file(&parent.join("agentd.lock")).map(Some)
+    }
+
+    fn lock_private_file(path: &std::path::Path) -> DaemonResult<std::fs::File> {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::fs::{File, TryLockError};
+        use std::os::unix::fs::MetadataExt;
+
         let lock = File::from(
             open(
-                parent.join("agentd.lock"),
+                path,
                 OFlags::RDWR
                     | OFlags::CREATE
                     | OFlags::NOFOLLOW
@@ -1392,10 +1399,13 @@ mod unix_daemon {
             || metadata.nlink() != 1
             || metadata.mode() & 0o7777 != 0o600
         {
-            return Err(DaemonError::DataDir("invalid daemon lock file".to_owned()));
+            return Err(DaemonError::EndpointSecurity(format!(
+                "unsafe daemon lock file {}",
+                path.display()
+            )));
         }
         match lock.try_lock() {
-            Ok(()) => Ok(Some(lock)),
+            Ok(()) => Ok(lock),
             Err(TryLockError::WouldBlock) => Err(DaemonError::AlreadyRunning),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }
@@ -1448,7 +1458,6 @@ mod unix_daemon {
     /// Never deletes blindly, never renames, never chmods foreign objects,
     /// never falls back to another endpoint.
     async fn acquire_endpoint(endpoint: &UnixEndpoint) -> Result<Acquisition, DaemonError> {
-        ensure_runtime_dir(&endpoint.runtime_dir)?;
         match inspect_endpoint(&endpoint.socket_path) {
             EndpointState::Absent => bind_owned(endpoint).await,
             EndpointState::SocketOwnedByCurrentUser => recover_stale(endpoint).await,
@@ -1482,6 +1491,8 @@ mod unix_daemon {
     ) -> Result<RunOutcome, DaemonError> {
         harden_process()?;
         let _data_lock = lock_data_directory(&config)?;
+        ensure_runtime_dir(&endpoint.runtime_dir)?;
+        let _endpoint_lock = lock_private_file(&endpoint.runtime_dir.join("agentd.lock"))?;
         let listener = match acquire_endpoint(endpoint).await? {
             Acquisition::Owned(listener) => listener,
             Acquisition::LiveDaemon => return Err(DaemonError::AlreadyRunning),
@@ -1588,9 +1599,9 @@ mod windows_daemon {
     /// Windows; a lost singleton race terminates as `AlreadyRunning`. No
     /// alternate pipe names.
     ///
-    /// The durable business service opens before binding (fail clearly on
-    /// data-directory or migration faults); v0 negotiation semantics never
-    /// depend on storage availability.
+    /// Binding precedes durable startup work so reconciliation has a
+    /// single owner. The outer listener reference keeps that ownership
+    /// until shutdown has joined the remaining work.
     ///
     /// Staged admission (ADR-0020 §8): the accept pump reads exactly one
     /// bounded frame as opaque bytes, authenticates the peer SID, and only
@@ -1601,7 +1612,7 @@ mod windows_daemon {
     /// `MAX_CONTROL_CLIENTS` bound, and a silent client is bounded by the
     /// frame read timeout.
     pub async fn run(config: DaemonConfig) -> Result<RunOutcome, DaemonError> {
-        let mut listener = match PipeListener::bind_first() {
+        let listener = match PipeListener::bind_first() {
             Ok(listener) => listener,
             Err(TransportError::EndpointOwned { .. }) => {
                 return Err(DaemonError::AlreadyRunning);
@@ -1621,7 +1632,10 @@ mod windows_daemon {
             NamedPipeServer,
             Option<BytesMut>,
         )>(MAX_CONTROL_CLIENTS + 2);
+        let listener = Arc::new(tokio::sync::Mutex::new(listener));
+        let accepting = listener.clone();
         let acceptor = tokio::spawn(async move {
+            let mut listener = accepting.lock().await;
             loop {
                 match listener.accept().await {
                     Ok(mut server) => {
@@ -1655,7 +1669,7 @@ mod windows_daemon {
         let widget = execution
             .clone()
             .map(crate::widget::WidgetAuthoring::production);
-        Ok(serve_streams(
+        let outcome = serve_streams(
             accepted_rx,
             acceptor,
             &config,
@@ -1674,7 +1688,9 @@ mod windows_daemon {
                 org: super::open_org_service(&config)?,
             },
         )
-        .await)
+        .await;
+        drop(listener);
+        Ok(outcome)
     }
 }
 
@@ -1694,7 +1710,7 @@ mod tests {
         bind_server as transport_bind, connect as transport_connect,
     };
     use prost::Message;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -2099,6 +2115,33 @@ mod tests {
             .expect("ping");
         shutdown_and_await(handle, &sandbox.endpoint).await;
         assert!(!sandbox.endpoint.socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_socket_recovery_waits_for_the_endpoint_owner_to_release_its_lock() {
+        let sandbox = Sandbox::new("recovery-lock");
+        let listener = transport_bind(&sandbox.endpoint).unwrap();
+        let before = snapshot_endpoint(&sandbox.endpoint.socket_path).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .mode(0o600)
+            .create_new(true)
+            .write(true)
+            .open(sandbox.endpoint.runtime_dir.join("agentd.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        drop(listener);
+        assert!(matches!(
+            run_on_endpoint(&sandbox.endpoint, DaemonConfig::g1_default()).await,
+            Err(DaemonError::AlreadyRunning)
+        ));
+        assert_eq!(
+            snapshot_endpoint(&sandbox.endpoint.socket_path).unwrap(),
+            before
+        );
+        drop(lock);
+        let daemon = spawn_daemon(&sandbox.endpoint);
+        wait_ready(&sandbox.endpoint).await;
+        shutdown_and_await(daemon, &sandbox.endpoint).await;
     }
 
     fn fixture_git(repo: &std::path::Path) {

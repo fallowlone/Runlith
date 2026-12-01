@@ -15,6 +15,13 @@ pub trait RoutineStorePort {
     /// Due definitions at `now` (domain predicate), sorted by id.
     fn list_due(&self, now: u64) -> Result<Vec<RoutineDefinition>, BackgroundError>;
     fn start_run(&mut self, run: &RoutineRun) -> Result<(), BackgroundError>;
+    /// Record a blocked attempt and advance its schedule in one write.
+    fn record_blocked_attempt(
+        &mut self,
+        def: &RoutineDefinition,
+        expected_due: u64,
+        run: &RoutineRun,
+    ) -> Result<(), BackgroundError>;
     /// Persists the finished `run` and the updated `def` ATOMICALLY (F07):
     /// either both land or neither does.
     fn finish_run(

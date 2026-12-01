@@ -144,7 +144,7 @@ fn fresh_database_reaches_current_schema() {
     let db = TestDb::new("fresh-current");
     let store = db.open();
     assert_eq!(store.schema_version().unwrap(), SUPPORTED_SCHEMA_VERSION);
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 42);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 43);
     assert!(store.list_events_ordered().unwrap().is_empty());
     assert!(store
         .get_execution(&ExecutionId::new("MISSING").unwrap())
@@ -1656,7 +1656,9 @@ fn persisted_runtime_envelope_matches_event_schema() {
 fn running_task_with_open_attempt(store: &mut SqliteStore, suffix: &str) -> Task {
     let mut task = seed_task(store, "P-1", &format!("T-{suffix}"));
     task.mark_ready().unwrap();
+    store.save_task(&task).unwrap();
     task.claim().unwrap();
+    store.save_task(&task).unwrap();
     task.start().unwrap();
     store.save_task(&task).unwrap();
     let mut execution = execution(&task, &format!("E-{suffix}"));

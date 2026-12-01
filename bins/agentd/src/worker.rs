@@ -1,6 +1,7 @@
 //! Worker IPC dispatch (TASK-0202, G12): WorkerCoreRequest in,
 //! WorkerCoreResponse out over WorkerService (ADR-0046).
 use app_services::worker_service::{OfferRequest, WorkerService};
+use app_services::{Clock, SystemClock};
 use ipc_contracts::proto::{
     worker_core_request, worker_core_response, WorkerChallengeResponse, WorkerCoreRequest,
     WorkerCoreResponse, WorkerDeviceResponse, WorkerErrorResponse, WorkerJobResponse,
@@ -33,6 +34,7 @@ pub(crate) fn map_error(error: &WorkerError) -> WorkerCoreResponse {
         WorkerError::AlreadyClaimed(_) => "already_claimed",
         WorkerError::BadSignature(_) => "bad_signature",
         WorkerError::ChallengeUsed(_) => "challenge_used",
+        WorkerError::ChallengeExpired(_) => "challenge_expired",
         WorkerError::Conflict(_) => "conflict",
         WorkerError::NotFound(_) => "not_found",
         WorkerError::BackendFailure { .. } => "backend_failure",
@@ -197,11 +199,13 @@ pub fn dispatch<S: WorkerStorePort>(
         Some(worker_core_request::Payload::IssueChallenge(req)) => {
             let device_id = id_or_err!(req.device_id, DeviceId);
             let job_id = id_or_err!(req.job_id, JobId);
-            let nonce = match hex_decode::<32>(&req.nonce_hex, "nonce") {
-                Ok(v) => v,
-                Err(e) => return map_error(&e),
-            };
-            match service.issue_challenge(&device_id, &job_id, nonce, req.now_millis) {
+            if !req.nonce_hex.is_empty() {
+                return error_response(
+                    "invalid_input",
+                    "worker challenges require a coordinator-generated nonce",
+                );
+            }
+            match service.issue_challenge(&device_id, &job_id, SystemClock.now_millis()) {
                 Ok(ch) => WorkerCoreResponse {
                     payload: Some(worker_core_response::Payload::Challenge(
                         WorkerChallengeResponse {
@@ -228,7 +232,7 @@ pub fn dispatch<S: WorkerStorePort>(
                 &device_id,
                 &challenge_id,
                 &signature,
-                req.now_millis,
+                SystemClock.now_millis(),
             ) {
                 Ok(j) => WorkerCoreResponse {
                     payload: Some(worker_core_response::Payload::Job(job_response(&j))),
@@ -250,7 +254,7 @@ pub fn dispatch<S: WorkerStorePort>(
                 &challenge_id,
                 &signature,
                 &req.evidence_ref,
-                req.now_millis,
+                SystemClock.now_millis(),
             ) {
                 Ok(j) => WorkerCoreResponse {
                     payload: Some(worker_core_response::Payload::Job(job_response(&j))),

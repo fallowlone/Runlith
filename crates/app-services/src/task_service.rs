@@ -773,60 +773,87 @@ impl<C: Clock> TaskService<C> {
     /// `AWAITING_REVIEW`, `VERIFYING` and `RETRY_READY` are reported for
     /// the operator: leaving them needs a trusted verdict or a new
     /// execution, which a sweep must never invent. Idempotent; run once
-    /// at startup, when the single-instance daemon has no live runs. Any
-    /// storage failure aborts the sweep (and daemon startup) fail-closed.
+    /// at startup, when the single-instance daemon has no live runs. A
+    /// task rejected by validation or a write constraint is reported for
+    /// operator attention while recovery continues for the remaining tasks.
+    /// Shared storage and journal failures still abort startup.
     pub fn reconcile_stranded(&mut self) -> ServiceResult<ReconcileReport> {
         let mut report = ReconcileReport::default();
-        let mut open_attempts = self.store.list_open_attempts()?;
-        for project in self.store.list_projects()? {
-            for task in self.store.list_tasks_for_project(project.id())? {
-                match task.state() {
-                    TaskState::Submitted => {
-                        let mut planned = self.plan_on(&task, TransitionCommand::RouteToReview)?;
-                        planned.event.provenance =
-                            format!("{PROVENANCE_SERVICE}/reconcile/route_to_review");
-                        self.store.apply_lifecycle_transition(
-                            task.id(),
-                            TaskState::Submitted,
-                            &planned.task,
-                            &planned.event,
-                        )?;
-                        report.routed.push(task.id().clone());
-                    }
-                    state @ (TaskState::AwaitingReview
-                    | TaskState::Verifying
-                    | TaskState::RetryReady) => {
-                        report.needs_operator.push((task.id().clone(), state));
-                    }
-                    TaskState::Running => {
-                        let (mine, rest): (Vec<_>, Vec<_>) = open_attempts
-                            .into_iter()
-                            .partition(|open| open.task_id == *task.id());
-                        open_attempts = rest;
-                        if !mine.is_empty() {
-                            self.interrupt_open_attempts(&task, &mine, &mut report)?;
-                        } else if self.store.latest_execution_has_succeeded(task.id())? {
-                            let mut planned = self.plan_on(&task, TransitionCommand::Block {
-                                reason: "successful attempt has no durable submission; inspect the saved workspace before resuming".to_owned(),
-                            })?;
-                            planned.event.provenance =
-                                format!("{PROVENANCE_SERVICE}/reconcile/unsubmitted_success");
-                            self.store.apply_lifecycle_transition(
-                                task.id(),
-                                TaskState::Running,
-                                &planned.task,
-                                &planned.event,
-                            )?;
-                            report
-                                .needs_operator
-                                .push((task.id().clone(), TaskState::Blocked));
-                        }
-                    }
-                    _ => {}
+        let mut open_attempts = std::collections::HashMap::<_, Vec<OpenAttempt>>::new();
+        for attempt in self.store.list_open_attempts()? {
+            open_attempts
+                .entry(attempt.task_id.clone())
+                .or_default()
+                .push(attempt);
+        }
+        for id in self.store.list_reconciliation_task_ids()? {
+            let task = match self.store.get_task(&id) {
+                Ok(Some(task)) => task,
+                Ok(None) => continue,
+                Err(error @ (StorageError::Corrupt(_) | StorageError::DomainReconstruction(_))) => {
+                    report.failed.push((id, error.to_string()));
+                    continue;
                 }
+                Err(error) => return Err(error.into()),
+            };
+            let open = open_attempts.get(&id).map_or(&[][..], Vec::as_slice);
+            if let Err(error) = self.reconcile_stranded_task(&task, open, &mut report) {
+                match &error {
+                    ServiceError::Domain(_) | ServiceError::Storage(StorageError::Stale { .. }) => {
+                    }
+                    ServiceError::Storage(storage) if storage.is_constraint_violation() => {}
+                    _ => return Err(error),
+                }
+                report.failed.push((id, error.to_string()));
             }
         }
         Ok(report)
+    }
+
+    fn reconcile_stranded_task(
+        &mut self,
+        task: &Task,
+        open: &[OpenAttempt],
+        report: &mut ReconcileReport,
+    ) -> ServiceResult<()> {
+        match task.state() {
+            TaskState::Submitted => {
+                let mut planned = self.plan_on(task, TransitionCommand::RouteToReview)?;
+                planned.event.provenance =
+                    format!("{PROVENANCE_SERVICE}/reconcile/route_to_review");
+                self.store.apply_lifecycle_transition(
+                    task.id(),
+                    TaskState::Submitted,
+                    &planned.task,
+                    &planned.event,
+                )?;
+                report.routed.push(task.id().clone());
+            }
+            state @ (TaskState::AwaitingReview | TaskState::Verifying | TaskState::RetryReady) => {
+                report.needs_operator.push((task.id().clone(), state));
+            }
+            TaskState::Running if !open.is_empty() => {
+                self.interrupt_open_attempts(task, open, report)?;
+            }
+            TaskState::Running if self.store.latest_execution_has_succeeded(task.id())? => {
+                let mut planned = self.plan_on(task, TransitionCommand::Block {
+                    reason: "successful attempt has no durable submission; inspect the saved workspace before resuming".to_owned(),
+                })?;
+                planned.event.provenance =
+                    format!("{PROVENANCE_SERVICE}/reconcile/unsubmitted_success");
+                self.store.apply_lifecycle_transition(
+                    task.id(),
+                    TaskState::Running,
+                    &planned.task,
+                    &planned.event,
+                )?;
+                report
+                    .needs_operator
+                    .push((task.id().clone(), TaskState::Blocked));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Concludes the open attempts of one `RUNNING` task as interrupted and
@@ -1012,6 +1039,8 @@ pub struct ReconcileReport {
     pub interrupted: Vec<InterruptedAttemptReport>,
     /// Tasks left in a state only an operator or evaluator can advance.
     pub needs_operator: Vec<(TaskId, TaskState)>,
+    /// Tasks whose individual recovery was refused and rolled back.
+    pub failed: Vec<(TaskId, String)>,
 }
 
 /// One attempt concluded by the startup sweep because its daemon died.

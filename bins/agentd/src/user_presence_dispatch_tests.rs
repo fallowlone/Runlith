@@ -458,7 +458,9 @@ async fn pending_os_confirmation_keeps_other_control_connections_responsive() {
 
 #[tokio::test]
 async fn worker_termination_without_confirmation_preserves_the_claim() {
-    use ::worker::model::{keypair_from_secret, sign_challenge, CapabilityScope, JobStatus};
+    use ::worker::model::{
+        keypair_from_secret, sign_challenge, CapabilityScope, ChallengeAction, JobStatus,
+    };
     use ipc_contracts::proto::{
         worker_core_request, worker_core_response, WorkerCoreRequest, WorkerJobTermination,
         WorkerTerminateJobRequest,
@@ -481,10 +483,8 @@ async fn worker_termination_without_confirmation_preserves_the_claim() {
             1_000,
         )
         .unwrap();
-    let challenge = service
-        .issue_challenge(&device.id, &job.id, [9; 32], 1_000)
-        .unwrap();
-    let signature = sign_challenge(&secret, &challenge.nonce, &job.id).unwrap();
+    let challenge = service.issue_challenge(&device.id, &job.id, 1_000).unwrap();
+    let signature = sign_challenge(&secret, &challenge, ChallengeAction::Claim).unwrap();
     service
         .claim(&job.id, &device.id, &challenge.id, &signature, 1_000)
         .unwrap();

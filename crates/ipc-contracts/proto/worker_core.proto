@@ -26,8 +26,8 @@ message WorkerOfferRequest {
 message WorkerChallengeRequest {
   string device_id = 1;
   string job_id = 2;
-  string nonce_hex = 3;
-  uint64 now_millis = 4;
+  string nonce_hex = 3; // Legacy field. A nonempty caller nonce is refused.
+  uint64 now_millis = 4; // Legacy field. Challenge times come from the daemon.
 }
 
 message WorkerClaimRequest {
@@ -35,7 +35,7 @@ message WorkerClaimRequest {
   string device_id = 2;
   string challenge_id = 3;
   string signature_hex = 4;
-  uint64 now_millis = 5;
+  uint64 now_millis = 5; // Legacy field. Challenge times come from the daemon.
 }
 
 message WorkerCompleteRequest {
@@ -44,7 +44,7 @@ message WorkerCompleteRequest {
   string challenge_id = 3;
   string signature_hex = 4;
   string evidence_ref = 5;
-  uint64 now_millis = 6;
+  uint64 now_millis = 6; // Legacy field. Challenge times come from the daemon.
 }
 
 message WorkerListRequest {}

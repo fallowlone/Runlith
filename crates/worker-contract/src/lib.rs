@@ -67,12 +67,13 @@ fn assert_enroll_claim<S: WorkerStorePort>(store: &mut S) {
     );
     store.put_challenge(&challenge).unwrap();
     let loaded = store.load_challenge(&challenge.id).unwrap().unwrap();
-    let signature = sign_challenge(&secret, &loaded.nonce, &job.id).unwrap();
+    let action = worker::model::ChallengeAction::Claim;
+    let signature = sign_challenge(&secret, &loaded, action).unwrap();
     let stored_device = store.load_device(&device.id).unwrap().unwrap();
     assert!(verify_challenge(
         &stored_device,
-        &loaded.nonce,
-        &job.id,
+        &loaded,
+        action,
         &signature
     ));
     store.consume_challenge(&challenge.id).unwrap();

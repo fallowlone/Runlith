@@ -39,7 +39,7 @@ fn map_error(error: &MemoryError) -> MemoryCoreResponse {
         MemoryError::AlreadySuperseded(_) => "already_superseded",
         MemoryError::Conflict(_) => "conflict",
         MemoryError::NotFound(_) => "not_found",
-        MemoryError::BackendFailure { .. } => "backend_failure",
+        MemoryError::BackendFailure { .. } | MemoryError::CorruptRecord { .. } => "backend_failure",
     };
     error_response(code, &error.to_string())
 }

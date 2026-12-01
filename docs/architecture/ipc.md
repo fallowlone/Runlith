@@ -215,9 +215,9 @@ world-accessible pipe.
 
 Linux preferred endpoint parent is `$XDG_RUNTIME_DIR/ai-engineering-os/`,
 only when valid for the current user; otherwise
-`${TMPDIR:-/tmp}/ai-engineering-os-$UID/`. macOS uses the current user's
-temporary runtime location `$TMPDIR/ai-engineering-os/` (platform
-`temp_dir()` equivalent as resolution fallback). The application-owned
+`/tmp/ai-engineering-os-$UID/`. macOS appends `ai-engineering-os-$UID/`
+to the per-user temporary directory returned by Darwin, with the same
+`/tmp` fallback. The application-owned
 child directory must be owned by the current effective UID, must not be a
 symlink, and must have mode `0700` — violations fail closed, never
 reused. Inside the secure runtime directory the socket node is

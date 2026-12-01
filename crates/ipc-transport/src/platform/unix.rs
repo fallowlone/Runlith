@@ -54,9 +54,9 @@ pub struct UnixEndpoint {
 /// Resolves the canonical daemon endpoint for this platform/user.
 ///
 /// Linux prefers `$XDG_RUNTIME_DIR/ai-engineering-os/` when that variable
-/// is usable for the current user, else `${TMPDIR:-/tmp}/ai-engineering-os-$UID/`.
-/// macOS uses `$TMPDIR/ai-engineering-os/` with the platform temp-directory
-/// fallback. The path is preflighted against the UDS length constraint;
+/// is usable for the current user, else `/tmp/ai-engineering-os-$UID/`.
+/// macOS uses the platform's per-user temporary directory with the same
+/// UID-suffixed child. The path is checked against the UDS length constraint;
 /// over-long paths are an explicit error, never truncated.
 pub fn resolve_endpoint() -> TransportResult<UnixEndpoint> {
     let runtime_dir = runtime_parent_override().unwrap_or_else(|| {
@@ -464,34 +464,34 @@ fn xdg_runtime_parent() -> Option<PathBuf> {
     Some(path.join(APP_DIR_NAME))
 }
 
-/// `${TMPDIR:-/tmp}/ai-engineering-os-$UID/` (Linux fallback).
+/// `/tmp/ai-engineering-os-$UID/` (Linux fallback).
 ///
 /// Mirrors the macOS fallback: both append the current UID so that two users
 /// sharing the same temp directory get distinct runtime parents (TASK-SEC-R1
 /// R1-M4).
 #[cfg(not(target_os = "macos"))]
 fn fallback_runtime_parent() -> PathBuf {
-    let tmp = std::env::var_os("TMPDIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    runtime_parent_for(tmp, current_uid())
+    runtime_parent_for(PathBuf::from("/tmp"), current_uid())
 }
 
-/// `$TMPDIR/ai-engineering-os-$UID/` (macOS).
-///
-/// Appends the current UID, exactly like the Linux fallback, so that two users
-/// sharing the same temp directory never collide on the singleton daemon
-/// socket (TASK-SEC-R1 R1-M4).
+/// Darwin chooses a per-user temporary directory independently of the caller's environment.
 #[cfg(target_os = "macos")]
 fn macos_runtime_parent() -> PathBuf {
-    let tmp = std::env::var_os("TMPDIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(std::env::temp_dir);
-    runtime_parent_for(tmp, current_uid())
+    let mut buffer = [0u8; libc::PATH_MAX as usize];
+    // Darwin writes at most the supplied buffer size and returns the length including NUL.
+    let size = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    let directory = if (2..=buffer.len()).contains(&size) {
+        Path::new(std::ffi::OsStr::from_bytes(&buffer[..size - 1]))
+    } else {
+        Path::new("/tmp")
+    };
+    runtime_parent_for(directory.to_path_buf(), current_uid())
 }
 
 /// Builds the per-UID runtime directory for a given temp directory.
@@ -911,28 +911,27 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn resolve_endpoint_uses_tmpdir_on_macos() {
+    fn canonical_temporary_endpoint_is_independent_of_tmpdir() {
         let _guard = ENV_GUARD.lock().expect("env guard");
         let sandbox_root = scratch_dir("resolvemac");
+        #[cfg(target_os = "macos")]
+        let resolve = macos_runtime_parent;
+        #[cfg(not(target_os = "macos"))]
+        let resolve = fallback_runtime_parent;
         let previous = std::env::var_os("TMPDIR");
+        unsafe { std::env::remove_var("TMPDIR") };
+        let without_override = resolve();
         unsafe {
             std::env::set_var("TMPDIR", &sandbox_root);
         }
-        let resolved = resolve_endpoint();
+        let with_override = resolve();
         match previous {
             Some(value) => unsafe { std::env::set_var("TMPDIR", value) },
             None => unsafe { std::env::remove_var("TMPDIR") },
         }
-        let endpoint = resolved.expect("resolve");
-        assert_eq!(
-            endpoint.runtime_dir,
-            sandbox_root.join(format!("{}-{}", APP_DIR_NAME, current_uid()))
-        );
-        assert_eq!(
-            endpoint.socket_path.file_name().and_then(|n| n.to_str()),
-            Some(SOCKET_FILE_NAME)
-        );
+        assert_eq!(with_override, without_override);
+        assert!(!with_override.starts_with(&sandbox_root));
+        preflight_socket_path(&with_override.join(SOCKET_FILE_NAME)).unwrap();
         let _ = fs::remove_dir_all(&sandbox_root);
     }
 
@@ -960,6 +959,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn resolve_endpoint_prefers_usable_xdg_runtime_dir() {
         let _guard = ENV_GUARD.lock().expect("env guard");
+        let sandbox_root = scratch_dir("resolvexdg");
         fs::set_permissions(&sandbox_root, fs::Permissions::from_mode(0o700)).expect("setup");
         let previous = std::env::var_os("XDG_RUNTIME_DIR");
         unsafe {

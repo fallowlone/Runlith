@@ -20,11 +20,66 @@ fn fresh_db() -> PathBuf {
 fn sqlite_satisfies_memory_contract() {
     let db = fresh_db();
     let mut store = SqliteStore::open(&db).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 42);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        storage_sqlite::SUPPORTED_SCHEMA_VERSION
+    );
     let path = db.clone();
     run_memory_store_contract(&mut store, || SqliteStore::open(&path).unwrap());
     drop(store);
     std::fs::remove_file(&db).ok();
+}
+
+#[test]
+fn malformed_eligible_memory_does_not_hide_later_records() {
+    use memory::mint::mint_memory_id;
+    use memory::model::{
+        MemoryError, MemoryKind, MemoryRecord, MemorySensitivity, SourceRef, SourceRefKind,
+    };
+    use memory::port::MemoryStorePort;
+
+    let db = fresh_db();
+    let mut store = SqliteStore::open(&db).unwrap();
+    let records = std::array::from_fn::<_, 3, _>(|index| {
+        let mut record = MemoryRecord::capture(
+            mint_memory_id(1_000, index as u128),
+            MemoryKind::Episodic,
+            format!("eligible memory {index}"),
+            vec![SourceRef::new(SourceRefKind::Task, "T-1", "r1").unwrap()],
+            1,
+            MemorySensitivity::Project,
+            vec![],
+            "author",
+            1_000,
+            None,
+            None,
+        )
+        .unwrap();
+        record.validate("reviewer", 2_000).unwrap();
+        store.capture(&record).unwrap();
+        record
+    });
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute(
+        "UPDATE memories SET content = 'corrupt' WHERE memory_id = ?1",
+        [records[1].id.as_str()],
+    )
+    .unwrap();
+    assert!(matches!(
+        store.load(&records[1].id),
+        Err(MemoryError::CorruptRecord { .. })
+    ));
+    assert_eq!(
+        store.eligible_page(2_000, Some(&records[0].id), 1).unwrap(),
+        std::slice::from_ref(&records[2])
+    );
+    assert_eq!(
+        store.list_eligible(2_000).unwrap(),
+        [records[0].clone(), records[2].clone()]
+    );
+    drop(raw);
+    drop(store);
+    std::fs::remove_file(db).unwrap();
 }
 
 #[test]
