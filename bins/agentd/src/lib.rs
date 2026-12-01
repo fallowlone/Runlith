@@ -413,6 +413,8 @@ fn open_execution(
     config.database_path.as_ref().map(|db| {
         let composition =
             execution::ExecutionComposition::new(db.clone(), config.provider_executable.clone());
+        #[cfg(target_os = "macos")]
+        let composition = composition.pin_candidate_evaluator();
         Arc::new(match vault {
             Some(vault) => composition.with_vault(vault.clone()),
             None => composition,
@@ -954,26 +956,49 @@ where
                 }
             }
             Ok(ReadyRequest::Routine(request)) => {
-                if services.routine.is_some() {
-                    let confirmation = match routine::confirmation_reason(&request) {
-                        Ok(Some(reason)) => {
-                            confirm_operation(services.user_presence.clone(), reason)
-                                .await
-                                .map_err(|error| routine::presence_refusal(error.cause()))
-                        }
-                        Ok(None) => Ok(()),
-                        Err(error) => Err(routine::map_error(&error)),
-                    };
-                    if let Err(response) = confirmation {
-                        if session.respond_routine(response).await.is_err() {
-                            return ConnectionOutcome::Ended;
-                        }
-                        continue;
-                    }
-                }
                 let response = match &services.routine {
                     Some(handle) => {
+                        let confirmation = async {
+                            let Some((action, id)) = routine::confirmation_target(&request)
+                                .map_err(|error| routine::map_error(&error))?
+                            else {
+                                return Ok(None);
+                            };
+                            let before = blocking_service(handle, move |service| service.get(&id))
+                                .await
+                                .map_err(|_| routine::unavailable())?
+                                .map_err(|error| routine::map_error(&error))?;
+                            let reason = routine::confirmation_reason(action, &before);
+                            confirm_operation(services.user_presence.clone(), reason)
+                                .await
+                                .map_err(|error| routine::presence_refusal(error.cause()))?;
+                            Ok(Some(before))
+                        }
+                        .await;
+                        let confirmed = match confirmation {
+                            Ok(confirmed) => confirmed,
+                            Err(response) => {
+                                if session.respond_routine(response).await.is_err() {
+                                    return ConnectionOutcome::Ended;
+                                }
+                                continue;
+                            }
+                        };
                         let Ok(response) = blocking_service(handle, move |service| {
+                            if let Some(before) = confirmed {
+                                match service.get(&before.id) {
+                                    Ok(after) if after == before => {}
+                                    Ok(_) => {
+                                        return routine::map_error(
+                                            &background::model::BackgroundError::Conflict(
+                                                "routine changed while awaiting confirmation"
+                                                    .to_owned(),
+                                            ),
+                                        )
+                                    }
+                                    Err(error) => return routine::map_error(&error),
+                                }
+                            }
                             routine::dispatch(service, request)
                         })
                         .await
@@ -1510,6 +1535,8 @@ mod unix_daemon {
         config: DaemonConfig,
         source: impl PeerSource + 'static,
     ) -> DaemonResult<RunOutcome> {
+        let vault = open_vault(&config);
+        let execution = open_execution(&config, vault.as_ref());
         let business = open_business_service(&config)?;
         // Startup reconciliation surface (TASK-0054, G5 B-RS): report
         // stranded pre-attempt entries for explicit operator resume.
@@ -1525,8 +1552,6 @@ mod unix_daemon {
         let routine = open_routine_service(&config)?;
         let worker = open_worker_service(&config)?;
         let org = open_org_service(&config)?;
-        let vault = open_vault(&config);
-        let execution = open_execution(&config, vault.as_ref());
         let widget = execution
             .clone()
             .map(crate::widget::WidgetAuthoring::production);

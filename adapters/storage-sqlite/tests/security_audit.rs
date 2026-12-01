@@ -462,7 +462,11 @@ fn hash_verification_detects_tampering_even_if_sql_guard_is_removed() {
     store
         .append_security_audit(&policy_decision("corr-1", SecurityAuditOutcome::Denied))
         .unwrap();
-    drop(store);
+    let before = store.list_security_audit_ordered().unwrap();
+    assert_eq!(
+        store.list_security_audit_by_correlation("corr-1").unwrap(),
+        before
+    );
     let raw = db.raw();
     raw.execute_batch("DROP TRIGGER security_audit_no_update")
         .unwrap();
@@ -471,9 +475,8 @@ fn hash_verification_detects_tampering_even_if_sql_guard_is_removed() {
         [],
     )
     .unwrap();
-    let store = db.open();
     assert!(matches!(
-        store.list_security_audit_ordered(),
+        store.list_security_audit_by_correlation("corr-1"),
         Err(StorageError::Corrupt(message)) if message.contains("hash mismatch")
     ));
 }

@@ -32,9 +32,9 @@ pub(crate) fn presence_refusal(cause: &str) -> RoutineCoreResponse {
     error_response("user_presence_required", cause)
 }
 
-pub(crate) fn confirmation_reason(
+pub(crate) fn confirmation_target(
     request: &RoutineCoreRequest,
-) -> Result<Option<String>, BackgroundError> {
+) -> Result<Option<(&'static str, RoutineId)>, BackgroundError> {
     let (action, id) = match request.payload.as_ref() {
         Some(routine_core_request::Payload::Authorize(request)) => {
             ("authorize", &request.routine_id)
@@ -42,8 +42,42 @@ pub(crate) fn confirmation_reason(
         Some(routine_core_request::Payload::Run(request)) => ("run", &request.routine_id),
         _ => return Ok(None),
     };
-    let id = parse_id(id)?;
-    Ok(Some(format!("{action} Runlith routine {:?}", id.as_str())))
+    Ok(Some((action, parse_id(id)?)))
+}
+
+pub(crate) fn confirmation_reason(action: &str, definition: &RoutineDefinition) -> String {
+    let name: String = definition.name.chars().take(80).collect();
+    let objective: String = definition.objective.chars().take(120).collect();
+    let shortened = if objective == definition.objective {
+        ""
+    } else {
+        " (preview)"
+    };
+    format!(
+        "{action} Runlith routine {:?} {name:?}: {} every {}s, at most {} runs, objective {objective:?}{shortened}",
+        definition.id.as_str(),
+        definition.capability_scope.as_str(),
+        definition.interval_seconds,
+        definition.budget_max_runs,
+    )
+}
+
+fn local_authorizer() -> Result<String, BackgroundError> {
+    #[cfg(unix)]
+    {
+        Ok(format!(
+            "os:uid:{}",
+            ipc_transport::platform::unix::current_uid()
+        ))
+    }
+    #[cfg(windows)]
+    {
+        ipc_transport::platform::windows::current_user_sid()
+            .map(|sid| format!("os:sid:{sid}"))
+            .map_err(|error| BackgroundError::BackendFailure {
+                detail: error.to_string(),
+            })
+    }
 }
 
 pub(crate) fn map_error(error: &BackgroundError) -> RoutineCoreResponse {
@@ -129,7 +163,11 @@ pub fn dispatch<S: RoutineStorePort>(
                 Ok(v) => v,
                 Err(e) => return map_error(&e),
             };
-            match service.authorize(&id, &auth.authorizer_ref, now) {
+            let authorizer = match local_authorizer() {
+                Ok(authorizer) => authorizer,
+                Err(error) => return map_error(&error),
+            };
+            match service.authorize(&id, &authorizer, now) {
                 Ok(def) => RoutineCoreResponse {
                     payload: Some(routine_core_response::Payload::Record(record_response(
                         &def,

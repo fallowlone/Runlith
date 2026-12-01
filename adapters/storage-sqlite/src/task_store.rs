@@ -10,6 +10,7 @@
 //! writes elsewhere run in one SQLite transaction for storage consistency
 //! (not event atomicity).
 
+use std::cell::Cell;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -24,7 +25,7 @@ use crate::journal_store::{
     get_event as get_journal_event, insert_journal_event,
     list_events_for_project as list_journal_events_for_project,
     list_events_for_task as list_journal_events_for_task,
-    list_events_ordered as list_journal_events_ordered, require_envelope,
+    list_events_ordered as list_journal_events_ordered, require_envelope, verify_journal_chain,
 };
 use crate::migration::{migrate, schema_version, verify_foreign_keys};
 use crate::path_security::{prepare_database_path, verify_database_path};
@@ -33,6 +34,24 @@ use crate::path_security::{prepare_database_path, verify_database_path};
 /// tests use test-owned temporary files, never a user database.
 pub struct SqliteStore {
     connection: Connection,
+    verified_journal: Cell<Option<ReadSnapshot>>,
+    pub(crate) verified_security_audit: Cell<Option<ReadSnapshot>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadSnapshot {
+    data_version: i64,
+    local_changes: u64,
+}
+
+impl ReadSnapshot {
+    /// SQLite reads the main database cookie within this transaction's snapshot.
+    pub(crate) fn capture(connection: &Connection) -> StorageResult<Self> {
+        Ok(Self {
+            data_version: connection.query_row("PRAGMA main.data_version", [], |row| row.get(0))?,
+            local_changes: connection.total_changes(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +105,11 @@ impl SqliteStore {
         verify_foreign_keys(&connection)?;
         migrate(&mut connection)?;
         verify_database_path(&prepared)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            verified_journal: Cell::new(None),
+            verified_security_audit: Cell::new(None),
+        })
     }
 
     /// Current schema version of the open database.
@@ -767,7 +790,7 @@ impl SqliteStore {
 
     /// Lists a task's journal records in commit order.
     pub fn list_events_for_task(&self, task_id: &TaskId) -> StorageResult<Vec<JournalEvent>> {
-        list_journal_events_for_task(&self.connection, task_id)
+        self.read_journal(|connection| list_journal_events_for_task(connection, task_id))
     }
 
     /// Lists a project's journal records in commit order.
@@ -775,12 +798,27 @@ impl SqliteStore {
         &self,
         project_id: &ProjectId,
     ) -> StorageResult<Vec<JournalEvent>> {
-        list_journal_events_for_project(&self.connection, project_id)
+        self.read_journal(|connection| list_journal_events_for_project(connection, project_id))
     }
 
     /// Traverses the whole journal in commit order (oldest first).
     pub fn list_events_ordered(&self) -> StorageResult<Vec<JournalEvent>> {
-        list_journal_events_ordered(&self.connection)
+        self.read_journal(list_journal_events_ordered)
+    }
+
+    fn read_journal(
+        &self,
+        read: impl FnOnce(&Connection) -> StorageResult<Vec<JournalEvent>>,
+    ) -> StorageResult<Vec<JournalEvent>> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let snapshot = ReadSnapshot::capture(&transaction)?;
+        if self.verified_journal.get() != Some(snapshot) {
+            verify_journal_chain(&transaction)?;
+        }
+        let events = read(&transaction)?;
+        transaction.commit()?;
+        self.verified_journal.set(Some(snapshot));
+        Ok(events)
     }
 
     // -- internals ------------------------------------------------------

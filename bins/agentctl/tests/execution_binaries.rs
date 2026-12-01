@@ -881,6 +881,12 @@ fn detach_then_cancel_reaches_the_live_run() {
     assert!(run.status.success(), "detach starts: {}", stderr(&run));
     assert!(stdout(&run).contains("E-2"));
 
+    let repo = sandbox.repo.to_string_lossy();
+    let cleanup = || sandbox.agentctl(&["execution", "cleanup", "E-2", &repo]);
+    let refused = cleanup();
+    assert!(!refused.status.success());
+    assert!(stderr(&refused).contains("CONFLICT"));
+
     // The cancel flag registers synchronously with the accepted run, so
     // an immediate cancel deterministically signals the live background.
     let cancel = sandbox.agentctl(&["execution", "cancel", "E-2"]);
@@ -900,7 +906,7 @@ fn detach_then_cancel_reaches_the_live_run() {
         let status = sandbox.agentctl(&["execution", "status", "E-2"]);
         assert!(status.status.success());
         let out = stdout(&status);
-        if out.contains("CANCELLED") {
+        if out.contains("CANCELLED") && out.contains("live=false") {
             break;
         }
         if Instant::now() >= deadline {
@@ -922,6 +928,47 @@ fn detach_then_cancel_reaches_the_live_run() {
         "got {:?}",
         stdout(&again)
     );
+
+    let blocked = sandbox.agentctl(&["task", "block", "T-1", "retire cancelled workspace"]);
+    assert!(blocked.status.success(), "block: {}", stderr(&blocked));
+    let status = sandbox.agentctl(&["execution", "status", "E-2"]);
+    let output = stdout(&status);
+    let path = Path::new(
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix("workspace "))
+            .unwrap(),
+    );
+    assert!(path.is_dir());
+    let runtime_base = sandbox
+        .root
+        .join("data/ai-engineering-os/provider-environments-v2/claude-code");
+    let runtime = std::fs::read_dir(runtime_base)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(runtime.join("home").is_dir());
+    let marker = path.join("operator-keeps.txt");
+    std::fs::write(&marker, b"preserve local work").unwrap();
+    let refused = cleanup();
+    assert!(!refused.status.success());
+    assert_eq!(std::fs::read(&marker).unwrap(), b"preserve local work");
+    assert!(runtime.is_dir());
+    std::fs::remove_file(marker).unwrap();
+    let removed = cleanup();
+    assert!(removed.status.success(), "cleanup: {}", stderr(&removed));
+    assert!(stdout(&removed).contains(" REMOVED"));
+    assert!(!path.exists());
+    assert!(!runtime.exists());
+    let repeated = cleanup();
+    assert!(
+        repeated.status.success(),
+        "repeat cleanup: {}",
+        stderr(&repeated)
+    );
+    assert!(stdout(&repeated).contains(" ALREADY_REMOVED"));
 }
 
 #[test]
@@ -1974,8 +2021,25 @@ fn routine_define_authorize_run_cycle_through_shipped_binaries() {
         .to_owned();
     assert!(id.starts_with("rou_"), "id {id}");
 
-    // Author self-authorization refuses through the shipped CLI.
-    let refused = sandbox.agentctl(&["routine", "authorize", &id, "--authorizer", "agent-a"]);
+    let operator = format!("os:uid:{}", ipc_transport::platform::unix::current_uid());
+    let own = sandbox.agentctl(&[
+        "routine",
+        "define",
+        "--name",
+        "own",
+        "--objective",
+        "verify state",
+        "--interval",
+        "3600",
+        "--budget",
+        "2",
+        "--author",
+        &operator,
+    ]);
+    assert!(own.status.success(), "define: {}", stderr(&own));
+    let own = stdout(&own);
+    let own_id = own.split_whitespace().next().unwrap();
+    let refused = sandbox.agentctl(&["routine", "authorize", own_id, "--authorizer", "other"]);
     assert!(!refused.status.success(), "self-authorization must refuse");
     assert!(
         stderr(&refused).contains("self_authorization"),
@@ -1987,13 +2051,14 @@ fn routine_define_authorize_run_cycle_through_shipped_binaries() {
     let ran = sandbox.agentctl(&["routine", "run", &id]);
     assert!(!ran.status.success(), "proposed routine must not run");
 
-    let authorized = sandbox.agentctl(&["routine", "authorize", &id, "--authorizer", "operator"]);
+    let authorized = sandbox.agentctl(&["routine", "authorize", &id]);
     assert!(
         authorized.status.success(),
         "authorize: {}",
         stderr(&authorized)
     );
     assert!(stdout(&authorized).contains("AUTHORIZED"));
+    assert!(stdout(&authorized).contains(&operator));
 
     let ran = sandbox.agentctl(&["routine", "run", &id, "--evidence", "evidence:dogfood"]);
     assert!(ran.status.success(), "run: {}", stderr(&ran));

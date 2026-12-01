@@ -18,14 +18,14 @@ use ipc_contracts::proto::{
     task_authoring_core_response, task_core_request, task_core_response, AddDependencyRequest,
     ApplyHumanContinuationRequest, ApprovalDecision, CancelExecutionRequest,
     CreatePlanningTaskRequest, CreateProjectRequest, CreateTaskRequest, DecideApprovalRequest,
-    DecideHumanDecisionRequest, ExecutionCoreRequest, ExecutionCoreResponse, GetApprovalRequest,
-    GetExecutionRequest, GetHumanDecisionRequest, GetProjectRequest, GetTaskRequest,
-    HumanContinuationDecision, HumanDecisionCoreRequest, HumanDecisionCoreResponse,
-    HumanDecisionDto, LifecycleRequest, ListDependenciesRequest, ListHumanDecisionsRequest,
-    ListProjectsRequest, ListTasksForProjectRequest, PlanningContext, PlanningCoreRequest,
-    PolicyCoreRequest, PolicyCoreResponse, ResumeExecutionRequest, RunExecutionRequest,
-    TakeoverAuthoredField, TakeoverRecordDto, TaskAuthoringCoreRequest, TaskCoreRequest,
-    TaskCoreResponse, TaskLifecycleOp, TriggerPlanningRequest,
+    DecideHumanDecisionRequest, ExecutionCoreRequest, ExecutionCoreResponse,
+    ExecutionWorkspaceRequest, GetApprovalRequest, GetExecutionRequest, GetHumanDecisionRequest,
+    GetProjectRequest, GetTaskRequest, HumanContinuationDecision, HumanDecisionCoreRequest,
+    HumanDecisionCoreResponse, HumanDecisionDto, LifecycleRequest, ListDependenciesRequest,
+    ListHumanDecisionsRequest, ListProjectsRequest, ListTasksForProjectRequest, PlanningContext,
+    PlanningCoreRequest, PolicyCoreRequest, PolicyCoreResponse, ResumeExecutionRequest,
+    RunExecutionRequest, TakeoverAuthoredField, TakeoverRecordDto, TaskAuthoringCoreRequest,
+    TaskCoreRequest, TaskCoreResponse, TaskLifecycleOp, TriggerPlanningRequest,
 };
 
 mod vault;
@@ -74,6 +74,8 @@ async fn main() -> ExitCode {
             );
             eprintln!("  agentctl execution status <execution-id>");
             eprintln!("  agentctl execution cancel <execution-id>");
+            eprintln!("  agentctl execution cleanup <execution-id> <repository-path>");
+            eprintln!("  agentctl execution resolve-workspace <execution-id> <repository-path>");
             eprintln!(
                 "  agentctl execution resume <execution-id> <repository-path> [--ref <name>] [--rev <R>]"
             );
@@ -1811,12 +1813,14 @@ const STATUS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 const RUN_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(420);
 
 fn usage_execution() -> ExitCode {
-    eprintln!("usage: agentctl execution <run|status|cancel|resume> ...");
+    eprintln!("usage: agentctl execution <run|status|cancel|resume|cleanup|resolve-workspace> ...");
     eprintln!(
         "  agentctl execution run <task-id> <repository-path> [--rev <R>] [--ref <name>] [--execution <E>] [--attempt <A>] [--detach]"
     );
     eprintln!("  agentctl execution status <execution-id>");
     eprintln!("  agentctl execution cancel <execution-id>");
+    eprintln!("  agentctl execution cleanup <execution-id> <repository-path>");
+    eprintln!("  agentctl execution resolve-workspace <execution-id> <repository-path>");
     eprintln!(
         "  agentctl execution resume <execution-id> <repository-path> [--ref <name>] [--rev <R>]"
     );
@@ -1958,6 +1962,23 @@ fn execution_action(args: &[String]) -> Result<ExecutionAction, ()> {
                         execution_id: execution_id.clone(),
                     },
                 )),
+            }))
+        }
+        "cleanup" | "resolve-workspace" => {
+            let [_, execution_id, repository_path] = args else {
+                return Err(());
+            };
+            let request = ExecutionWorkspaceRequest {
+                execution_id: execution_id.clone(),
+                repository_path: agentctl::resolve_repository_path(repository_path),
+            };
+            let payload = if verb == "cleanup" {
+                execution_core_request::Payload::Cleanup(request)
+            } else {
+                execution_core_request::Payload::ResolveWorkspace(request)
+            };
+            Ok(ExecutionAction::Once(ExecutionCoreRequest {
+                payload: Some(payload),
             }))
         }
         "resume" => {
@@ -2282,6 +2303,26 @@ fn print_execution_response(response: &ExecutionCoreResponse, direct: bool) -> E
             if !cancel.detail.is_empty() {
                 println!("{}", agentctl::terminal_field(&cancel.detail));
             }
+            ExitCode::SUCCESS
+        }
+        Some(
+            payload @ (execution_core_response::Payload::Cleanup(workspace)
+            | execution_core_response::Payload::ResolveWorkspace(workspace)),
+        ) => {
+            let state = match (
+                matches!(payload, execution_core_response::Payload::Cleanup(_)),
+                workspace.already_applied,
+            ) {
+                (true, true) => "ALREADY_REMOVED",
+                (true, false) => "REMOVED",
+                (false, true) => "ALREADY_RESOLVED",
+                (false, false) => "RESOLVED",
+            };
+            println!(
+                "workspace {} execution {} {state}",
+                agentctl::terminal_field(&workspace.workspace_id),
+                agentctl::terminal_field(&workspace.execution_id)
+            );
             ExitCode::SUCCESS
         }
         Some(execution_core_response::Payload::Error(error)) => {

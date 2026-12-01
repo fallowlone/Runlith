@@ -2728,7 +2728,7 @@ pub fn format_memory_response(response: &MemoryCoreResponse) -> Result<String, S
     }
 }
 
-pub const ROUTINE_USAGE: &str = "usage: agentctl routine <define|authorize|disable|get|run|tick|list> ...\n  define --name <n> --objective <text> --interval <seconds> --scope READ_ONLY --budget <n> --author <ref>\n  authorize <rou_id> --authorizer <ref> | disable <rou_id> | get <rou_id> | run <rou_id> [--evidence <ref>] | tick [--evidence <ref>] | list\n  agentctl daemon <start|status|stop>";
+pub const ROUTINE_USAGE: &str = "usage: agentctl routine <define|authorize|disable|get|run|tick|list> ...\n  define --name <n> --objective <text> --interval <seconds> --scope READ_ONLY --budget <n> --author <ref>\n  authorize <rou_id> | disable <rou_id> | get <rou_id> | run <rou_id> [--evidence <ref>] | tick [--evidence <ref>] | list\n  agentctl daemon <start|status|stop>";
 
 pub fn parse_routine_args(args: &[String]) -> Result<RoutineCoreRequest, String> {
     use ipc_contracts::proto::{
@@ -2760,7 +2760,7 @@ pub fn parse_routine_args(args: &[String]) -> Result<RoutineCoreRequest, String>
         "authorize" => routine_core_request::Payload::Authorize(RoutineAuthorizeRequest {
             routine_id: args.get(1).cloned().ok_or_else(usage)?,
             authorizer_ref: flag_value(args, "--authorizer")
-                .ok_or_else(usage)?
+                .unwrap_or_default()
                 .to_owned(),
             now_millis: now_millis(),
         }),

@@ -1132,14 +1132,14 @@ fn tampered_chain_fails_closed_on_every_read_path() {
     let db = TestDb::new("hash-chain-tamper");
     let mut store = db.open();
     claimed_task_journal(&mut store);
-    drop(store);
+    let before = store.list_events_ordered().unwrap();
+    assert_eq!(store.list_events_ordered().unwrap(), before);
     db.raw()
         .execute_batch(
             "DROP TRIGGER IF EXISTS event_journal_no_update;
              UPDATE event_journal SET reason = 'forged' WHERE seq = 1;",
         )
         .unwrap();
-    let store = db.open();
     assert!(matches!(
         store.list_events_ordered(),
         Err(StorageError::Corrupt(_))

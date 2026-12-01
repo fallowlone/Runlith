@@ -1,5 +1,7 @@
 //! Append-oriented Security Audit persistence (TASK-0066).
 
+use std::collections::BTreeMap;
+
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use security_audit::{
     AuditCapability, NewSecurityAuditRecord, SecurityAuditAuthor, SecurityAuditError,
@@ -8,6 +10,7 @@ use security_audit::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::task_store::ReadSnapshot;
 use crate::{SqliteStore, StorageError, StorageResult};
 
 pub(crate) const GENESIS_HASH: &str =
@@ -27,89 +30,24 @@ impl SqliteStore {
     }
 
     pub fn list_security_audit_ordered(&self) -> StorageResult<Vec<SecurityAuditRecord>> {
-        let transaction = self.connection().unchecked_transaction()?;
-        let mut statement = transaction.prepare(
-            "SELECT seq, record_version, event_type, author, outcome, occurred_at_ms,
-                    correlation_id, causation_id, operation_id, task_id, execution_id,
-                    attempt_id, subject_kind, subject_id, policy_fingerprint, rule_id,
-                    reason_code, approval_request_id, previous_hash, record_hash
-             FROM security_audit ORDER BY seq",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(RawAuditRow {
-                seq: row.get(0)?,
-                record_version: row.get(1)?,
-                event_type: row.get(2)?,
-                author: row.get(3)?,
-                outcome: row.get(4)?,
-                occurred_at_ms: row.get(5)?,
-                correlation_id: row.get(6)?,
-                causation_id: row.get(7)?,
-                operation_id: row.get(8)?,
-                task_id: row.get(9)?,
-                execution_id: row.get(10)?,
-                attempt_id: row.get(11)?,
-                subject_kind: row.get(12)?,
-                subject_id: row.get(13)?,
-                policy_fingerprint: row.get(14)?,
-                rule_id: row.get(15)?,
-                reason_code: row.get(16)?,
-                approval_request_id: row.get(17)?,
-                previous_hash: row.get(18)?,
-                record_hash: row.get(19)?,
-            })
-        })?;
-        let raws = rows.collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
+        self.read_security_audit(None)
+    }
 
-        let mut records = Vec::with_capacity(raws.len());
-        let mut expected_previous = GENESIS_HASH.to_owned();
-        for raw in raws {
-            if raw.record_version != SECURITY_AUDIT_RECORD_VERSION {
-                return Err(StorageError::Corrupt(format!(
-                    "unsupported security audit record version {}",
-                    raw.record_version
-                )));
-            }
-            if raw.previous_hash != expected_previous {
-                return Err(StorageError::Corrupt(format!(
-                    "security audit chain mismatch at seq {}",
-                    raw.seq
-                )));
-            }
-            let fact = raw.to_fact(&transaction)?;
-            let expected_hash = hash_record(raw.seq, &raw.previous_hash, &fact);
-            if raw.record_hash != expected_hash {
-                return Err(StorageError::Corrupt(format!(
-                    "security audit hash mismatch at seq {}",
-                    raw.seq
-                )));
-            }
-            expected_previous.clone_from(&raw.record_hash);
-            records.push(SecurityAuditRecord {
-                id: SecurityAuditId::from_seq(raw.seq).map_err(map_audit_corruption)?,
-                seq: raw.seq,
-                fact,
-                previous_hash: raw.previous_hash,
-                record_hash: raw.record_hash,
-            });
-        }
-        let (head_seq, head_hash): (i64, String) = transaction.query_row(
-            "SELECT seq, record_hash FROM security_audit_head WHERE singleton = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let observed_seq = records.last().map_or(0, |record| record.seq);
-        let observed_hash = records
-            .last()
-            .map_or(GENESIS_HASH, |record| record.record_hash.as_str());
-        if head_seq != observed_seq || head_hash != observed_hash {
-            return Err(StorageError::Corrupt(
-                "security audit head does not match persisted chain".to_owned(),
-            ));
-        }
+    fn read_security_audit(
+        &self,
+        correlation_id: Option<&str>,
+    ) -> StorageResult<Vec<SecurityAuditRecord>> {
+        let transaction = self.connection().unchecked_transaction()?;
+        let snapshot = ReadSnapshot::capture(&transaction)?;
+        let verify = self.verified_security_audit.get() != Some(snapshot);
+        let filter = correlation_id.filter(|_| !verify);
+        let records = read_audit_rows(&transaction, filter, verify)?;
         transaction.commit()?;
-        Ok(records)
+        self.verified_security_audit.set(Some(snapshot));
+        Ok(records
+            .into_iter()
+            .filter(|record| correlation_id.is_none_or(|id| record.fact.correlation_id == id))
+            .collect())
     }
 
     pub fn list_security_audit_by_correlation(
@@ -124,12 +62,139 @@ impl SqliteStore {
                 "invalid security audit correlation_id".to_owned(),
             ));
         }
-        Ok(self
-            .list_security_audit_ordered()?
-            .into_iter()
-            .filter(|record| record.fact.correlation_id == correlation_id)
-            .collect())
+        self.read_security_audit(Some(correlation_id))
     }
+}
+
+fn read_audit_rows(
+    connection: &Connection,
+    correlation_id: Option<&str>,
+    verify: bool,
+) -> StorageResult<Vec<SecurityAuditRecord>> {
+    let filter = if correlation_id.is_some() {
+        " WHERE correlation_id = ?1"
+    } else {
+        ""
+    };
+    let mut capabilities = read_audit_capabilities(connection, correlation_id)?;
+    let mut statement = connection.prepare(&format!(
+        "SELECT seq, record_version, event_type, author, outcome, occurred_at_ms,
+                    correlation_id, causation_id, operation_id, task_id, execution_id,
+                    attempt_id, subject_kind, subject_id, policy_fingerprint, rule_id,
+                    reason_code, approval_request_id, previous_hash, record_hash
+             FROM security_audit{filter} ORDER BY seq",
+    ))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(correlation_id), |row| {
+        Ok(RawAuditRow {
+            seq: row.get(0)?,
+            record_version: row.get(1)?,
+            event_type: row.get(2)?,
+            author: row.get(3)?,
+            outcome: row.get(4)?,
+            occurred_at_ms: row.get(5)?,
+            correlation_id: row.get(6)?,
+            causation_id: row.get(7)?,
+            operation_id: row.get(8)?,
+            task_id: row.get(9)?,
+            execution_id: row.get(10)?,
+            attempt_id: row.get(11)?,
+            subject_kind: row.get(12)?,
+            subject_id: row.get(13)?,
+            policy_fingerprint: row.get(14)?,
+            rule_id: row.get(15)?,
+            reason_code: row.get(16)?,
+            approval_request_id: row.get(17)?,
+            previous_hash: row.get(18)?,
+            record_hash: row.get(19)?,
+        })
+    })?;
+    let mut records = Vec::new();
+    let mut expected_previous = GENESIS_HASH.to_owned();
+    for raw in rows {
+        let raw = raw?;
+        if raw.record_version != SECURITY_AUDIT_RECORD_VERSION {
+            return Err(StorageError::Corrupt(format!(
+                "unsupported security audit record version {}",
+                raw.record_version
+            )));
+        }
+        if verify && raw.previous_hash != expected_previous {
+            return Err(StorageError::Corrupt(format!(
+                "security audit chain mismatch at seq {}",
+                raw.seq
+            )));
+        }
+        let fact = raw.to_fact(capabilities.remove(&raw.seq).unwrap_or_default())?;
+        if verify && raw.record_hash != hash_record(raw.seq, &raw.previous_hash, &fact) {
+            return Err(StorageError::Corrupt(format!(
+                "security audit hash mismatch at seq {}",
+                raw.seq
+            )));
+        }
+        if verify {
+            expected_previous.clone_from(&raw.record_hash);
+        }
+        records.push(SecurityAuditRecord {
+            id: SecurityAuditId::from_seq(raw.seq).map_err(map_audit_corruption)?,
+            seq: raw.seq,
+            fact,
+            previous_hash: raw.previous_hash,
+            record_hash: raw.record_hash,
+        });
+    }
+    if !capabilities.is_empty() {
+        return Err(StorageError::Corrupt(
+            "security audit has orphaned capabilities".to_owned(),
+        ));
+    }
+    if verify {
+        let (head_seq, head_hash): (i64, String) = connection.query_row(
+            "SELECT seq, record_hash FROM security_audit_head WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let observed_seq = records.last().map_or(0, |record| record.seq);
+        let observed_hash = records
+            .last()
+            .map_or(GENESIS_HASH, |record| record.record_hash.as_str());
+        if head_seq != observed_seq || head_hash != observed_hash {
+            return Err(StorageError::Corrupt(
+                "security audit head does not match persisted chain".to_owned(),
+            ));
+        }
+    }
+    Ok(records)
+}
+
+fn read_audit_capabilities(
+    connection: &Connection,
+    correlation_id: Option<&str>,
+) -> StorageResult<BTreeMap<i64, Vec<AuditCapability>>> {
+    let source = if correlation_id.is_some() {
+        "security_audit_capabilities JOIN security_audit ON seq = audit_seq
+         WHERE correlation_id = ?1"
+    } else {
+        "security_audit_capabilities"
+    };
+    let mut statement = connection.prepare(&format!(
+        "SELECT audit_seq, capability_kind, workspace, scope FROM {source} ORDER BY audit_seq, position"
+    ))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(correlation_id), |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get(2)?,
+            row.get(3)?,
+        ))
+    })?;
+    let mut grouped = BTreeMap::<_, Vec<_>>::new();
+    for row in rows {
+        let (sequence, kind, workspace, scope) = row?;
+        let capability =
+            AuditCapability::parse(&kind, workspace, scope).map_err(map_audit_corruption)?;
+        grouped.entry(sequence).or_default().push(capability);
+    }
+    Ok(grouped)
 }
 
 pub(crate) fn append_security_audit_in_transaction(
@@ -246,7 +311,7 @@ struct RawAuditRow {
 }
 
 impl RawAuditRow {
-    fn to_fact(&self, connection: &Connection) -> StorageResult<NewSecurityAuditRecord> {
+    fn to_fact(&self, capabilities: Vec<AuditCapability>) -> StorageResult<NewSecurityAuditRecord> {
         if self.occurred_at_ms < 0 {
             return Err(StorageError::Corrupt(
                 "negative security audit timestamp".to_owned(),
@@ -264,20 +329,6 @@ impl RawAuditRow {
                 ))
             }
         };
-        let mut statement = connection.prepare(
-            "SELECT capability_kind, workspace, scope
-             FROM security_audit_capabilities WHERE audit_seq = ?1 ORDER BY position",
-        )?;
-        let capability_rows = statement.query_map(params![self.seq], |row| {
-            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
-        })?;
-        let mut capabilities = Vec::new();
-        for row in capability_rows {
-            let (kind, workspace, scope): (String, Option<String>, String) = row?;
-            capabilities.push(
-                AuditCapability::parse(&kind, workspace, scope).map_err(map_audit_corruption)?,
-            );
-        }
         NewSecurityAuditRecord {
             event: SecurityAuditEvent::parse(&self.event_type).map_err(map_audit_corruption)?,
             author: SecurityAuditAuthor::parse(&self.author).map_err(map_audit_corruption)?,

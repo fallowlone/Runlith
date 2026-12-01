@@ -20,7 +20,7 @@ message RoutineDefineRequest {
 
 message RoutineAuthorizeRequest {
   string routine_id = 1;
-  string authorizer_ref = 2;
+  string authorizer_ref = 2; // Legacy field. The daemon records the confirmed local OS principal.
   uint64 now_millis = 3;
 }
 

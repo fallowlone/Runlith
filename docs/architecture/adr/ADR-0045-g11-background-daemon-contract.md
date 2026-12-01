@@ -57,6 +57,10 @@ execution never relies on prompt instructions as its security boundary.
   never runs (B-1).
 - AUTHORIZE: `PROPOSED -> AUTHORIZED` only by an authorizer different
   from `author_ref` (B-2, INV-029 analogue). Self-authorization refuses.
+  IPC authorization records the local OS principal after fresh
+  confirmation. The prompt shows the durable definition's name, scope,
+  interval, budget, and objective preview. A definition changed during
+  confirmation requires fresh confirmation.
 - DISABLE: `AUTHORIZED|PROPOSED -> DISABLED` (terminal for scheduling;
   history retained).
 - EXHAUST: when `runs_completed == budget_max_runs`, state becomes

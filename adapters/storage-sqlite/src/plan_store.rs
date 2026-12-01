@@ -25,6 +25,7 @@ use crate::human_decision_store::{
 };
 use crate::journal_store::{
     insert_journal_event, list_events_for_task, require_canonical_sha256, require_envelope,
+    verify_journal_chain,
 };
 use crate::plan_cost_store::load_plan_cost_receipt;
 use crate::plan_guardrail_store::{require_evidence_key, reset_rejections};
@@ -415,9 +416,14 @@ impl crate::task_store::SqliteStore {
             )?;
         }
 
+        let mut verified_child_journal = false;
         for child in child_tasks {
             require_child_materialization(child, &lineage.parent_task_ref, changeset)?;
             if let Some(existing) = load_task(&transaction, child.task.id())? {
+                if !verified_child_journal {
+                    verify_journal_chain(&transaction)?;
+                    verified_child_journal = true;
+                }
                 // Fail closed: an existing Task id is reused only for an
                 // exact idempotent retry of the same materialization — same
                 // provenance, same causation (accepted proposal hash), and

@@ -39,6 +39,7 @@ pub(crate) fn get_event(
         .transpose()
 }
 
+/// Scoped read after the caller has verified the transaction's journal chain.
 pub(crate) fn list_events_for_task(
     connection: &Connection,
     task_id: &TaskId,
@@ -66,9 +67,6 @@ fn list_events(
     sql: &str,
     params: impl rusqlite::Params,
 ) -> StorageResult<Vec<JournalEvent>> {
-    // Full-journal scan even for task/project-filtered reads: a filtered
-    // subset cannot prove the chain, and a break anywhere is evidence loss.
-    verify_journal_chain(connection)?;
     let mut statement = connection.prepare(sql)?;
     let rows = statement.query_map(params, JournalRow::read)?;
     let mut events = Vec::new();

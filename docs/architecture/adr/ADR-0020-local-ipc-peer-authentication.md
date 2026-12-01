@@ -132,6 +132,12 @@ primary authentication authority.
 
 ### 6. Windows first-frame staging
 
+The client reads the owner SID from the connected named pipe's security
+descriptor before sending its first frame. The daemon explicitly sets
+the pipe owner to its process-user SID. A first-instance collision is
+reported as already running only after a connection passes that same
+owner check. The client's OS principal remains the endpoint boundary.
+
 Pipe impersonation attaches to data already read, so the server reads
 exactly one bounded frame first under a strict staged boundary:
 

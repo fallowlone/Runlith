@@ -66,8 +66,9 @@ use evaluation::{
 use ipc_contracts::proto::{
     execution_core_request, execution_core_response, AttemptView, BusinessError, BusinessErrorCode,
     CancelExecutionRequest, CancelExecutionResponse, ExecutionCoreRequest, ExecutionCoreResponse,
-    GetExecutionRequest, GetExecutionResponse, ResumeExecutionRequest, ResumeExecutionResponse,
-    RunExecutionRequest, RunExecutionResponse,
+    ExecutionWorkspaceRequest, ExecutionWorkspaceResponse, GetExecutionRequest,
+    GetExecutionResponse, ResumeExecutionRequest, ResumeExecutionResponse, RunExecutionRequest,
+    RunExecutionResponse,
 };
 use scheduler::OrchestrationOutcome;
 use task_domain::{TaskId, TaskState};
@@ -288,7 +289,7 @@ impl From<String> for CandidateError {
 }
 
 /// Bound for server-local path inputs on the wire (repository paths).
-const MAX_PATH_LEN: usize = 4096;
+pub(crate) const MAX_PATH_LEN: usize = 4096;
 
 /// Bound for revision-request inputs on the wire.
 const MAX_REVISION_LEN: usize = 1024;
@@ -319,7 +320,7 @@ pub struct LiveOwnerToken(u64);
 #[derive(Debug, Clone)]
 struct LiveOwner {
     token: LiveOwnerToken,
-    flag: provider_claude::CancelFlag,
+    flag: Option<provider_claude::CancelFlag>,
 }
 
 /// Per-execution live-run ownership owned by the composition root
@@ -354,6 +355,14 @@ impl CancelRegistry {
         &self,
         execution: &ExecutionId,
         flag: provider_claude::CancelFlag,
+    ) -> Option<LiveOwnerToken> {
+        self.claim(execution, Some(flag))
+    }
+
+    fn claim(
+        &self,
+        execution: &ExecutionId,
+        flag: Option<provider_claude::CancelFlag>,
     ) -> Option<LiveOwnerToken> {
         let token = LiveOwnerToken(OWNER_COUNTER.fetch_add(1, Ordering::SeqCst));
         if let Ok(mut inner) = self.inner.lock() {
@@ -395,9 +404,11 @@ impl CancelRegistry {
     /// Whether a background run is currently registered for `execution`.
     #[must_use]
     pub fn is_live(&self, execution: &ExecutionId) -> bool {
-        self.inner
-            .lock()
-            .is_ok_and(|inner| inner.contains_key(execution.as_str()))
+        self.inner.lock().is_ok_and(|inner| {
+            inner
+                .get(execution.as_str())
+                .is_some_and(|owner| owner.flag.is_some())
+        })
     }
 
     /// Signals the live run for `execution`. Returns false when no live
@@ -407,14 +418,14 @@ impl CancelRegistry {
     /// replace the entry, so a `LIVE_SIGNALLED` report always names the
     /// provider path that actually observes the signal.
     pub fn signal(&self, execution: &ExecutionId) -> bool {
-        let flag = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|inner| inner.get(execution.as_str()).cloned());
+        let flag = self.inner.lock().ok().and_then(|inner| {
+            inner
+                .get(execution.as_str())
+                .and_then(|owner| owner.flag.clone())
+        });
         match flag {
-            Some(owner) => {
-                owner.flag.cancel();
+            Some(flag) => {
+                flag.cancel();
                 true
             }
             None => false,
@@ -430,10 +441,15 @@ impl CancelRegistry {
         let owners = self
             .inner
             .lock()
-            .map(|inner| inner.values().cloned().collect::<Vec<_>>())
+            .map(|inner| {
+                inner
+                    .values()
+                    .filter_map(|owner| owner.flag.clone())
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
-        for owner in &owners {
-            owner.flag.cancel();
+        for flag in &owners {
+            flag.cancel();
         }
         owners.len()
     }
@@ -487,12 +503,8 @@ pub struct ExecutionComposition {
     /// maps here, so a client cannot turn the daemon into an arbitrary
     /// process launcher.
     provider_executable: Option<PathBuf>,
-    /// Composition-owned override for the binary the candidate-input
-    /// evaluator re-execs (see
-    /// `CandidateInputEvaluator::evaluator_executable_override`). `None`
-    /// (every production composition) resolves the real running `agentd`
-    /// binary via `current_exe()`. Never client-supplied.
-    candidate_evaluator_executable_override: Option<PathBuf>,
+    /// Private daemon-owned helper copy or fixture executable.
+    candidate_evaluator_executable_override: Option<Result<PathBuf, String>>,
     /// Retained background provider runs (F17). The serve loop never
     /// blocks on provider time, but the handles are kept here — never
     /// silently detached — and joined on daemon shutdown so in-flight
@@ -574,7 +586,17 @@ impl ExecutionComposition {
     #[cfg(test)]
     #[must_use]
     fn with_candidate_evaluator_executable_override(mut self, path: PathBuf) -> Self {
-        self.candidate_evaluator_executable_override = Some(path);
+        self.candidate_evaluator_executable_override = Some(Ok(path));
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pin_candidate_evaluator(mut self) -> Self {
+        self.candidate_evaluator_executable_override = Some(
+            std::env::current_exe()
+                .map_err(|error| error.to_string())
+                .and_then(|path| pin_candidate_helper(&path, &self.db_path)),
+        );
         self
     }
 
@@ -1275,6 +1297,9 @@ impl EvaluationPort for CandidateInputEvaluator {
     }
 
     fn revalidate_before_completion(&self, request: &EvaluationRequest) -> EvaluationResult<()> {
+        let _candidate = self
+            .candidate_cycle(&request.execution_id)
+            .map_err(evaluation::EvaluationError::new)?;
         let result = self.revalidate_candidate_completion(request);
         if let Err(CandidateError::Other(_)) = &result {
             // Infrastructure/precondition error: journal only (no invalidation).
@@ -1285,6 +1310,15 @@ impl EvaluationPort for CandidateInputEvaluator {
 }
 
 impl CandidateInputEvaluator {
+    fn candidate_cycle(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<storage_sqlite::ExecutionCycleGuard, String> {
+        storage_sqlite::SqliteStore::open(&self.db_path)
+            .and_then(|store| store.try_acquire_candidate_cycle(execution_id))
+            .map_err(|error| format!("candidate cycle unavailable: {error}"))?
+            .ok_or_else(|| "candidate cycle is already active".to_owned())
+    }
     fn check_cancelled(&self) -> Result<(), CheckError> {
         check_candidate_cancelled(self.cancel.as_ref())
     }
@@ -1363,6 +1397,7 @@ impl CandidateInputEvaluator {
     }
 
     fn evaluate_candidate(&self, request: &EvaluationRequest) -> Result<EvaluationVerdict, String> {
+        let _candidate = self.candidate_cycle(&request.execution_id)?;
         let result = self.evaluate_candidate_inner(request);
         if let Err(error) = &result {
             match error {
@@ -1545,22 +1580,36 @@ impl CandidateInputEvaluator {
         let selector = requirements
             .first()
             .ok_or_else(|| "candidate selector missing".to_owned())?;
-        match store.record_candidate_selection(
-            request.task_id.as_str(),
-            request.execution_id.as_str(),
-            request.attempt_id.as_str(),
-            &invocation_id,
-            &base.base_revision,
-            candidate_oid,
-            &selector.requirement_revision,
-            base.policy.revision(),
-            base.policy.fingerprint(),
-            &selector.criterion_id,
-            &selector.selector,
-            &selector.path,
-            &selector.literal,
-            now_millis(),
-        ) {
+        let selection = store
+            .record_candidate_selection(
+                request.task_id.as_str(),
+                request.execution_id.as_str(),
+                request.attempt_id.as_str(),
+                &invocation_id,
+                &base.base_revision,
+                candidate_oid,
+                &selector.requirement_revision,
+                base.policy.revision(),
+                base.policy.fingerprint(),
+                &selector.criterion_id,
+                &selector.selector,
+                &selector.path,
+                &selector.literal,
+                now_millis(),
+            )
+            .and_then(|selection| {
+                if selection == storage_sqlite::CandidateSelectionOutcome::Incomplete {
+                    store.recover_candidate_selection(
+                        request.execution_id.as_str(),
+                        request.attempt_id.as_str(),
+                        &invocation_id,
+                        now_millis(),
+                    )
+                } else {
+                    Ok(selection)
+                }
+            });
+        match selection {
             Ok(storage_sqlite::CandidateSelectionOutcome::Recorded) => {
                 // New operation recorded; continue with validation.
             }
@@ -3858,6 +3907,24 @@ pub fn dispatch_execution(
         Some(execution_core_request::Payload::Cancel(req)) => {
             (handle_cancel(composition, req), None)
         }
+        Some(execution_core_request::Payload::Cleanup(req)) => {
+            let response = match operate_on_workspace(composition, req, WorkspaceAction::Cleanup) {
+                Ok(result) => ExecutionCoreResponse {
+                    payload: Some(execution_core_response::Payload::Cleanup(result)),
+                },
+                Err((code, detail)) => exec_error(code, detail),
+            };
+            (response, None)
+        }
+        Some(execution_core_request::Payload::ResolveWorkspace(req)) => {
+            let response = match operate_on_workspace(composition, req, WorkspaceAction::Resolve) {
+                Ok(result) => ExecutionCoreResponse {
+                    payload: Some(execution_core_response::Payload::ResolveWorkspace(result)),
+                },
+                Err((code, detail)) => exec_error(code, detail),
+            };
+            (response, None)
+        }
         None => (
             exec_error(BusinessErrorCode::Internal, "empty execution request"),
             None,
@@ -4117,7 +4184,8 @@ fn run_background_inner(
             capture: candidate_capture,
             evaluator_executable_override: composition
                 .candidate_evaluator_executable_override
-                .clone(),
+                .clone()
+                .transpose()?,
             current_policy_fingerprint: current_policy.clone(),
         })
     } else {
@@ -4181,6 +4249,50 @@ fn run_background_inner(
         effect_git,
         capture_work,
     )
+}
+
+#[cfg(target_os = "macos")]
+fn pin_candidate_helper(source: &Path, db_path: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = db_path
+        .parent()
+        .ok_or("candidate helper requires a private data directory")?;
+    let directory = parent.join("candidate-helper");
+    crate::data_dir::ensure_data_dir(&directory).map_err(|error| error.to_string())?;
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+    let staging = directory.join(format!(".staging-{:032x}", u128::from_le_bytes(random)));
+    let target = directory.join("agentd");
+    let copied = (|| {
+        std::fs::copy(source, &staging)?;
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o500))?;
+        std::fs::rename(&staging, &target)?;
+        std::fs::canonicalize(&target)
+    })();
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    copied.map_err(|error: std::io::Error| format!("candidate helper cannot be pinned: {error}"))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn candidate_helper_copy_survives_replacement_of_the_installed_executable() {
+    let staging = tempfile::tempdir().unwrap();
+    let installed = staging.path().join("installed-agentd");
+    std::fs::copy(std::env::current_exe().unwrap(), &installed).unwrap();
+    let helper = pin_candidate_helper(&installed, &staging.path().join("state.sqlite3")).unwrap();
+    std::fs::remove_file(&installed).unwrap();
+    std::fs::write(&installed, b"later installation").unwrap();
+    let response = std::process::Command::new(helper)
+        .arg("--list")
+        .output()
+        .unwrap();
+    assert!(response.status.success(), "{response:?}");
+    assert!(
+        String::from_utf8_lossy(&response.stdout).contains("candidate_helper::tests::subprocess")
+    );
 }
 
 /// Persists a governed child exit before returning the rest of the cycle.
@@ -4473,31 +4585,29 @@ fn start_run(
     if let Err((code, detail)) = background_setup_preflight(composition, task.as_ref()) {
         return (exec_error(code, detail), None);
     }
+    // Cancel and resume share the live slot before the entry becomes durable.
+    let cancel = provider_claude::CancelFlag::fresh();
+    let Some(owner) = composition.cancels.try_claim(&execution_id, cancel.clone()) else {
+        return (
+            exec_error(
+                BusinessErrorCode::Conflict,
+                "execution already owns a live operation",
+            ),
+            None,
+        );
+    };
+    let release = ReleaseLiveOwner {
+        registry: &composition.cancels,
+        execution_id: &execution_id,
+        owner,
+    };
     match orchestration.enter_from_current_plan(&planning, &task_id, ids) {
         Ok(PlannedExecutionEntryOutcome::Entered {
             entry: ExecutionEntry::Runnable(work),
             ..
         }) => {
-            // Exclusive live ownership (TASK-0056, G5 B-CR): the run owns
-            // the live provider/cancellation lifecycle only after winning
-            // the atomic claim. A live owner for the same execution can
-            // only exist when the execution already committed elsewhere,
-            // which `enter_execution` refuses first — so a lost claim here
-            // is unreachable in practice and fails closed without touching
-            // the current owner's entry or spawning a competing run.
-            let cancel = provider_claude::CancelFlag::fresh();
-            let Some(owner) = composition.cancels.try_claim(&execution_id, cancel.clone()) else {
-                return (
-                    exec_error(
-                        BusinessErrorCode::Conflict,
-                        format!(
-                            "execution {} already has a live run; status shows the owner",
-                            truncate_id(execution_id.as_str())
-                        ),
-                    ),
-                    None,
-                );
-            };
+            // BackgroundJob now owns release of this token, including spawn refusal.
+            std::mem::forget(release);
             let response = ExecutionCoreResponse {
                 payload: Some(execution_core_response::Payload::Run(
                     RunExecutionResponse {
@@ -4980,7 +5090,17 @@ fn background_setup_preflight(
     composition
         .provider_environment_base()
         .map_err(|detail| (BusinessErrorCode::Internal, detail))?;
-    let (Err(detail), Some(task)) = (&composition.candidate_git_executable, task) else {
+    let setup_failure = composition
+        .candidate_git_executable
+        .as_ref()
+        .err()
+        .or_else(|| {
+            composition
+                .candidate_evaluator_executable_override
+                .as_ref()
+                .and_then(|helper| helper.as_ref().err())
+        });
+    let (Some(detail), Some(task)) = (setup_failure, task) else {
         return Ok(());
     };
     let own_pin = task
@@ -5404,6 +5524,155 @@ fn attempt_outcome_name(outcome: Option<AttemptOutcome>) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceAction {
+    Cleanup,
+    Resolve,
+}
+
+fn operate_on_workspace(
+    composition: &ExecutionComposition,
+    request: ExecutionWorkspaceRequest,
+    action: WorkspaceAction,
+) -> Result<ExecutionWorkspaceResponse, (BusinessErrorCode, String)> {
+    let execution_id = ExecutionId::new(request.execution_id)
+        .map_err(|error| (BusinessErrorCode::InvalidArgument, error.to_string()))?;
+    let repository_path = &request.repository_path;
+    if repository_path.len() > MAX_PATH_LEN
+        || repository_path.contains('\0')
+        || !Path::new(repository_path).is_absolute()
+    {
+        return Err((
+            BusinessErrorCode::InvalidArgument,
+            "workspace operation requires an absolute repository path".to_owned(),
+        ));
+    }
+    let owner = composition
+        .cancels
+        .claim(&execution_id, None)
+        .ok_or_else(|| {
+            (
+                BusinessErrorCode::Conflict,
+                "execution already owns a live operation".to_owned(),
+            )
+        })?;
+    let _owner = ReleaseLiveOwner {
+        registry: &composition.cancels,
+        execution_id: &execution_id,
+        owner,
+    };
+    let corrupt =
+        |error: storage_sqlite::StorageError| (BusinessErrorCode::CorruptState, error.to_string());
+    let store = storage_sqlite::SqliteStore::open(&composition.db_path).map_err(corrupt)?;
+    let execution = store
+        .get_execution(&execution_id)
+        .map_err(corrupt)?
+        .ok_or_else(|| {
+            (
+                BusinessErrorCode::NotFound,
+                "execution does not exist".to_owned(),
+            )
+        })?;
+    let _cycle = store
+        .try_acquire_execution_cycle(&execution_id)
+        .map_err(corrupt)?
+        .ok_or_else(|| {
+            (
+                BusinessErrorCode::Conflict,
+                "execution still owns its workspace cycle".to_owned(),
+            )
+        })?;
+    let task = store
+        .get_task(execution.task_id())
+        .map_err(corrupt)?
+        .ok_or_else(|| {
+            (
+                BusinessErrorCode::CorruptState,
+                "workspace owner task is missing".to_owned(),
+            )
+        })?;
+    if action == WorkspaceAction::Cleanup
+        && task.state() != TaskState::Blocked
+        && !task.state().is_terminal()
+    {
+        return Err((
+            BusinessErrorCode::Conflict,
+            "cleanup requires a blocked or terminal task".to_owned(),
+        ));
+    }
+    if execution
+        .attempts()
+        .iter()
+        .any(agent_runtime::Attempt::is_open)
+        || store.has_active_takeover(task.id()).map_err(corrupt)?
+    {
+        return Err((
+            BusinessErrorCode::Conflict,
+            "workspace operation requires no open attempts or active takeover".to_owned(),
+        ));
+    }
+    let lease = store
+        .get_workspace_for_execution(&execution_id)
+        .map_err(|error| (BusinessErrorCode::CorruptState, error.to_string()))?
+        .ok_or_else(|| {
+            (
+                BusinessErrorCode::NotFound,
+                "execution has no managed workspace".to_owned(),
+            )
+        })?;
+    let root = ensure_managed_root(&composition.db_path)
+        .map_err(|detail| (BusinessErrorCode::Internal, detail))?;
+    let git = composition
+        .git_cli()
+        .map_err(|detail| (BusinessErrorCode::Internal, detail))?
+        .with_liveness(Arc::new(composition.tracker.clone()) as Arc<dyn workspace::OwnerLiveness>);
+    let mut workspace =
+        WorkspaceService::open(&composition.db_path, git, root, app_services::SystemClock)
+            .map_err(|error| (BusinessErrorCode::CorruptState, error.to_string()))?;
+    let workspace_error = |error: WorkspaceFailure| {
+        let code = match error {
+            WorkspaceFailure::NotRepository { .. }
+            | WorkspaceFailure::BareRepositoryUnsupported { .. } => {
+                BusinessErrorCode::InvalidArgument
+            }
+            WorkspaceFailure::StorageFailure { .. } => BusinessErrorCode::CorruptState,
+            _ => BusinessErrorCode::Conflict,
+        };
+        (code, error.to_string())
+    };
+    if action == WorkspaceAction::Resolve {
+        let already_resolved = workspace
+            .resolve_materialize_escalation(lease.id(), repository_path)
+            .map_err(workspace_error)?;
+        return Ok(ExecutionWorkspaceResponse {
+            execution_id: execution_id.to_string(),
+            workspace_id: lease.id().to_string(),
+            already_applied: already_resolved,
+        });
+    }
+    let cleaned = workspace
+        .cleanup_workspace(lease.id(), repository_path)
+        .map_err(workspace_error)?;
+    let runtime_base = composition
+        .provider_environment_base()
+        .map_err(|detail| (BusinessErrorCode::Internal, detail))?;
+    provider_claude::ProviderEnvironment::remove_worktree_state(
+        Path::new(cleaned.lease.worktree_ref()),
+        &runtime_base,
+    )
+    .map_err(|detail| {
+        (
+            BusinessErrorCode::Internal,
+            format!("workspace removed; provider environment cleanup is pending: {detail}"),
+        )
+    })?;
+    Ok(ExecutionWorkspaceResponse {
+        execution_id: execution_id.to_string(),
+        workspace_id: cleaned.lease.id().to_string(),
+        already_applied: cleaned.outcome == app_services::CleanupOutcome::AlreadyRemoved,
+    })
+}
+
 // -- cancel ---------------------------------------------------------------
 
 /// Signals the live background run for one execution, or reports the
@@ -5421,42 +5690,58 @@ fn handle_cancel(
             );
         }
     };
-    if composition.cancels.signal(&execution_id) {
-        return ExecutionCoreResponse {
-            payload: Some(execution_core_response::Payload::Cancel(
-                CancelExecutionResponse {
-                    execution_id: execution_id.to_string(),
-                    cancel_requested: true,
-                    run_state: "LIVE_SIGNALLED".to_owned(),
-                    detail: format!(
-                        "cancellation signalled for execution {}; the provider tree is being terminated and the terminal outcome will be durable",
-                        truncate_id(execution_id.as_str())
-                    ),
-                },
-            )),
-        };
-    }
-    // No live run: answer from durable state (idempotent by construction).
+    let signal = || {
+        composition.cancels.signal(&execution_id).then(|| ExecutionCoreResponse {
+        payload: Some(execution_core_response::Payload::Cancel(CancelExecutionResponse {
+            execution_id: execution_id.to_string(),
+            cancel_requested: true,
+            run_state: "LIVE_SIGNALLED".to_owned(),
+            detail: "cancellation signalled to the current execution cycle; check status for the durable outcome".to_owned(),
+        })),
+    })
+    };
     let store = match storage_sqlite::SqliteStore::open(&composition.db_path) {
         Ok(store) => store,
         Err(_) => {
-            return exec_error(BusinessErrorCode::Internal, "internal storage failure");
+            return signal().unwrap_or_else(|| {
+                exec_error(BusinessErrorCode::Internal, "internal storage failure")
+            });
         }
     };
     let execution = match store.get_execution(&execution_id) {
-        Ok(Some(execution)) => execution,
-        Ok(None) => {
-            return exec_error(
-                BusinessErrorCode::NotFound,
-                format!(
-                    "execution {} does not exist",
-                    truncate_id(execution_id.as_str())
-                ),
-            );
-        }
+        Ok(execution) => execution,
         Err(_) => {
-            return exec_error(BusinessErrorCode::Internal, "internal storage failure");
+            return signal().unwrap_or_else(|| {
+                exec_error(BusinessErrorCode::Internal, "internal storage failure")
+            });
         }
+    };
+    let terminal_attempt = execution.as_ref().and_then(|execution| {
+        execution
+            .attempts()
+            .last()
+            .and_then(agent_runtime::Attempt::outcome)
+    });
+    let can_still_cancel = match terminal_attempt {
+        None => true,
+        // A successful attempt can still be in the evaluation cycle.
+        Some(AttemptOutcome::Succeeded) => execution.as_ref().is_some_and(|execution| {
+            !matches!(store.get_task(execution.task_id()), Ok(Some(task))
+                if task.state() != TaskState::Verifying)
+        }),
+        Some(_) => false,
+    };
+    if let Some(response) = can_still_cancel.then(signal).flatten() {
+        return response;
+    }
+    let Some(execution) = execution else {
+        return exec_error(
+            BusinessErrorCode::NotFound,
+            format!(
+                "execution {} does not exist",
+                truncate_id(execution_id.as_str())
+            ),
+        );
     };
     let open = execution
         .attempts()
@@ -7250,7 +7535,12 @@ mod tests {
             }
             other => panic!("expected terminal status, got {other:?}"),
         }
-        // Repeat cancel is idempotent: already concluded, not an error.
+        // A terminal result can be durable just before its owner retires.
+        let retiring_flag = provider_claude::CancelFlag::fresh();
+        let retiring_owner = composition
+            .cancels
+            .try_claim(&execution_id, retiring_flag.clone())
+            .unwrap();
         let again = handle_cancel(
             &composition,
             CancelExecutionRequest {
@@ -7264,6 +7554,8 @@ mod tests {
             }
             other => panic!("expected idempotent cancel, got {other:?}"),
         }
+        assert!(!retiring_flag.is_cancelled());
+        assert!(composition.cancels.release(&execution_id, retiring_owner));
 
         // After the terminal outcome the normal cleanup rules proceed.
         let mut workspace = WorkspaceService::open(
@@ -7277,6 +7569,30 @@ mod tests {
         workspace
             .cleanup_workspace(lease.id(), &sandbox.repo.to_string_lossy())
             .expect("post-terminal cleanup proceeds");
+    }
+
+    #[test]
+    fn cancel_signals_the_entry_owner_before_the_execution_is_committed() {
+        let sandbox = Sandbox::named("precommit-cancel-owner");
+        let composition = sandbox.composition(None);
+        let execution_id = ExecutionId::new("E-entry").unwrap();
+        let flag = provider_claude::CancelFlag::fresh();
+        let owner = composition
+            .cancels
+            .try_claim(&execution_id, flag.clone())
+            .unwrap();
+        let response = handle_cancel(
+            &composition,
+            CancelExecutionRequest {
+                execution_id: execution_id.to_string(),
+            },
+        );
+        assert!(
+            matches!(response.payload, Some(execution_core_response::Payload::Cancel(result))
+            if result.cancel_requested && result.run_state == "LIVE_SIGNALLED")
+        );
+        assert!(flag.is_cancelled());
+        assert!(composition.cancels.release(&execution_id, owner));
     }
 
     // -- B1 identity-safety keepers (TASK-0049) ------------------------------
@@ -9753,6 +10069,50 @@ mod tests {
 
         let infra_err = CheckError::infra("infrastructure failure");
         assert_eq!(infra_err.into_message(), "infrastructure failure");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn candidate_retries_the_same_selection_after_an_infrastructure_failure() {
+        let fixture = setup_candidate_restart_fixture(
+            "candidate-retry-infra",
+            "P-CANDIDATE-RETRY",
+            "T-CANDIDATE-RETRY",
+            "E-CANDIDATE-RETRY",
+            "A-CANDIDATE-RETRY",
+        );
+        let mut failing = candidate_restart_evaluator(&fixture);
+        failing.evaluator_executable_override =
+            Some(fixture.sandbox.db.with_file_name("missing-helper"));
+        let error = failing.evaluate(&fixture.request).unwrap_err();
+        assert!(format!("{error:?}").contains("cannot be canonicalized"));
+        let store = storage_sqlite::SqliteStore::open(&fixture.sandbox.db).unwrap();
+        let execution = fixture.request.execution_id.as_str();
+        let attempt = fixture.request.attempt_id.as_str();
+        assert_eq!(
+            store
+                .candidate_operation_status(execution, attempt)
+                .unwrap()
+                .as_deref(),
+            Some("BLOCKED")
+        );
+        let restarted = candidate_restart_evaluator(&fixture);
+        assert_eq!(
+            restarted.evaluate(&fixture.request).unwrap(),
+            EvaluationVerdict::Verified
+        );
+        assert_eq!(
+            store
+                .candidate_operation_status(execution, attempt)
+                .unwrap()
+                .as_deref(),
+            Some("RESULT_ADMITTED")
+        );
+        assert!(store
+            .candidate_operation_history(execution, attempt)
+            .unwrap()
+            .unwrap()
+            .contains("PENDING:retry"));
     }
 
     #[cfg(target_os = "macos")]

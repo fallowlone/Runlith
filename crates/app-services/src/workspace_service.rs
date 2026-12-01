@@ -518,6 +518,78 @@ impl<G: GitPort, C: Clock> WorkspaceService<G, C> {
         self.finish_cleanup_pending(&lease, repository_path, false)
     }
 
+    /// Retires an escalated intent after an operator repairs the Git state.
+    /// This operation observes the workspace without mutating Git.
+    pub fn resolve_materialize_escalation(
+        &mut self,
+        id: &WorkspaceId,
+        repository_path: &str,
+    ) -> Result<bool, WorkspaceFailure> {
+        let lease =
+            self.store
+                .get_workspace(id)?
+                .ok_or_else(|| WorkspaceFailure::StorageFailure {
+                    detail: format!("lease {id} does not exist"),
+                })?;
+        if lease.lifecycle() != LeaseLifecycle::Allocated {
+            return Err(WorkspaceFailure::ReconciliationRequired {
+                detail: "only an allocated workspace can have an unresolved materialize intent"
+                    .to_owned(),
+            });
+        }
+        self.validate_managed_path(&lease)?;
+        self.reject_live_owner(&lease)?;
+        let anchor = self.load_anchor(lease.id())?;
+        self.validate_history_binding(&lease, repository_path)?;
+        let intent = self
+            .active_materialize_intent(&lease)?
+            .filter(|intent| intent.state() == SideEffectState::Escalate)
+            .ok_or_else(|| WorkspaceFailure::ReconciliationRequired {
+                detail: "workspace has no escalated materialize intent".to_owned(),
+            })?;
+        let escalation = self
+            .store
+            .get_side_effect_escalation(intent.intent_id())
+            .map_err(store_failure)?;
+        if escalation
+            .as_ref()
+            .is_some_and(|record| record.resolved_at_ms.is_some())
+        {
+            return Ok(true);
+        }
+        let request = WorkspaceRequest {
+            execution_id: lease.owner().clone(),
+            repository_ref: lease.repository().clone(),
+            repository_path: repository_path.to_owned(),
+            base_revision: lease.base_revision().as_str().to_owned(),
+        };
+        if self
+            .verify_git_consistent(&lease, repository_path, &anchor)
+            .is_err()
+            && !self.prove_branch_only_recovery(&lease, &request)?
+            && self.side_effects_present(&lease, repository_path)
+        {
+            return Err(WorkspaceFailure::ReconciliationRequired {
+                detail: "workspace still has ambiguous Git state; inspect and repair it before resolving".to_owned(),
+            });
+        }
+        let now = i64::try_from(self.clock.now_millis()).unwrap_or(i64::MAX);
+        if escalation.is_none() {
+            self.store
+                .record_side_effect_escalation(
+                    intent.intent_id(),
+                    "ambiguous-target-unrecognized",
+                    &["crash-c-ambiguous-partial-state".to_owned()],
+                    now,
+                )
+                .map_err(store_failure)?;
+        }
+        self.store
+            .resolve_side_effect_escalation(intent.intent_id(), "discarded", None, now)
+            .map_err(store_failure)?;
+        Ok(false)
+    }
+
     /// Full idempotent saga: allocate intent → Git mutation → observed
     /// finalization, routed through reconciliation when a lease already
     /// exists. Safe to call repeatedly: a healthy workspace returns
@@ -1155,7 +1227,9 @@ impl<G: GitPort, C: Clock> WorkspaceService<G, C> {
                 if matches!(
                     intent.state(),
                     SideEffectState::Confirmed | SideEffectState::Failed
-                ) =>
+                ) || (intent.state() == SideEffectState::Escalate
+                    && self.materialize_escalation_resolved(&intent)?
+                    && !self.side_effects_present(lease, repository_path)) =>
             {
                 Some(self.record_materialize_intent(
                     lease,
@@ -1893,6 +1967,16 @@ impl<G: GitPort, C: Clock> WorkspaceService<G, C> {
         let anchor = self.load_anchor(lease.id())?;
         match lease.lifecycle() {
             LeaseLifecycle::Allocated => {
+                if let Some(intent) = self.active_materialize_intent(&lease)? {
+                    if intent.state() == SideEffectState::Escalate
+                        && !self.materialize_escalation_resolved(&intent)?
+                    {
+                        return Err(WorkspaceFailure::ReconciliationRequired {
+                            detail: "resolve the workspace escalation before resuming execution"
+                                .to_owned(),
+                        });
+                    }
+                }
                 if self
                     .verify_git_consistent(&lease, &request.repository_path, &anchor)
                     .is_ok()

@@ -11,6 +11,7 @@
 //! PRE-G2 by explicit classification: `local != trusted`.
 
 use std::io;
+use std::os::windows::io::AsRawHandle;
 use std::ptr;
 
 use tokio::net::windows::named_pipe::{
@@ -22,17 +23,20 @@ use windows_sys::core::PWSTR;
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HANDLE,
 };
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
+};
 #[cfg(test)]
 use windows_sys::Win32::Security::{
     AclSizeInformation, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorDacl,
-    ACL_SIZE_INFORMATION, PSECURITY_DESCRIPTOR,
+    ACL_SIZE_INFORMATION,
 };
 use windows_sys::Win32::Security::{
-    AddAccessAllowedAceEx, CreateWellKnownSid, GetTokenInformation, InitializeAcl,
-    InitializeSecurityDescriptor, SetSecurityDescriptorDacl, TokenUser, WinLocalSystemSid,
-    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeAcl,
+    InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TokenUser,
+    WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+    SID_AND_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -209,6 +213,7 @@ pub struct PipeSecurityAttributes {
     // compiler but must stay owned to keep the descriptor/ACL pointers valid.
     #[allow(dead_code)]
     acl: Vec<u8>,
+    _owner_sid: Vec<u8>,
     descriptor: SECURITY_DESCRIPTOR,
 }
 
@@ -264,7 +269,19 @@ impl PipeSecurityAttributes {
             {
                 return Err(env_error("SetSecurityDescriptorDacl"));
             }
-            Ok(Self { acl, descriptor })
+            if SetSecurityDescriptorOwner(
+                ptr::addr_of_mut!(descriptor).cast::<core::ffi::c_void>(),
+                user_sid.as_ptr() as PSID,
+                0,
+            ) == 0
+            {
+                return Err(env_error("SetSecurityDescriptorOwner"));
+            }
+            Ok(Self {
+                acl,
+                _owner_sid: user_sid,
+                descriptor,
+            })
         }
     }
 
@@ -350,7 +367,18 @@ impl PipeListener {
     /// when another daemon already owns it.
     pub fn bind_first() -> TransportResult<Self> {
         let name = pipe_name()?;
-        let first = create_server(&name, true)?;
+        let first = match create_server(&name, true) {
+            Err(error @ TransportError::EndpointOwned { .. }) => {
+                // A competing file name does not authenticate the existing endpoint.
+                return match connect_client(&name) {
+                    Ok(_) => Err(error),
+                    Err(cause) => Err(TransportError::EndpointSecurity(format!(
+                        "cannot authenticate the existing named pipe {name}: {cause}"
+                    ))),
+                };
+            }
+            other => other?,
+        };
         Ok(Self {
             name,
             pending: Some(first),
@@ -384,7 +412,16 @@ impl PipeListener {
 /// Connects a local client stream. Byte mode is requested explicitly;
 /// lifecycle (spawn/retry) belongs to TASK-0020.
 pub fn connect_client(name: &str) -> TransportResult<NamedPipeClient> {
-    ClientOptions::new()
+    const LOCAL_PIPE_PREFIX: &str = r"\\.\pipe\";
+    if !name
+        .get(..LOCAL_PIPE_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(LOCAL_PIPE_PREFIX))
+    {
+        return Err(TransportError::EndpointSecurity(
+            "named pipe must be local".to_owned(),
+        ));
+    }
+    let pipe = ClientOptions::new()
         .pipe_mode(PipeMode::Byte)
         .open(name)
         .map_err(|error| match error.kind() {
@@ -395,7 +432,42 @@ pub fn connect_client(name: &str) -> TransportResult<NamedPipeClient> {
                 TransportError::EndpointSecurity(format!("cannot open pipe {name}: {error}"))
             }
             _ => TransportError::Io(error),
-        })
+        })?;
+    verify_pipe_owner(&pipe, &current_user_token_sid_bytes()?)?;
+    Ok(pipe)
+}
+
+fn verify_pipe_owner(pipe: &NamedPipeClient, expected: &[u8]) -> TransportResult<()> {
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let mut owner: PSID = ptr::null_mut();
+    // The descriptor owns the returned SID until LocalFree; the pipe handle stays borrowed.
+    let status = unsafe {
+        GetSecurityInfo(
+            pipe.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    let matches = status == 0
+        && !descriptor.is_null()
+        && !owner.is_null()
+        && unsafe { EqualSid(owner, expected.as_ptr() as PSID) != 0 };
+    if !descriptor.is_null() {
+        // Safety: the descriptor came from GetSecurityInfo and is freed exactly once.
+        unsafe { LocalFree(descriptor) };
+    }
+    if matches {
+        Ok(())
+    } else {
+        Err(TransportError::EndpointSecurity(
+            "named pipe owner cannot be authenticated as the current user".to_owned(),
+        ))
+    }
 }
 
 /// Wraps a connected pipe stream with G1 framing.
@@ -540,6 +612,18 @@ mod tests {
             .expect("server write");
         let back = client.read_frame().await.expect("client read");
         assert_eq!(&back[..], b"hello-client");
+    }
+
+    #[tokio::test]
+    async fn pipe_owner_is_checked_against_the_expected_principal() {
+        let name = test_pipe_name("owner");
+        let _server = create_server(&name, true).unwrap();
+        let client = connect_client(&name).unwrap();
+        let world_sid = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        assert!(matches!(
+            verify_pipe_owner(&client, &world_sid),
+            Err(TransportError::EndpointSecurity(_))
+        ));
     }
 
     #[tokio::test]

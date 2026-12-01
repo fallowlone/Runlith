@@ -527,6 +527,46 @@ fn se_8_crash_c_escalates_with_typed_blocker_and_same_error() {
         .unwrap()
         .expect("crash-C records an intent");
     assert_eq!(intent.state(), SideEffectState::Escalate);
+    assert!(matches!(
+        service.resolve_materialize_escalation(lease.id(), &env.repo_path()),
+        Err(workspace::WorkspaceFailure::ReconciliationRequired { .. })
+    ));
+    assert_eq!(
+        std::fs::read(target.join("foreign.txt")).unwrap(),
+        b"not ours"
+    );
+
+    std::fs::remove_file(target.join("foreign.txt")).unwrap();
+    std::fs::remove_dir(&target).unwrap();
+    assert!(matches!(
+        service.validate_resume_workspace(&request(&env, &exec)),
+        Err(workspace::WorkspaceFailure::ReconciliationRequired { .. })
+    ));
+    assert!(!service
+        .resolve_materialize_escalation(lease.id(), &env.repo_path())
+        .unwrap());
+    assert!(service
+        .resolve_materialize_escalation(lease.id(), &env.repo_path())
+        .unwrap());
+    drop(service);
+    let mut restarted = env.workspace_service();
+    restarted
+        .validate_resume_workspace(&request(&env, &exec))
+        .unwrap();
+    let ready = restarted
+        .ensure_workspace_ready(&request(&env, &exec))
+        .unwrap();
+    assert_eq!(ready.lease.lifecycle(), workspace::LeaseLifecycle::Ready);
+    assert_eq!(
+        intent_state(&restarted, lease.id()),
+        SideEffectState::Confirmed
+    );
+    let escalation = restarted
+        .store()
+        .get_side_effect_escalation(intent.intent_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(escalation.resolution.as_deref(), Some("discarded"));
 }
 
 #[test]

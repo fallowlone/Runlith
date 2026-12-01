@@ -186,6 +186,22 @@ preserved).
 
 ## Consequences
 
+The local `agentctl execution cleanup <execution-id> <repository-path>`
+command requires fresh OS confirmation. It resolves the durable lease
+by execution identity and runs the safe-cleanup saga for a blocked or
+terminal task without open attempts or active takeover. A running
+workspace cycle excludes cleanup. The supplied repository must match the
+lease's trusted Git context. An acknowledged removal can be checked
+again with the same command after a restart. The command retires the
+associated private provider environment after removing the worktree.
+If that step fails, the same command can retry it.
+
+After repairing Git state for an allocated lease, the operator can use
+`agentctl execution resolve-workspace <execution-id> <repository-path>`.
+The command confirms the observed state and retires the escalation
+without changing Git. A subsequent `execution resume` can confirm the
+repaired worktree or safely dispatch a fresh materialize intent.
+
 - TASK-0041/0042/0043 implement inspection/creation, durable ownership +
   reconciliation (incl. the two journal types), and diff + safe cleanup
   against this contract without inventing vocabulary.

@@ -61,24 +61,7 @@ impl ProviderEnvironment {
         host: &dyn Fn(&str) -> Option<OsString>,
     ) -> Result<Self, String> {
         let host_var = |name: &str| host(name).filter(|value| !value.is_empty());
-        if !workdir.is_absolute() {
-            return Err("provider workdir must be absolute".to_owned());
-        }
-        if !runtime_base.is_absolute() {
-            return Err("provider environment base must be absolute".to_owned());
-        }
-        let leaf = workdir.file_name().ok_or_else(|| {
-            "provider workdir has no terminal component for environment identity".to_owned()
-        })?;
-        if leaf.is_empty() || leaf == OsStr::new(".") || leaf == OsStr::new("..") {
-            return Err("provider workdir has invalid environment identity".to_owned());
-        }
-
-        let identity = evaluation::candidate_sha256(workdir.as_os_str().as_encoded_bytes());
-        let runtime_root = runtime_base.join(format!("worktree-v2-{}", identity.replace(':', "-")));
-        if runtime_root.starts_with(workdir) || workdir.starts_with(&runtime_root) {
-            return Err("provider environment must be outside managed worktree".to_owned());
-        }
+        let runtime_root = worktree_runtime_path(workdir, runtime_base)?;
 
         ensure_private_dir(runtime_base)?;
         ensure_private_dir(&runtime_root)?;
@@ -142,6 +125,29 @@ impl ProviderEnvironment {
             system_root: host_var("SystemRoot").or_else(|| host_var("WINDIR")),
             #[cfg(windows)]
             path_ext: host_var("PATHEXT"),
+        })
+    }
+
+    /// Removes private provider state once the owning worktree has been safely retired.
+    pub fn remove_worktree_state(workdir: &Path, runtime_base: &Path) -> Result<(), String> {
+        let runtime = worktree_runtime_path(workdir, runtime_base)?;
+        if !fs::symlink_metadata(workdir)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err("cannot remove provider state before worktree retirement".to_owned());
+        }
+        for directory in [runtime_base, &runtime] {
+            match fs::symlink_metadata(directory) {
+                Ok(metadata) => verify_private_dir(&metadata)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err("provider environment path cannot be inspected".to_owned()),
+            }
+        }
+        fs::remove_dir_all(runtime).map_err(|error| {
+            format!(
+                "cannot remove retired provider environment ({:?})",
+                error.kind()
+            )
         })
     }
 
@@ -281,6 +287,27 @@ impl ProviderEnvironment {
     }
 }
 
+fn worktree_runtime_path(workdir: &Path, runtime_base: &Path) -> Result<PathBuf, String> {
+    if !workdir.is_absolute() {
+        return Err("provider workdir must be absolute".to_owned());
+    }
+    if !runtime_base.is_absolute() {
+        return Err("provider environment base must be absolute".to_owned());
+    }
+    if workdir
+        .file_name()
+        .is_none_or(|leaf| leaf.is_empty() || leaf == OsStr::new(".") || leaf == OsStr::new(".."))
+    {
+        return Err("provider workdir has invalid environment identity".to_owned());
+    }
+    let identity = evaluation::candidate_sha256(workdir.as_os_str().as_encoded_bytes());
+    let runtime = runtime_base.join(format!("worktree-v2-{}", identity.replace(':', "-")));
+    if runtime.starts_with(workdir) || workdir.starts_with(&runtime) {
+        return Err("provider environment must be outside managed worktree".to_owned());
+    }
+    Ok(runtime)
+}
+
 fn private_child(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let path = parent.join(name);
     ensure_private_dir(&path)?;
@@ -288,34 +315,30 @@ fn private_child(parent: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
-    let _created = match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err("provider environment path is not a real directory".to_owned());
-            }
-            false
-        }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => verify_private_dir(&metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(path)
                 .map_err(|_| "provider environment directory cannot be created".to_owned())?;
-            true
-        }
-        Err(_) => return Err("provider environment path cannot be inspected".to_owned()),
-    };
-
-    #[cfg(unix)]
-    {
-        if _created {
+            #[cfg(unix)]
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))
                 .map_err(|_| "provider environment permissions cannot be set".to_owned())?;
+            let metadata = fs::symlink_metadata(path)
+                .map_err(|_| "provider environment permissions cannot be inspected".to_owned())?;
+            verify_private_dir(&metadata)
         }
-        let metadata = fs::symlink_metadata(path)
-            .map_err(|_| "provider environment permissions cannot be inspected".to_owned())?;
-        if metadata.permissions().mode() & 0o7777 != 0o700 {
-            return Err("provider environment directory must have mode 0700".to_owned());
-        }
+        Err(_) => Err("provider environment path cannot be inspected".to_owned()),
     }
+}
 
+fn verify_private_dir(metadata: &fs::Metadata) -> Result<(), String> {
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("provider environment path is not a real directory".to_owned());
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o7777 != 0o700 {
+        return Err("provider environment directory must have mode 0700".to_owned());
+    }
     Ok(())
 }
 
@@ -376,6 +399,13 @@ mod tests {
             fs::read(legacy.join("legacy-state")).unwrap(),
             b"unbound old state"
         );
+        assert!(ProviderEnvironment::remove_worktree_state(&first_workdir, &base).is_err());
+        fs::remove_dir(&first_workdir).unwrap();
+        ProviderEnvironment::remove_worktree_state(&first_workdir, &base).unwrap();
+        ProviderEnvironment::remove_worktree_state(&first_workdir, &base).unwrap();
+        assert!(!first.runtime_root().exists());
+        assert!(second.runtime_root().is_dir());
+        assert!(legacy.join("legacy-state").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 

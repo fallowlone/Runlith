@@ -275,7 +275,11 @@ async fn routine_authorization_and_run_require_confirmation_and_ticks_stay_block
         routine_core_request as request, routine_core_response as response,
         RoutineAuthorizeRequest, RoutineCoreRequest, RoutineRunRequest, RoutineTickRequest,
     };
-    let (dir, mut services) = services(|_| Err(user_presence::Error::Denied));
+    let (dir, mut services) = services(|prompt| {
+        assert!(prompt.contains("scheduled") && prompt.contains("verify state"));
+        assert!(prompt.contains("READ_ONLY") && prompt.contains("2 runs"));
+        Err(user_presence::Error::Denied)
+    });
     let config = DaemonConfig::with_execution(dir.path().join("data/state.sqlite3"));
     let routine = open_routine_service(&config).unwrap().unwrap();
     let definition = routine

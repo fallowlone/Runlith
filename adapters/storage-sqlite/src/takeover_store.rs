@@ -228,6 +228,14 @@ impl SqliteStore {
         load_record(self.connection(), id.as_str())
     }
 
+    pub fn has_active_takeover(&self, task_id: &TaskId) -> StorageResult<bool> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM takeover_admissions WHERE task_id = ?1 AND status = 'ACTIVE')",
+            [task_id.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Reads the ACTIVE takeover record for a task/branch scope, if any.
     /// At most one exists: admission requires a Running task while an
     /// ACTIVE record implies a Blocked one.

@@ -72,7 +72,23 @@ impl crate::task_store::SqliteStore {
         &self,
         execution: &ExecutionId,
     ) -> StorageResult<Option<ExecutionCycleGuard>> {
-        let Some(lock_path) = self.cycle_lock_path(execution)? else {
+        self.try_acquire_cycle(execution, "sha256")
+    }
+
+    /// Serializes candidate evaluation and completion without re-entering the enclosing workspace cycle.
+    pub fn try_acquire_candidate_cycle(
+        &self,
+        execution: &ExecutionId,
+    ) -> StorageResult<Option<ExecutionCycleGuard>> {
+        self.try_acquire_cycle(execution, "candidate.sha256")
+    }
+
+    fn try_acquire_cycle(
+        &self,
+        execution: &ExecutionId,
+        namespace: &str,
+    ) -> StorageResult<Option<ExecutionCycleGuard>> {
+        let Some(lock_path) = self.cycle_lock_path(execution, namespace)? else {
             return Ok(Some(ExecutionCycleGuard {
                 #[cfg(any(unix, windows))]
                 _file: None,
@@ -81,7 +97,11 @@ impl crate::task_store::SqliteStore {
         self.acquire_cycle_lock(lock_path)
     }
 
-    fn cycle_lock_path(&self, execution: &ExecutionId) -> StorageResult<Option<PathBuf>> {
+    fn cycle_lock_path(
+        &self,
+        execution: &ExecutionId,
+        namespace: &str,
+    ) -> StorageResult<Option<PathBuf>> {
         let database_file: Option<String> = self
             .connection()
             .query_row(
@@ -101,7 +121,7 @@ impl crate::task_store::SqliteStore {
             })?;
         // A separate filename namespace keeps legacy names from shadowing a new lock.
         let digest = Sha256::digest(execution.as_str().as_bytes());
-        Ok(Some(directory.join(format!("sha256.{digest:x}.lock"))))
+        Ok(Some(directory.join(format!("{namespace}.{digest:x}.lock"))))
     }
 
     fn acquire_cycle_lock(&self, lock_path: PathBuf) -> StorageResult<Option<ExecutionCycleGuard>> {
@@ -335,7 +355,10 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         let locks = root.join("execution-cycle-locks");
         let execution = ExecutionId::new("E-ADMISSION").unwrap();
-        let lock = store.cycle_lock_path(&execution).unwrap().unwrap();
+        let lock = store
+            .cycle_lock_path(&execution, "sha256")
+            .unwrap()
+            .unwrap();
         symlink(&outside, &locks).unwrap();
         assert!(store.try_acquire_execution_cycle(&execution).is_err());
         assert!(outside.read_dir().unwrap().next().is_none());

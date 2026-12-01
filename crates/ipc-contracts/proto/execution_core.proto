@@ -152,6 +152,18 @@ message ResumeExecutionResponse {
   string task_state = 4;
 }
 
+// Explicit local operator cleanup of a durable managed workspace.
+message ExecutionWorkspaceRequest {
+  string execution_id = 1;
+  string repository_path = 2;
+}
+
+message ExecutionWorkspaceResponse {
+  string execution_id = 1;
+  string workspace_id = 2;
+  bool already_applied = 3;
+}
+
 // One inbound G5 execution request (protocol v2 only).
 message ExecutionCoreRequest {
   oneof payload {
@@ -159,6 +171,8 @@ message ExecutionCoreRequest {
     GetExecutionRequest get = 2;
     CancelExecutionRequest cancel = 3;
     ResumeExecutionRequest resume = 5;
+    ExecutionWorkspaceRequest cleanup = 6;
+    ExecutionWorkspaceRequest resolve_workspace = 7;
   }
 }
 
@@ -171,6 +185,8 @@ message ExecutionCoreResponse {
     GetExecutionResponse get = 2;
     CancelExecutionResponse cancel = 3;
     ResumeExecutionResponse resume = 5;
+    ExecutionWorkspaceResponse cleanup = 6;
+    ExecutionWorkspaceResponse resolve_workspace = 7;
     BusinessError error = 4;
   }
 }

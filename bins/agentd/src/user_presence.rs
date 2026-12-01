@@ -106,6 +106,26 @@ pub(crate) fn execution_reason(
                 .map_err(|_| "invalid execution identity")?;
             Ok(Some(format!("cancel Runlith execution {:?}", id.as_str())))
         }
+        Some(payload @ (Payload::Cleanup(request) | Payload::ResolveWorkspace(request))) => {
+            let id = agent_runtime::ExecutionId::new(request.execution_id.clone())
+                .map_err(|_| "invalid execution identity")?;
+            if !std::path::Path::new(&request.repository_path).is_absolute()
+                || request.repository_path.len() > crate::execution::MAX_PATH_LEN
+                || request.repository_path.contains('\0')
+            {
+                return Err("invalid workspace repository path");
+            }
+            let action = if matches!(payload, Payload::Cleanup(_)) {
+                "remove the managed workspace for"
+            } else {
+                "resolve the managed workspace escalation for"
+            };
+            Ok(Some(format!(
+                "{action} Runlith execution {:?} in {:?}",
+                id.as_str(),
+                request.repository_path
+            )))
+        }
         Some(Payload::Get(_)) | None => Ok(None),
     }
 }

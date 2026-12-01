@@ -194,6 +194,58 @@ impl crate::SqliteStore {
         Ok(())
     }
 
+    /// Recovers an unchanged selection while the caller owns the candidate cycle.
+    /// Only read-only evaluation can run again, and only before a durable result.
+    pub fn recover_candidate_selection(
+        &mut self,
+        execution_id: &str,
+        attempt_id: &str,
+        invocation_id: &str,
+        now_ms: u64,
+    ) -> StorageResult<CandidateSelectionOutcome> {
+        let previous = self.candidate_operation_status(execution_id, attempt_id)?;
+        let Some(previous) = previous
+            .as_deref()
+            .filter(|status| matches!(*status, "PENDING" | "BLOCKED"))
+        else {
+            return Ok(CandidateSelectionOutcome::Incomplete);
+        };
+        if self
+            .candidate_operation_invalidation(execution_id, attempt_id)?
+            .is_some()
+        {
+            return Ok(CandidateSelectionOutcome::Incomplete);
+        }
+        if self
+            .get_candidate_evidence_for_completion(execution_id, attempt_id)?
+            .is_some()
+        {
+            self.update_candidate_operation_status(
+                execution_id,
+                attempt_id,
+                previous,
+                "RESULT_ADMITTED",
+                Some("recovered-durable-result"),
+                now_ms,
+            )?;
+            return Ok(CandidateSelectionOutcome::ReuseAdmitted);
+        }
+        let changed = self.connection().execute(
+            "UPDATE candidate_input_operations SET operation_id = ?3, status = 'PENDING',
+                  detail_code = NULL, updated_at_ms = MAX(updated_at_ms, ?4),
+                  status_history = substr(status_history || char(10) || 'PENDING:retry', -8191)
+             WHERE execution_id = ?1 AND attempt_id = ?2 AND status = ?5 AND invalidated_at_ms IS NULL
+               AND NOT EXISTS (SELECT 1 FROM candidate_input_assessments
+                 WHERE execution_id = ?1 AND attempt_id = ?2)",
+            params![execution_id, attempt_id, invocation_id, now_ms.min(i64::MAX as u64) as i64, previous],
+        )?;
+        Ok(if changed == 1 {
+            CandidateSelectionOutcome::Recorded
+        } else {
+            CandidateSelectionOutcome::Incomplete
+        })
+    }
+
     /// Journals a failure to status_history. Changes status and detail_code only
     /// for rows that are not in RESULT_ADMITTED or COMPLETE state; already-admitted
     /// evidence is never downgraded. R2 (owner review 2026-09-25, MAJOR): this used
