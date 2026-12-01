@@ -20,6 +20,7 @@ fn secret_commands_refuse_a_piped_stdin_before_contacting_the_daemon() {
         "change-password",
         "recover",
         "rotate",
+        "rotate-confirm",
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_agentctl"))
             .args(["vault", command])

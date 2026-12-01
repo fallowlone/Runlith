@@ -200,7 +200,14 @@ impl VaultService {
             Some(Request::Store(store)) => self.store(store, now),
             Some(Request::ChangePassword(change)) => self.change_password(change, now),
             Some(Request::Recover(recover)) => self.recover(recover, now),
-            Some(Request::Rotate(rotate)) => self.rotate(rotate, now),
+            Some(Request::Rotate(rotate)) => {
+                drop(Zeroizing::new(rotate.password));
+                Err(invalid(
+                    "rotation requires an updated client and explicit confirmation",
+                ))
+            }
+            Some(Request::PrepareRotation(rotate)) => self.prepare_rotation(rotate, now),
+            Some(Request::ConfirmRotation(confirm)) => self.confirm_rotation(confirm, now),
         };
         VaultCoreResponse {
             payload: Some(outcome.unwrap_or_else(Response::Error)),
@@ -426,17 +433,28 @@ impl VaultService {
         self.status_after_unlock(now)
     }
 
-    fn rotate(
+    fn prepare_rotation(
         &mut self,
         request: ipc_contracts::proto::VaultRotateRequest,
         now: Instant,
     ) -> Outcome {
         let password = password(request.password)?;
         let phrase = self.checked(now, |vault| {
-            vault.rotate(&password, secrets_vault::DEFAULT_PHRASE_WORDS)
+            vault.prepare_rotation(&password, secrets_vault::DEFAULT_PHRASE_WORDS)
         })?;
-        self.reset_idle_deadline(now);
         self.phrase_response(&phrase, now)
+    }
+
+    fn confirm_rotation(
+        &mut self,
+        request: ipc_contracts::proto::VaultRotateConfirmRequest,
+        now: Instant,
+    ) -> Outcome {
+        let current = password(request.password);
+        let new_phrase = phrase(request.recovery_phrase);
+        let (current, new_phrase) = (current?, new_phrase?);
+        self.checked(now, |vault| vault.confirm_rotation(&current, &new_phrase))?;
+        self.status_after_unlock(now)
     }
 
     /// Runs one secret check on an existing vault under the rate limit: a
@@ -750,6 +768,7 @@ fn wire(failure: VaultError) -> WireError {
         VaultError::Locked => VaultErrorCode::VaultErrorLocked,
         VaultError::AlreadyExists => VaultErrorCode::VaultErrorAlreadyExists,
         VaultError::NotFound => VaultErrorCode::VaultErrorAbsent,
+        VaultError::RotationUnavailable => VaultErrorCode::VaultErrorInvalidRequest,
     };
     error(code, &failure.to_string())
 }
@@ -834,7 +853,8 @@ mod tests {
         let password = Password::new(PASSWORD.to_owned()).unwrap();
         let phrase = service
             .checked(now, |vault| {
-                let phrase = vault.rotate(&password, secrets_vault::DEFAULT_PHRASE_WORDS)?;
+                let phrase =
+                    vault.prepare_rotation(&password, secrets_vault::DEFAULT_PHRASE_WORDS)?;
                 std::fs::rename(&state_path, &backup).unwrap();
                 std::fs::create_dir(&state_path).unwrap();
                 Ok(phrase)
@@ -905,6 +925,34 @@ mod tests {
 
     fn status() -> Request {
         Request::Status(ipc_contracts::proto::VaultStatusRequest {})
+    }
+
+    fn prepare_rotation() -> Request {
+        Request::PrepareRotation(ipc_contracts::proto::VaultRotateRequest {
+            password: PASSWORD.as_bytes().to_vec(),
+        })
+    }
+
+    fn confirm_rotation(recovery_phrase: Vec<u8>) -> Request {
+        Request::ConfirmRotation(ipc_contracts::proto::VaultRotateConfirmRequest {
+            password: PASSWORD.as_bytes().to_vec(),
+            recovery_phrase,
+        })
+    }
+
+    fn rotate_in_test(service: &mut VaultService, now: Instant) {
+        let Response::Phrase(prepared) = send(service, prepare_rotation(), now) else {
+            panic!("rotation preparation did not return a phrase");
+        };
+        assert_eq!(
+            state_of(send(
+                service,
+                confirm_rotation(prepared.recovery_phrase),
+                now
+            ))
+            .state(),
+            VaultState::VaultUnlocked
+        );
     }
 
     fn lock() -> Request {
@@ -1349,19 +1397,39 @@ mod tests {
     #[test]
     fn rotate_and_recover_issue_and_accept_phrases() {
         let now = Instant::now();
-        let (_dir, mut service) = locked_service(now);
-
-        let Response::Phrase(rotated) = send(
+        let (dir, mut service) = locked_service(now);
+        let path = dir.path().join(VAULT_FILE_NAME);
+        let old = std::fs::read(&path).unwrap();
+        let legacy = send(
             &mut service,
             Request::Rotate(ipc_contracts::proto::VaultRotateRequest {
                 password: PASSWORD.as_bytes().to_vec(),
             }),
             now,
-        ) else {
-            panic!("rotate answers with the new phrase");
+        );
+        assert_eq!(code(legacy), VaultErrorCode::VaultErrorInvalidRequest);
+
+        assert!(matches!(
+            send(&mut service, prepare_rotation(), now),
+            Response::Phrase(_)
+        ));
+        drop(service);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+
+        let mut service = VaultService::new(path.clone());
+        let Response::Phrase(rotated) = send(&mut service, prepare_rotation(), now) else {
+            panic!("rotation preparation did not return a phrase");
         };
         assert_eq!(
             rotated.status.expect("status").state(),
+            VaultState::VaultLocked
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        drop(service);
+        let mut service = VaultService::new(path);
+        let phrase = rotated.recovery_phrase;
+        assert_eq!(
+            state_of(send(&mut service, confirm_rotation(phrase.clone()), now)).state(),
             VaultState::VaultUnlocked
         );
         send(&mut service, lock(), now);
@@ -1369,7 +1437,7 @@ mod tests {
         let recovered = send(
             &mut service,
             Request::Recover(ipc_contracts::proto::VaultRecoverRequest {
-                recovery_phrase: rotated.recovery_phrase,
+                recovery_phrase: phrase,
                 new_password: b"a-new-long-password".to_vec(),
                 idle_minutes: 0,
             }),
@@ -1569,14 +1637,7 @@ mod tests {
             Err(SecretBackendError::Rejected)
         );
 
-        let rotated = send(
-            &mut service,
-            Request::Rotate(ipc_contracts::proto::VaultRotateRequest {
-                password: PASSWORD.as_bytes().to_vec(),
-            }),
-            now,
-        );
-        assert!(matches!(rotated, Response::Phrase(_)));
+        rotate_in_test(&mut service, now);
         assert_eq!(
             service.check_provider_credential(now, unix_now_s()),
             Err(CredentialRefusal::Rejected),
@@ -1650,14 +1711,7 @@ mod tests {
         let (_, generation) = service.release_provider_credential(now).unwrap();
         service.mark_provider_credential_rejected(generation);
 
-        let rotated = send(
-            &mut service,
-            Request::Rotate(ipc_contracts::proto::VaultRotateRequest {
-                password: PASSWORD.as_bytes().to_vec(),
-            }),
-            now,
-        );
-        assert!(matches!(rotated, Response::Phrase(_)));
+        rotate_in_test(&mut service, now);
 
         let status = state_of(send(&mut service, status(), now));
         let entry = status

@@ -268,23 +268,26 @@ Implementation: `adapters/secrets-vault` (`src/envelope.rs`, `src/phrase.rs`).
 
 ## Addendum B — Vault control plane (2026-10-04, P5a-P5c)
 
-Implementation: `adapters/secrets-vault` (`rotate`, `entries`),
+Implementation: `adapters/secrets-vault` (`prepare_rotation`, `confirm_rotation`, `entries`),
 `crates/ipc-contracts/proto/vault_core.proto`, `bins/agentd/src/vault.rs`,
 `bins/agentctl/src/vault.rs`.
 
-- **Rotation.** `rotate` needs the current password, generates a new data
-  key and a new recovery phrase, re-encrypts the entries (creation times
-  kept) and re-wraps both slots. Reason: a password change or a recovery
-  re-wraps only the password slot, so a copy of the old file plus an old
-  password yields the data key that also decrypts every later version of
-  the file. The previous recovery phrase stops working.
+- **Rotation.** `agentctl vault rotate` requires the current password,
+  displays a new recovery phrase, and saves an encrypted fingerprint of the
+  current vault bound to that phrase. The current vault and recovery phrase
+  remain active until `agentctl vault rotate-confirm` verifies the saved new
+  phrase, current password, and vault fingerprint. Preparing again replaces
+  the pending proof. Confirmation installs a new data key, preserves entry
+  creation times, and makes the old data key and recovery phrase unusable for
+  the new envelope.
 - **IPC.** Protocol v7 adds `vault_core = 10` (`Status`, `Create`, `Unlock`,
-  `Lock`, `Store`, `ChangePassword`, `Recover`, `Rotate`). v0-v6 sessions
-  keep their authority and cannot reach the vault. Secrets travel only
+  `Lock`, `Store`, `ChangePassword`, `Recover`, `PrepareRotation`,
+  `ConfirmRotation`). Current daemons reject legacy one-step rotation.
+  v0-v6 sessions keep their authority and cannot reach the vault. Secrets travel only
   client to daemon in `bytes` fields; the recovery phrase is the one secret
-  sent back (on `Create` and `Rotate`). No response carries a stored value.
+  sent back (on `Create` and `PrepareRotation`). No response carries a stored value.
   Every message with a secret field has a redacting `Debug`.
-- **Mutations need the password.** `Store`, `ChangePassword` and `Rotate`
+- **Mutations need the password.** `Store`, `ChangePassword` and both rotation steps
   check the password even while the vault is unlocked, so a same-user IPC
   peer cannot replace the credential. `Store` accepts only the allowlisted
   name `provider.claude.oauth_token` and refuses a locked vault.

@@ -10,9 +10,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use secrets::{SecretBackend, SecretBackendError, SecretRef};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::envelope::{random_array, Dek, Entries, Entry, Envelope, KdfParams};
+use crate::envelope::{random_array, Dek, Entries, Entry, Envelope, KdfParams, ROTATION_PROOF_LEN};
 use crate::{Password, RecoveryPhrase, VaultError};
 
 /// The v1 format tops out near 16.8 MiB; anything larger is not a vault.
@@ -118,24 +119,57 @@ impl VaultBackend {
         Ok(())
     }
 
-    /// Replaces the data key, re-encrypts the entries and re-wraps both slots
-    /// under the current password and a new recovery phrase. A copy of the
-    /// file taken before the rotation, opened with an old secret, no longer
-    /// decrypts later versions. Requires the current password even when
-    /// unlocked.
-    pub fn rotate(
+    /// Generates a pending phrase while keeping the live vault and recovery phrase active.
+    pub fn prepare_rotation(
         &self,
         current: &Password,
         word_count: usize,
     ) -> Result<RecoveryPhrase, VaultError> {
-        let mut state = self.state();
-        let envelope = read_envelope(&self.path)?;
+        let _state = self.state();
+        let source = read_private_file(&self.path, MAX_FILE_LEN)?;
+        let envelope = Envelope::parse(&source)?;
         let dek = envelope.unlock_with_password(current)?;
         let phrase = RecoveryPhrase::generate(word_count)?;
-        let (rotated, new_dek) = envelope.rotate(&dek, current, &phrase)?;
+        let proof = dek.seal_rotation_proof(&Sha256::digest(&source), &phrase)?;
+        replace_file(&self.rotation_path(), &proof)?;
+        Ok(phrase)
+    }
+
+    /// Installs the encrypted replacement after the operator proves receipt of its recovery phrase.
+    pub fn confirm_rotation(
+        &self,
+        current: &Password,
+        phrase: &RecoveryPhrase,
+    ) -> Result<(), VaultError> {
+        let mut state = self.state();
+        let source = read_private_file(&self.path, MAX_FILE_LEN)?;
+        let envelope = Envelope::parse(&source)?;
+        let dek = envelope.unlock_with_password(current)?;
+        let path = self.rotation_path();
+        let proof = read_private_file(&path, ROTATION_PROOF_LEN as u64).map_err(|error| {
+            if error == VaultError::NotFound {
+                VaultError::RotationUnavailable
+            } else {
+                error
+            }
+        })?;
+        dek.check_rotation_proof(&proof, &Sha256::digest(&source), phrase)?;
+        let (rotated, new_dek) = envelope.rotate(&dek, current, phrase)?;
         replace_file(&self.path, &rotated.to_bytes())?;
         *state = Some(new_dek);
-        Ok(phrase)
+        if let Err(error) = fs::remove_file(path) {
+            eprintln!(
+                "vault rotation committed; cannot remove staged file ({:?})",
+                error.kind()
+            );
+        }
+        Ok(())
+    }
+
+    fn rotation_path(&self) -> PathBuf {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".rotation-pending");
+        PathBuf::from(path)
     }
 
     /// Names and creation times of the stored entries, never their values.
@@ -247,11 +281,16 @@ fn backend_error(error: VaultError) -> SecretBackendError {
         | VaultError::InvalidPhrase
         | VaultError::InvalidParams
         | VaultError::UnlockFailed
-        | VaultError::AlreadyExists => SecretBackendError::Failure,
+        | VaultError::AlreadyExists
+        | VaultError::RotationUnavailable => SecretBackendError::Failure,
     }
 }
 
 fn read_envelope(path: &Path) -> Result<Envelope, VaultError> {
+    Envelope::parse(&read_private_file(path, MAX_FILE_LEN)?)
+}
+
+fn read_private_file(path: &Path, max_length: u64) -> Result<Vec<u8>, VaultError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -282,13 +321,13 @@ fn read_envelope(path: &Path) -> Result<Envelope, VaultError> {
         }
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_LEN + 1)
+    file.take(max_length + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| VaultError::Io)?;
-    if bytes.len() as u64 > MAX_FILE_LEN {
+    if bytes.len() as u64 > max_length {
         return Err(VaultError::Corrupt);
     }
-    Envelope::parse(&bytes)
+    Ok(bytes)
 }
 
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
@@ -711,7 +750,8 @@ mod tests {
         let (vault, _phrase) = create(&path);
         let before = fs::read(&path).unwrap();
 
-        let result = vault.rotate(&password("incorrect-horse"), crate::DEFAULT_PHRASE_WORDS);
+        let result =
+            vault.prepare_rotation(&password("incorrect-horse"), crate::DEFAULT_PHRASE_WORDS);
 
         assert_eq!(result.err(), Some(VaultError::UnlockFailed));
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -730,7 +770,23 @@ mod tests {
         let old_copy = Envelope::parse(&fs::read(&path).unwrap()).unwrap();
         let old_dek = old_copy.unlock_with_password(&current).unwrap();
 
-        let new_phrase = vault.rotate(&current, crate::DEFAULT_PHRASE_WORDS).unwrap();
+        let before = fs::read(&path).unwrap();
+        let new_phrase = vault
+            .prepare_rotation(&current, crate::DEFAULT_PHRASE_WORDS)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(Envelope::parse(&before)
+            .unwrap()
+            .unlock_with_recovery(&old_phrase)
+            .is_ok());
+        drop(vault);
+        let vault = VaultBackend::open(&path).unwrap();
+        assert_eq!(
+            vault.confirm_rotation(&current, &old_phrase),
+            Err(VaultError::UnlockFailed)
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        vault.confirm_rotation(&current, &new_phrase).unwrap();
 
         assert!(vault.is_unlocked());
         assert_ne!(new_phrase.as_bytes(), old_phrase.as_bytes());
@@ -748,6 +804,26 @@ mod tests {
             .recover(&new_phrase, &password("a-new-long-password"))
             .unwrap();
         assert_eq!(directory_names(&path), ["vault"]);
+    }
+
+    #[test]
+    fn a_staged_rotation_cannot_overwrite_a_newer_vault_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let password = password("correct-horse-battery");
+        let (vault, old_phrase) = create(&path);
+        let proposed = vault
+            .prepare_rotation(&password, crate::DEFAULT_PHRASE_WORDS)
+            .unwrap();
+        vault.store(&secret("new-entry"), MATERIAL).unwrap();
+        let updated = fs::read(&path).unwrap();
+        assert_eq!(
+            vault.confirm_rotation(&password, &proposed),
+            Err(VaultError::RotationUnavailable)
+        );
+        assert_eq!(fs::read(&path).unwrap(), updated);
+        vault.recover(&old_phrase, &password).unwrap();
+        assert_eq!(vault.load(&secret("new-entry")).unwrap(), MATERIAL);
     }
 
     #[test]

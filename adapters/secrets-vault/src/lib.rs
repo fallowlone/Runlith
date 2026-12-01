@@ -39,6 +39,8 @@ pub enum VaultError {
     AlreadyExists,
     /// No vault file exists at the path.
     NotFound,
+    /// There is no staged rotation for the current vault contents.
+    RotationUnavailable,
     /// Reading or writing the vault file failed.
     Io,
 }
@@ -58,6 +60,7 @@ impl fmt::Display for VaultError {
             Self::Locked => "vault is locked",
             Self::AlreadyExists => "vault already exists",
             Self::NotFound => "vault not found",
+            Self::RotationUnavailable => "no current staged rotation; run vault rotate again",
             Self::Io => "vault file access failed",
         };
         f.write_str(message)

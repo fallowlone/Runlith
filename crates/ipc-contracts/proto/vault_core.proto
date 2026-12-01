@@ -65,9 +65,13 @@ message VaultRecoverRequest {
   uint32 idle_minutes = 3;
 }
 
-// New data key and a new recovery phrase; the password is unchanged.
 message VaultRotateRequest {
   bytes password = 1;
+}
+
+message VaultRotateConfirmRequest {
+  bytes password = 1;
+  bytes recovery_phrase = 2;
 }
 
 message VaultCoreRequest {
@@ -79,7 +83,9 @@ message VaultCoreRequest {
     VaultStoreRequest store = 5;
     VaultChangePasswordRequest change_password = 6;
     VaultRecoverRequest recover = 7;
-    VaultRotateRequest rotate = 8;
+    VaultRotateRequest rotate = 8; // Legacy one-step rotation. Current daemons refuse it.
+    VaultRotateRequest prepare_rotation = 9;
+    VaultRotateConfirmRequest confirm_rotation = 10;
   }
 }
 
@@ -91,8 +97,7 @@ message VaultStatusResponse {
   optional uint64 unlocked_until_ms = 3;
 }
 
-// Answer to create and rotate: the generated recovery phrase, shown to the
-// operator once, plus the resulting status.
+// Answer to create and rotation preparation: the generated recovery phrase.
 message VaultPhraseResponse {
   bytes recovery_phrase = 1;
   VaultStatusResponse status = 2;

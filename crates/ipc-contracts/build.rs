@@ -7,13 +7,14 @@
 
 /// Kept in sync with the redacting `Debug` impls in `src/lib.rs`; a missing
 /// impl fails the build, an extra one conflicts with the generated derive.
-const SECRET_BEARING_MESSAGES: [&str; 8] = [
+const SECRET_BEARING_MESSAGES: [&str; 9] = [
     "VaultCreateRequest",
     "VaultUnlockRequest",
     "VaultStoreRequest",
     "VaultChangePasswordRequest",
     "VaultRecoverRequest",
     "VaultRotateRequest",
+    "VaultRotateConfirmRequest",
     "VaultPhraseResponse",
     // Carries the org AEAD key for one accept call (ADR-0047 §3):
     // secret material, never rendered in logs (INV-008).

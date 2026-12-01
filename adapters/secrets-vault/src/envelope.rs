@@ -25,6 +25,7 @@ const KEY_LEN: usize = 32;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
+pub(crate) const ROTATION_PROOF_LEN: usize = NONCE_LEN + 32 + TAG_LEN;
 const PREFIX_LEN: usize = MAGIC.len() + 2 + 3 * 4;
 const SLOT_LEN: usize = SALT_LEN + NONCE_LEN + KEY_LEN + TAG_LEN;
 
@@ -95,6 +96,44 @@ impl Dek {
         getrandom::fill(key.as_mut()).map_err(|_| VaultError::Unavailable)?;
         Ok(Self(key))
     }
+
+    pub(crate) fn seal_rotation_proof(
+        &self,
+        fingerprint: &[u8],
+        phrase: &RecoveryPhrase,
+    ) -> Result<Vec<u8>, VaultError> {
+        let (nonce, proof) = seal(&self.0, &rotation_aad(phrase), fingerprint)?;
+        let mut bytes = nonce.to_vec();
+        bytes.extend_from_slice(&proof);
+        Ok(bytes)
+    }
+
+    pub(crate) fn check_rotation_proof(
+        &self,
+        bytes: &[u8],
+        fingerprint: &[u8],
+        phrase: &RecoveryPhrase,
+    ) -> Result<(), VaultError> {
+        if bytes.len() != ROTATION_PROOF_LEN {
+            return Err(VaultError::Corrupt);
+        }
+        let (nonce, proof) = bytes.split_at(NONCE_LEN);
+        let nonce = nonce.try_into().map_err(|_| VaultError::Corrupt)?;
+        let prepared = open(&self.0, nonce, &rotation_aad(phrase), proof)
+            .map_err(|_| VaultError::UnlockFailed)?;
+        if prepared.as_slice() != fingerprint {
+            return Err(VaultError::RotationUnavailable);
+        }
+        Ok(())
+    }
+}
+
+fn rotation_aad(phrase: &RecoveryPhrase) -> Zeroizing<Vec<u8>> {
+    let label = b"RLVault pending rotation v1\0";
+    let mut aad = Zeroizing::new(Vec::with_capacity(label.len() + phrase.as_bytes().len()));
+    aad.extend_from_slice(label);
+    aad.extend_from_slice(phrase.as_bytes());
+    aad
 }
 
 pub(crate) struct Entry {

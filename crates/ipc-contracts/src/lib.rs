@@ -291,6 +291,7 @@ redacted_debug!(
     VaultChangePasswordRequest,
     VaultRecoverRequest,
     VaultRotateRequest,
+    VaultRotateConfirmRequest,
     VaultPhraseResponse,
     OrgAcceptEnvelopeRequest,
 );
@@ -448,7 +449,7 @@ mod tests {
             control_request, control_response, vault_core_request, vault_core_response,
             ControlRequest, ControlResponse, VaultChangePasswordRequest, VaultCoreRequest,
             VaultCoreResponse, VaultCreateRequest, VaultPhraseResponse, VaultRecoverRequest,
-            VaultRotateRequest, VaultStoreRequest, VaultUnlockRequest,
+            VaultRotateConfirmRequest, VaultRotateRequest, VaultStoreRequest, VaultUnlockRequest,
         };
         use vault_core_request::Payload;
 
@@ -478,6 +479,11 @@ mod tests {
                 idle_minutes: 0,
             }),
             Payload::Rotate(VaultRotateRequest { password: secret() }),
+            Payload::PrepareRotation(VaultRotateRequest { password: secret() }),
+            Payload::ConfirmRotation(VaultRotateConfirmRequest {
+                password: secret(),
+                recovery_phrase: secret(),
+            }),
         ];
         for payload in requests {
             let envelope = ControlRequest {

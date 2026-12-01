@@ -13,7 +13,7 @@ use ipc_contracts::{
     VAULT_PROVIDER_CREDENTIAL_ENTRY,
 };
 
-pub const USAGE: &str = "agentctl vault <init|unlock|recover> [--idle-minutes <1-720>] | agentctl vault <lock|status|store|change-password|rotate>";
+pub const USAGE: &str = "agentctl vault <init|unlock|recover> [--idle-minutes <1-720>] | agentctl vault <lock|status|store|change-password|rotate|rotate-confirm>";
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -27,6 +27,7 @@ pub enum VaultCommand {
     ChangePassword,
     Recover { idle_minutes: u32 },
     Rotate,
+    RotateConfirm,
 }
 
 /// Parses the words after `vault`. `idle_minutes = 0` asks the daemon for its
@@ -48,6 +49,7 @@ pub fn parse(args: &[String]) -> Result<VaultCommand, ()> {
         ("store", []) => Ok(VaultCommand::Store),
         ("change-password", []) => Ok(VaultCommand::ChangePassword),
         ("rotate", []) => Ok(VaultCommand::Rotate),
+        ("rotate-confirm", []) => Ok(VaultCommand::RotateConfirm),
         _ => Err(()),
     }
 }
@@ -158,8 +160,8 @@ async fn run(command: VaultCommand) -> ExitCode {
     use ipc_contracts::proto::{
         vault_core_request::Payload as Request, vault_core_response::Payload as Response,
         VaultChangePasswordRequest, VaultCoreRequest, VaultCreateRequest, VaultLockRequest,
-        VaultRecoverRequest, VaultRotateRequest, VaultStatusRequest, VaultStoreRequest,
-        VaultUnlockRequest,
+        VaultRecoverRequest, VaultRotateConfirmRequest, VaultRotateRequest, VaultStatusRequest,
+        VaultStoreRequest, VaultUnlockRequest,
     };
 
     let needs_secret = !matches!(command, VaultCommand::Lock | VaultCommand::Status);
@@ -220,7 +222,17 @@ async fn run(command: VaultCommand) -> ExitCode {
                 }))
             }),
         VaultCommand::Rotate => terminal::read_secret("Vault password: ")
-            .map(|password| Request::Rotate(VaultRotateRequest { password })),
+            .map(|password| Request::PrepareRotation(VaultRotateRequest { password })),
+        VaultCommand::RotateConfirm => terminal::read_secret("New recovery phrase saved offline: ")
+            .and_then(|words| {
+                let mut words = zeroize::Zeroizing::new(words);
+                terminal::read_secret("Vault password: ").map(|password| {
+                    Request::ConfirmRotation(VaultRotateConfirmRequest {
+                        password,
+                        recovery_phrase: std::mem::take(&mut *words),
+                    })
+                })
+            }),
     };
     let request = match request {
         Ok(request) => request,
@@ -247,6 +259,9 @@ async fn run(command: VaultCommand) -> ExitCode {
         .unwrap_or(0);
     match response.payload {
         Some(Response::Status(status)) => {
+            if command == VaultCommand::RotateConfirm {
+                println!("Vault rotation confirmed. The previous recovery phrase no longer opens the vault.");
+            }
             print_lines(&status_lines(&status, now_ms));
             ExitCode::SUCCESS
         }
@@ -257,7 +272,7 @@ async fn run(command: VaultCommand) -> ExitCode {
             println!("    {}", String::from_utf8_lossy(&words));
             println!();
             if command == VaultCommand::Rotate {
-                println!("The previous recovery phrase no longer opens the vault.");
+                println!("The previous recovery phrase remains active until you run `agentctl vault rotate-confirm`.");
             }
             if let Some(status) = phrase.status {
                 print_lines(&status_lines(&status, now_ms));
@@ -432,6 +447,10 @@ mod tests {
             Ok(VaultCommand::ChangePassword)
         );
         assert_eq!(parse(&args(&["rotate"])), Ok(VaultCommand::Rotate));
+        assert_eq!(
+            parse(&args(&["rotate-confirm"])),
+            Ok(VaultCommand::RotateConfirm)
+        );
     }
 
     /// No secret is ever accepted as an argument.
