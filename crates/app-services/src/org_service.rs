@@ -395,6 +395,16 @@ impl<S: OrgStorePort> OrgService<S> {
         self.store.list_usage(org_id)
     }
 
+    pub fn usage_page(
+        &self,
+        org_id: &OrganizationId,
+        after: Option<(u64, &org::model::UsageId)>,
+        limit: u32,
+    ) -> Result<Vec<UsageEntry>, OrgError> {
+        self.get_organization(org_id)?;
+        self.store.usage_page(org_id, after, limit)
+    }
+
     pub fn sync_head(&self, org_id: &OrganizationId) -> Result<u64, OrgError> {
         self.get_organization(org_id)?;
         self.store.sync_head(org_id)

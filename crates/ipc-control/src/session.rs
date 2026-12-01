@@ -2240,7 +2240,10 @@ mod tests {
             ControlRequest {
                 payload: Some(control_request::Payload::MemoryCore(MemoryCoreRequest {
                     payload: Some(memory_core_request::Payload::ListEligible(
-                        MemoryListEligibleRequest { now_millis: 1_000 },
+                        MemoryListEligibleRequest {
+                            now_millis: 1_000,
+                            after_id: None,
+                        },
                     )),
                 })),
             }

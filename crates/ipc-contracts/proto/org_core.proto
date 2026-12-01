@@ -26,6 +26,12 @@ message OrgCreateRequest {
 
 message OrgIdRequest { string org_id = 1; }
 
+message OrgListUsageRequest {
+  string org_id = 1;
+  // Present (empty to start) when the client supports multiple replies.
+  optional string cursor = 2;
+}
+
 message OrgArchiveRequest {
   string actor_membership_id = 1;
   string org_id = 2;
@@ -119,7 +125,7 @@ message OrgCoreRequest {
     OrgWritePolicyRequest write_policy = 11;
     OrgIdRequest get_policy = 12;
     OrgRecordUsageRequest record_usage = 13;
-    OrgIdRequest list_usage = 14;
+    OrgListUsageRequest list_usage = 14;
     OrgCheckQuotaRequest check_quota = 15;
     OrgIdRequest sync_head = 16;
     OrgAcceptEnvelopeRequest accept_envelope = 17;
@@ -182,6 +188,7 @@ message OrgListResponse {
   repeated OrgTeamResponse teams = 1;
   repeated OrgMembershipResponse memberships = 2;
   repeated OrgUsageResponse usage = 3;
+  string next_cursor = 4;
 }
 
 message OrgHeadResponse {

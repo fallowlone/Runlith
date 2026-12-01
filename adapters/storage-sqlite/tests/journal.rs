@@ -117,7 +117,7 @@ fn fresh_database_reaches_current_schema() {
     let db = TestDb::new("fresh-current");
     let store = db.open();
     assert_eq!(store.schema_version().unwrap(), SUPPORTED_SCHEMA_VERSION);
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 41);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 42);
     assert!(store.list_events_ordered().unwrap().is_empty());
 }
 
@@ -1197,7 +1197,8 @@ fn legacy_journal_without_hashes_is_backfilled_on_upgrade() {
     // Rebuild the schema-31 shape: no hash columns, 0031 UPDATE guard intact.
     db.raw()
         .execute_batch(
-            "DROP TABLE IF EXISTS entity_links;
+            "DROP TRIGGER review_record_supersession_scope;
+             DROP TABLE IF EXISTS entity_links;
              DROP TABLE IF EXISTS entities;
              DROP TABLE IF EXISTS task_acceptance_statements;
              ALTER TABLE tasks DROP COLUMN requires_workspace_change;

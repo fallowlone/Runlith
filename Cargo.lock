@@ -125,6 +125,7 @@ name = "app-services"
 version = "0.1.0"
 dependencies = [
  "agent-runtime",
+ "app-services",
  "background",
  "background-contract",
  "context-engine",

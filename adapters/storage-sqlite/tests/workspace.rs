@@ -260,10 +260,24 @@ fn test_mutation_policy_and_evaluated_base_are_immutable_and_recoverable() {
             ],
         )
         .unwrap();
-    assert!(db
-        .open()
-        .get_evaluated_policy_base(exec.id().as_str())
-        .is_err());
+    let mut store = db.open();
+    assert_eq!(
+        store.get_evaluated_policy_base(exec.id().as_str()).unwrap(),
+        Some(binding),
+    );
+    assert!(matches!(
+        store.get_current_evaluated_policy_base(exec.id().as_str()),
+        Err(storage_sqlite::StorageError::Stale { .. })
+    ));
+    assert!(matches!(
+        store.bind_evaluated_policy_base(
+            exec.id().as_str(),
+            task.id().as_str(),
+            lease.id().as_str(),
+            lease.base_revision().as_str(),
+        ),
+        Err(storage_sqlite::StorageError::Stale { .. })
+    ));
 }
 
 #[test]

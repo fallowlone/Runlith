@@ -148,6 +148,15 @@ impl<S: MemoryStorePort> MemoryService<S> {
         self.store.list_eligible(now)
     }
 
+    pub fn eligible_page(
+        &self,
+        now: u64,
+        after: Option<&MemoryId>,
+        limit: u32,
+    ) -> Result<Vec<MemoryRecord>, MemoryError> {
+        self.store.eligible_page(now, after, limit)
+    }
+
     /// Builds ADR-0042 selection candidates from eligible memory only
     /// (TASK-0185). Ineligible records (proposed, stale, superseded,
     /// retired, expired, SECRET) never become candidates by

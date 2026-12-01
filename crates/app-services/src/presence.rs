@@ -58,14 +58,15 @@ impl PresenceAuthority for DenyPresence {
     }
 }
 
-/// Test minter with a fixed clock and unique nonces. No production
-/// caller may use it.
+/// Test minter with a fixed clock and unique nonces.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct TestPresenceAuthority {
     now_ms: u64,
     next_nonce: std::sync::atomic::AtomicU64,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl TestPresenceAuthority {
     pub fn new(now_ms: u64) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -78,6 +79,7 @@ impl TestPresenceAuthority {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PresenceAuthority for TestPresenceAuthority {
     fn prove(
         &self,
@@ -95,8 +97,7 @@ impl PresenceAuthority for TestPresenceAuthority {
 
 /// B1-grade fresh interactive user-presence authority (ADR-0033/0036 D1).
 ///
-/// Opaque: only a [`PresenceAuthority`] mints it. `for_test` exists so
-/// the boundary stays testable; no production caller may use it.
+/// Opaque: only a [`PresenceAuthority`] mints it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FreshPresenceProof {
     operation: String,
@@ -106,6 +107,7 @@ pub struct FreshPresenceProof {
 }
 
 impl FreshPresenceProof {
+    #[cfg(any(test, feature = "test-support"))]
     fn mint(
         operation: &str,
         input_digest: &str,
@@ -133,35 +135,6 @@ impl FreshPresenceProof {
         })
     }
 
-    /// Test-only proof with a unique nonce and fixed test operation.
-    /// Production minting requires the trusted control surface; this
-    /// constructor must stay uncalled outside tests.
-    pub fn for_test() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self {
-            operation: "test-operation".to_owned(),
-            input_digest: format!("sha256:{}", "0".repeat(64)),
-            nonce: format!("test-nonce-{nonce}"),
-            proven_at_ms: 1_700_000_000_000,
-        }
-    }
-
-    /// Test-only proof for an exact operation. Production minting
-    /// requires the trusted control surface; this constructor must stay
-    /// uncalled outside tests.
-    pub fn for_test_operation(operation: &str, input_digest: &str, now_ms: u64) -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self::mint(
-            operation,
-            input_digest,
-            &format!("test-nonce-{nonce}"),
-            now_ms,
-        )
-        .expect("test operation proof is well-formed")
-    }
-
     pub fn operation(&self) -> &str {
         &self.operation
     }
@@ -179,18 +152,21 @@ impl FreshPresenceProof {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn valid_operation(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 1024
         && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn valid_nonce(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn valid_sha256(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64
@@ -236,12 +212,5 @@ mod tests {
             DenyPresence.prove("review-setting:rev=4:path=b1", &digest),
             Err(PresenceError::ControlHostUnavailable)
         ));
-    }
-
-    #[test]
-    fn test_proof_carries_unique_nonce() {
-        let first = FreshPresenceProof::for_test();
-        let second = FreshPresenceProof::for_test();
-        assert_ne!(first.nonce(), second.nonce());
     }
 }

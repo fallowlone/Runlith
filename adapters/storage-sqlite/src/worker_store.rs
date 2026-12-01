@@ -5,7 +5,7 @@ use worker::model::{
     CapabilityScope, Challenge, ChallengeId, DeviceId, DeviceRecord, DeviceState, JobId, JobStatus,
     WorkerError, WorkerJob,
 };
-use worker::port::{JobTransition, WorkerStorePort};
+use worker::port::{JobTermination, JobTransition, WorkerStorePort};
 
 use crate::task_store::SqliteStore;
 
@@ -304,6 +304,32 @@ impl WorkerStorePort for SqliteStore {
             "UPDATE worker_jobs SET status=?2, claimed_by=?3, finished_at=?4, evidence_ref=?5 WHERE job_id=?1",
             params![id.as_str(), job.status.as_str(), device_id.as_str(), job.finished_at.map(|v| u64_to_i64(v, "finished_at")).transpose()?, job.evidence_ref],
         ).map_err(backend)?;
+        tx.commit().map_err(backend)?;
+        Ok(job)
+    }
+
+    fn terminate_job(
+        &mut self,
+        id: &JobId,
+        outcome: JobTermination,
+        now: u64,
+    ) -> Result<WorkerJob, WorkerError> {
+        let tx = self
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let mut job = load_job(&tx, id)?.ok_or_else(|| WorkerError::NotFound(id.to_string()))?;
+        let finished_at = now.max(job.created_at);
+        outcome.apply(&mut job, finished_at)?;
+        tx.execute(
+            "UPDATE worker_jobs SET status=?2, finished_at=?3 WHERE job_id=?1",
+            params![
+                id.as_str(),
+                job.status.as_str(),
+                u64_to_i64(finished_at, "finished_at")?
+            ],
+        )
+        .map_err(backend)?;
         tx.commit().map_err(backend)?;
         Ok(job)
     }

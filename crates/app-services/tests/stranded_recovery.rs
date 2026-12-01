@@ -207,6 +207,42 @@ fn running_task_with_open_attempt(
 }
 
 #[test]
+fn sweep_exposes_a_legacy_success_without_a_submission() {
+    let db = TestDb::new();
+    let (task_id, execution_id, attempt_id) =
+        running_task_with_open_attempt(&db, "T-legacy", "E-legacy", "A-legacy");
+    db.runtime()
+        .conclude_attempt(
+            &execution_id,
+            &attempt_id,
+            AttemptOutcome::Succeeded,
+            "provider completed",
+        )
+        .unwrap();
+    let mut tasks = db.service();
+    let report = tasks.reconcile_stranded().unwrap();
+    assert_eq!(
+        report.needs_operator,
+        [(task_id.clone(), TaskState::Blocked)]
+    );
+    assert!(report.interrupted.is_empty());
+    assert_eq!(state(&tasks, &task_id), TaskState::Blocked);
+    assert_eq!(
+        db.runtime()
+            .get_attempt(&attempt_id)
+            .unwrap()
+            .unwrap()
+            .outcome(),
+        Some(AttemptOutcome::Succeeded),
+    );
+    assert!(tasks
+        .reconcile_stranded()
+        .unwrap()
+        .needs_operator
+        .is_empty());
+}
+
+#[test]
 fn sweep_concludes_open_attempt_of_dead_daemon_and_parks_the_task_blocked() {
     let db = TestDb::new();
     let (task_id, execution_id, attempt_id) =

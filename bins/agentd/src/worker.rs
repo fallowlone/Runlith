@@ -4,12 +4,12 @@ use app_services::worker_service::{OfferRequest, WorkerService};
 use ipc_contracts::proto::{
     worker_core_request, worker_core_response, WorkerChallengeResponse, WorkerCoreRequest,
     WorkerCoreResponse, WorkerDeviceResponse, WorkerErrorResponse, WorkerJobResponse,
-    WorkerListResponse,
+    WorkerJobTermination, WorkerListResponse, WorkerTerminateJobRequest,
 };
 use worker::model::{
     CapabilityScope, ChallengeId, DeviceId, DeviceRecord, JobId, WorkerError, WorkerJob,
 };
-use worker::port::WorkerStorePort;
+use worker::port::{JobTermination, WorkerStorePort};
 
 fn error_response(code: &str, detail: &str) -> WorkerCoreResponse {
     WorkerCoreResponse {
@@ -24,7 +24,7 @@ pub fn unavailable() -> WorkerCoreResponse {
     error_response("unavailable", "worker composition is not available")
 }
 
-fn map_error(error: &WorkerError) -> WorkerCoreResponse {
+pub(crate) fn map_error(error: &WorkerError) -> WorkerCoreResponse {
     let code = match error {
         WorkerError::InvalidInput(_) => "invalid_input",
         WorkerError::UnknownKind(_) => "unknown_kind",
@@ -38,6 +38,36 @@ fn map_error(error: &WorkerError) -> WorkerCoreResponse {
         WorkerError::BackendFailure { .. } => "backend_failure",
     };
     error_response(code, &error.to_string())
+}
+
+fn termination(
+    request: &WorkerTerminateJobRequest,
+) -> Result<(JobId, JobTermination), WorkerError> {
+    let id = JobId::new(request.job_id.clone())?;
+    let outcome = match WorkerJobTermination::try_from(request.outcome) {
+        Ok(WorkerJobTermination::Failed) => JobTermination::Failed,
+        Ok(WorkerJobTermination::Blocked) => JobTermination::Blocked,
+        Ok(WorkerJobTermination::Unspecified) | Err(_) => {
+            return Err(WorkerError::InvalidInput(
+                "expected FAILED or BLOCKED".to_owned(),
+            ));
+        }
+    };
+    Ok((id, outcome))
+}
+
+pub(crate) fn confirmation_reason(
+    request: &WorkerCoreRequest,
+) -> Result<Option<String>, WorkerError> {
+    let Some(worker_core_request::Payload::TerminateJob(request)) = &request.payload else {
+        return Ok(None);
+    };
+    let (id, outcome) = termination(request)?;
+    Ok(Some(format!("End worker job {id} as {}", outcome.as_str())))
+}
+
+pub(crate) fn presence_refusal(cause: &str) -> WorkerCoreResponse {
+    error_response("user_presence_required", cause)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -226,6 +256,18 @@ pub fn dispatch<S: WorkerStorePort>(
                     payload: Some(worker_core_response::Payload::Job(job_response(&j))),
                 },
                 Err(e) => map_error(&e),
+            }
+        }
+        Some(worker_core_request::Payload::TerminateJob(req)) => {
+            let (id, outcome) = match termination(&req) {
+                Ok(termination) => termination,
+                Err(error) => return map_error(&error),
+            };
+            match service.terminate_job(&id, outcome) {
+                Ok(job) => WorkerCoreResponse {
+                    payload: Some(worker_core_response::Payload::Job(job_response(&job))),
+                },
+                Err(error) => map_error(&error),
             }
         }
         Some(worker_core_request::Payload::ListJobs(_)) => match service.list_jobs() {

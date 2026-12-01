@@ -214,10 +214,30 @@ pub fn dispatch<S: memory::port::MemoryStorePort>(
             }
         }
         Some(memory_core_request::Payload::ListEligible(list)) => {
-            match service.list_eligible(list.now_millis) {
-                Ok(records) => MemoryCoreResponse {
+            let after = match list
+                .after_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(parse_id)
+                .transpose()
+            {
+                Ok(after) => after,
+                Err(error) => return map_error(&error),
+            };
+            let page = crate::list_page::build(
+                list.after_id.is_some(),
+                after,
+                1,
+                |after, limit| service.eligible_page(list.now_millis, after, limit),
+                |record| record_response(record, false),
+                |record| record.id.clone(),
+                || MemoryError::InvalidInput("memory list exceeds one IPC frame".to_owned()),
+            );
+            match page {
+                Ok((records, after)) => MemoryCoreResponse {
                     payload: Some(memory_core_response::Payload::List(MemoryListResponse {
-                        records: records.iter().map(|r| record_response(r, false)).collect(),
+                        records,
+                        next_after_id: after.map_or_else(String::new, |id| id.to_string()),
                     })),
                 },
                 Err(e) => map_error(&e),
@@ -308,12 +328,22 @@ mod tests {
             Ok(Vec::new())
         }
         fn list_eligible(&self, now: u64) -> Result<Vec<MemoryRecord>, MemoryError> {
+            self.eligible_page(now, None, u32::MAX)
+        }
+
+        fn eligible_page(
+            &self,
+            now: u64,
+            after: Option<&MemoryId>,
+            limit: u32,
+        ) -> Result<Vec<MemoryRecord>, MemoryError> {
             Ok(self
                 .inner
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|r| r.is_context_eligible(now))
+                .filter(|r| after.is_none_or(|id| &r.id > id) && r.is_context_eligible(now))
+                .take(limit as usize)
                 .cloned()
                 .collect())
         }
@@ -321,6 +351,75 @@ mod tests {
 
     fn fp(byte: &str) -> String {
         format!("sha256:{}", byte.repeat(32))
+    }
+
+    #[test]
+    fn eligible_memory_pages_preserve_all_large_records() {
+        use prost::Message as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            storage_sqlite::SqliteStore::open(directory.path().join("memory.sqlite3")).unwrap();
+        let mut service = MemoryService::new(store);
+        let mut expected = Vec::new();
+        for index in 0..24 {
+            let reply = dispatch(
+                &mut service,
+                MemoryCoreRequest {
+                    payload: Some(memory_core_request::Payload::Capture(
+                        MemoryCaptureRequest {
+                            kind: "EPISODIC".to_owned(),
+                            content: format!("{index}: {}", "🌳".repeat(15_000)),
+                            source_refs: vec![MemorySourceRef {
+                                kind: "TASK".to_owned(),
+                                reference: format!("TASK-{index}"),
+                                revision: "rev1".to_owned(),
+                            }],
+                            confidence: 900,
+                            sensitivity: "PROJECT".to_owned(),
+                            author_ref: "agent-a".to_owned(),
+                            ..Default::default()
+                        },
+                    )),
+                },
+            );
+            let Some(memory_core_response::Payload::Record(record)) = reply.payload else {
+                panic!("could not seed memory: {reply:?}");
+            };
+            let id = MemoryId::new(&record.memory_id).unwrap();
+            service.validate(&id, "reviewer", 2_000).unwrap();
+            expected.push(record.memory_id);
+        }
+        expected.sort();
+        let request = |after_id| MemoryCoreRequest {
+            payload: Some(memory_core_request::Payload::ListEligible(
+                MemoryListEligibleRequest {
+                    now_millis: 3_000,
+                    after_id,
+                },
+            )),
+        };
+        assert!(matches!(
+            dispatch(&mut service, request(None)).payload,
+            Some(memory_core_response::Payload::Error(error)) if error.code == "invalid_input"
+        ));
+        let mut after = String::new();
+        let mut observed = Vec::new();
+        for _ in 0..24 {
+            let response = dispatch(&mut service, request(Some(after.clone())));
+            assert!(response.encoded_len() < ipc_transport::MAX_FRAME_BYTES);
+            let Some(memory_core_response::Payload::List(page)) = response.payload else {
+                panic!("memory page refused");
+            };
+            observed.extend(page.records.into_iter().map(|record| record.memory_id));
+            if page.next_after_id.is_empty() {
+                assert_eq!(observed, expected);
+                return;
+            }
+            assert!(page.next_after_id > after);
+            after = page.next_after_id;
+        }
+        panic!("memory pagination did not end");
     }
 
     #[test]
@@ -397,7 +496,10 @@ mod tests {
             &mut service,
             MemoryCoreRequest {
                 payload: Some(memory_core_request::Payload::ListEligible(
-                    MemoryListEligibleRequest { now_millis: 3_000 },
+                    MemoryListEligibleRequest {
+                        now_millis: 3_000,
+                        after_id: None,
+                    },
                 )),
             },
         );

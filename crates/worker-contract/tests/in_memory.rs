@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use worker::model::{
     Challenge, ChallengeId, DeviceId, DeviceRecord, JobId, WorkerError, WorkerJob,
 };
-use worker::port::{JobTransition, WorkerStorePort};
+use worker::port::{JobTermination, JobTransition, WorkerStorePort};
 use worker_contract::run_worker_store_contract;
 
 #[derive(Default)]
@@ -95,6 +95,20 @@ impl WorkerStorePort for InMemory {
             .get_mut(id)
             .ok_or_else(|| WorkerError::NotFound(id.to_string()))?;
         transition.apply(job, &device)?;
+        Ok(job.clone())
+    }
+    fn terminate_job(
+        &mut self,
+        id: &JobId,
+        outcome: JobTermination,
+        now: u64,
+    ) -> Result<WorkerJob, WorkerError> {
+        let mut inner = self.inner.lock().unwrap();
+        let job = inner
+            .jobs
+            .get_mut(id)
+            .ok_or_else(|| WorkerError::NotFound(id.to_string()))?;
+        outcome.apply(job, now.max(job.created_at))?;
         Ok(job.clone())
     }
     fn list_jobs(&self) -> Result<Vec<WorkerJob>, WorkerError> {

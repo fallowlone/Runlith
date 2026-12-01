@@ -112,7 +112,8 @@ fn healthy_old_version_migrates_with_private_backup_and_keeps_three() {
     for round in 0..5 {
         raw(
             &path,
-            "DROP TABLE org_usage_entries; DROP TABLE org_sync_envelopes; DROP TABLE org_policies; \
+            "DROP TRIGGER review_record_supersession_scope; \
+             DROP TABLE org_usage_entries; DROP TABLE org_sync_envelopes; DROP TABLE org_policies; \
              DROP TABLE task_acceptance_statements; ALTER TABLE tasks DROP COLUMN requires_workspace_change; ALTER TABLE task_evidence_requirements DROP COLUMN statement; DROP TABLE org_memberships; DROP TABLE org_teams; DROP TABLE organizations; \
              DROP TABLE org_accounts; PRAGMA user_version = 36;",
         );
@@ -147,7 +148,8 @@ fn schema_39_is_recognized_and_upgraded_to_current() {
     let path = fresh_db(&dir.0);
     raw(
         &path,
-        "ALTER TABLE task_evidence_requirements DROP COLUMN statement; PRAGMA user_version = 39;",
+        "DROP TRIGGER review_record_supersession_scope;
+         ALTER TABLE task_evidence_requirements DROP COLUMN statement; PRAGMA user_version = 39;",
     );
 
     drop(SqliteStore::open(&path).unwrap());
@@ -163,7 +165,8 @@ fn migration_keeps_the_new_backup_when_clock_is_behind_old_names() {
     let path = fresh_db(&dir.0);
     raw(
         &path,
-        "ALTER TABLE tasks DROP COLUMN requires_workspace_change; \
+        "DROP TRIGGER review_record_supersession_scope; \
+         ALTER TABLE tasks DROP COLUMN requires_workspace_change; \
          ALTER TABLE task_evidence_requirements DROP COLUMN statement; PRAGMA user_version = 38;",
     );
     let older: Vec<_> = (0..3)

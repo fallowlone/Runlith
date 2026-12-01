@@ -611,6 +611,10 @@ refused at capture (INV-008) so no read path can leak it; only
 Memory mutations are never replayed automatically by the client —
 an ambiguous reply is re-probed with `memory get`.
 
+Clients can list eligible memory by setting `after_id` to an empty string
+and then following `next_after_id` while keeping the same eligibility time.
+The response's empty cursor marks the end.
+
 ## 18. G11 protocol v10: background routine IPC (implemented)
 
 Protocol version 10 adds the bounded `routine_core` envelope
@@ -637,13 +641,17 @@ up to 30 seconds for the daemon's OS confirmation.
 Protocol version 11 adds the bounded `worker_core` envelope
 (`worker_core = 14`, ADR-0046). Verbs: `enroll`, `revoke`,
 `get_device`, `list_devices`, `offer`, `issue_challenge`, `claim`,
-`complete`, `list_jobs`. Sessions below V11 receive a typed
+`complete`, `list_jobs`, `terminate_job`. Sessions below V11 receive a typed
 `UnsupportedProtocol` refusal. Claim and complete require a fresh,
 single-use ed25519-signed challenge bound to device and job; private
 keys never cross the wire (`agentctl worker keygen|sign` are local).
 Revoking a device blocks all its outstanding claims in the same transaction.
 Repeating the revoke also resolves claims left open by an older coordinator.
 Revoked devices receive no challenges and their results refuse.
+An operator can mark a claimed job `FAILED` or `BLOCKED` with
+`agentctl worker terminate --job <id> --outcome <status>`. The daemon
+asks for local confirmation and preserves the claimant and previous
+history. Use a new offer to retry the work.
 
 ## 20. G13 protocol v12: cloud/team organization IPC (implemented)
 
@@ -659,6 +667,11 @@ quota are enforced there, never in the CLI. Account private keys never
 cross the wire: envelope sealing is local (`agentctl org sync seal`,
 `org keygen`), and the org AEAD key is presented per accept call over
 the authenticated local IPC only — never stored or logged.
+
+Clients can page `list_usage` by starting with an empty `cursor` and
+following `next_cursor`. Usage is ordered by recorded time and ID. Memory
+and usage requests that omit their cursor get the complete list if it fits
+one frame and a typed size error otherwise.
 For `org sync seal`, supply plaintext as a private file with
 `--text-file <path>` or send its raw bytes to `--text-stdin`. Only one
 of the two keys and the plaintext can use stdin in a single invocation.

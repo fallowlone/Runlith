@@ -1,6 +1,7 @@
 use org::model::{
     AccountId, AccountRecord, EnvelopeId, MembershipId, MembershipRecord, OrgError, OrgPolicy,
     OrganizationId, OrganizationRecord, Role, SyncEnvelope, TeamId, TeamRecord, UsageEntry,
+    UsageId,
 };
 use org::port::OrgStorePort;
 use org_contract::run_org_store_contract;
@@ -208,15 +209,26 @@ impl OrgStorePort for InMemory {
         Ok(())
     }
     fn list_usage(&self, org_id: &OrganizationId) -> Result<Vec<UsageEntry>, OrgError> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
+        self.usage_page(org_id, None, u32::MAX)
+    }
+
+    fn usage_page(
+        &self,
+        org_id: &OrganizationId,
+        after: Option<(u64, &UsageId)>,
+        limit: u32,
+    ) -> Result<Vec<UsageEntry>, OrgError> {
+        let inner = self.inner.lock().unwrap();
+        let mut entries: Vec<_> = inner
             .usage
             .iter()
-            .filter(|u| &u.org_id == org_id)
-            .cloned()
-            .collect())
+            .filter(|row| {
+                &row.org_id == org_id
+                    && after.is_none_or(|cursor| (row.recorded_at, &row.id) > cursor)
+            })
+            .collect();
+        entries.sort_by_key(|row| (row.recorded_at, &row.id));
+        Ok(entries.into_iter().take(limit as usize).cloned().collect())
     }
 }
 

@@ -111,6 +111,22 @@ impl crate::task_store::SqliteStore {
         Ok(open)
     }
 
+    /// Detects a historical gap where the latest execution succeeded before
+    /// its task submission was persisted. An execution with no attempts is
+    /// left to the existing explicit pre-attempt recovery path.
+    pub fn latest_execution_has_succeeded(&self, task_id: &TaskId) -> StorageResult<bool> {
+        Ok(self.connection().query_row(
+            "SELECT COALESCE((
+                SELECT a.outcome = ?2 FROM execution_attempts a
+                WHERE a.execution_id = (
+                    SELECT id FROM executions WHERE task_id = ?1 ORDER BY rowid DESC LIMIT 1
+                ) ORDER BY a.position DESC LIMIT 1
+             ), 0)",
+            params![task_id.as_str(), AttemptOutcome::Succeeded.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
     // -- atomic commits ---------------------------------------------------
 
     /// Persists a new validated execution together with its authoritative
@@ -255,15 +271,28 @@ impl crate::task_store::SqliteStore {
         detail: &str,
         event: &NewJournalEvent,
     ) -> StorageResult<JournalEvent> {
+        let transaction = self
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let committed =
+            Self::write_attempt_conclusion(&transaction, attempt_id, outcome, detail, event)?;
+        transaction.commit()?;
+        Ok(committed)
+    }
+
+    fn write_attempt_conclusion(
+        transaction: &rusqlite::Connection,
+        attempt_id: &AttemptId,
+        outcome: agent_runtime::AttemptOutcome,
+        detail: &str,
+        event: &NewJournalEvent,
+    ) -> StorageResult<JournalEvent> {
         if detail.trim().is_empty() {
             return Err(StorageError::ConstraintViolation(
                 "attempt conclusion requires a non-blank detail".to_owned(),
             ));
         }
         require_attempt_concluded_envelope(attempt_id, outcome, event)?;
-        let transaction = self
-            .connection_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let execution_id: Option<String> = transaction
             .query_row(
                 "UPDATE execution_attempts SET outcome = ?1, detail = ?2
@@ -291,10 +320,62 @@ impl crate::task_store::SqliteStore {
                 )),
             });
         };
-        require_attempt_scope(&transaction, &execution_id, event)?;
-        let committed = insert_journal_event(&transaction, event)?;
+        require_attempt_scope(transaction, &execution_id, event)?;
+        insert_journal_event(transaction, event)
+    }
+
+    /// Concludes an attempt and makes its submission visible to verification
+    /// in one transaction. Each lifecycle transition retains its journal event.
+    pub fn conclude_attempt_and_begin_verification(
+        &mut self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+        detail: &str,
+        event: &NewJournalEvent,
+        transitions: [(&Task, &NewJournalEvent); 3],
+    ) -> StorageResult<()> {
+        if event.task_id.as_ref() != Some(task_id) {
+            return Err(StorageError::ConstraintViolation(
+                "attempt submission targets a different task".to_owned(),
+            ));
+        }
+        let transaction = self
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_attempt_conclusion(
+            &transaction,
+            attempt_id,
+            agent_runtime::AttemptOutcome::Succeeded,
+            detail,
+            event,
+        )?;
+        let expected = [
+            (
+                TaskState::Running,
+                TaskState::Submitted,
+                EventType::Submitted,
+            ),
+            (
+                TaskState::Submitted,
+                TaskState::AwaitingReview,
+                EventType::RoutedToReview,
+            ),
+            (
+                TaskState::AwaitingReview,
+                TaskState::Verifying,
+                EventType::VerificationBegan,
+            ),
+        ];
+        for ((task, event), (from, to, kind)) in transitions.into_iter().zip(expected) {
+            if task.state() != to || event.event_type != kind {
+                return Err(StorageError::ConstraintViolation(
+                    "attempt submission carries an unexpected lifecycle transition".to_owned(),
+                ));
+            }
+            Self::write_lifecycle_transition(&transaction, task_id, from, task, event)?;
+        }
         transaction.commit()?;
-        Ok(committed)
+        Ok(())
     }
 
     /// Startup reconciliation of a task stranded by a dead daemon: records

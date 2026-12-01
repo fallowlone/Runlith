@@ -1277,7 +1277,7 @@ where
 pub async fn memory_request(
     endpoint: &UnixEndpoint,
     spawn: impl FnOnce() -> io::Result<Child>,
-    request: MemoryCoreRequest,
+    mut request: MemoryCoreRequest,
 ) -> Result<MemoryCoreResponse, ClientError> {
     let session = connect_or_start_with(spawn, || async {
         let stream = transport_connect(endpoint)
@@ -1288,39 +1288,78 @@ pub async fn memory_request(
     .await?;
     let absence = absence_note(endpoint);
     let mut transport = session.into_inner();
-    let frame = Bytes::from(
-        ControlRequest {
-            payload: Some(control_request::Payload::MemoryCore(request)),
-        }
-        .encode_to_vec(),
-    );
-    transport.write_frame(frame).await.map_err(|error| {
-        ClientError::MemoryAmbiguous(format!(
-            "MemoryCoreRequest send failed ({error}); endpoint {absence}; not replaying"
-        ))
-    })?;
-    let frame = tokio::time::timeout(BUSINESS_RESPONSE_TIMEOUT, transport.read_frame())
-        .await
-        .map_err(|_| {
+    use ipc_contracts::proto::{
+        memory_core_request::Payload as Request, memory_core_response::Payload as Response,
+    };
+    let mut collected = Vec::new();
+    loop {
+        let listing = match &request.payload {
+            Some(Request::ListEligible(list)) => Some(list.clone()),
+            _ => None,
+        };
+        let frame = Bytes::from(
+            ControlRequest {
+                payload: Some(control_request::Payload::MemoryCore(request)),
+            }
+            .encode_to_vec(),
+        );
+        transport.write_frame(frame).await.map_err(|error| {
             ClientError::MemoryAmbiguous(format!(
-                "memory response timeout; endpoint {absence}; not replaying"
-            ))
-        })?
-        .map_err(|error| {
-            ClientError::MemoryAmbiguous(format!(
-                "memory response lost ({error}); endpoint {absence}; not replaying"
+                "MemoryCoreRequest send failed ({error}); endpoint {absence}; not replaying"
             ))
         })?;
-    let response = ControlResponse::decode(&frame[..]).map_err(|error| {
-        ClientError::MemoryAmbiguous(format!(
-            "memory response undecodable ({error}); endpoint {absence}; not replaying"
-        ))
-    })?;
-    match response.payload {
-        Some(control_response::Payload::MemoryCore(response)) => Ok(response),
-        other => Err(ClientError::MemoryAmbiguous(format!(
-            "unexpected memory reply ({other:?}); endpoint {absence}; not replaying"
-        ))),
+        let frame = tokio::time::timeout(BUSINESS_RESPONSE_TIMEOUT, transport.read_frame())
+            .await
+            .map_err(|_| {
+                ClientError::MemoryAmbiguous(format!(
+                    "memory response timeout; endpoint {absence}; not replaying"
+                ))
+            })?
+            .map_err(|error| {
+                ClientError::MemoryAmbiguous(format!(
+                    "memory response lost ({error}); endpoint {absence}; not replaying"
+                ))
+            })?;
+        let response = ControlResponse::decode(&frame[..]).map_err(|error| {
+            ClientError::MemoryAmbiguous(format!(
+                "memory response undecodable ({error}); endpoint {absence}; not replaying"
+            ))
+        })?;
+        match response.payload {
+            Some(control_response::Payload::MemoryCore(mut response)) => {
+                if let (Some(mut listing), Some(Response::List(page))) =
+                    (listing, response.payload.as_mut())
+                {
+                    let next = std::mem::take(&mut page.next_after_id);
+                    let is_empty = page.records.is_empty();
+                    collected.append(&mut page.records);
+                    if !next.is_empty() {
+                        if is_empty
+                            || listing
+                                .after_id
+                                .as_ref()
+                                .is_some_and(|previous| &next <= previous)
+                        {
+                            return Err(ClientError::MemoryAmbiguous(
+                                "memory list cursor did not advance".to_owned(),
+                            ));
+                        }
+                        listing.after_id = Some(next);
+                        request = MemoryCoreRequest {
+                            payload: Some(Request::ListEligible(listing)),
+                        };
+                        continue;
+                    }
+                    page.records = collected;
+                }
+                return Ok(response);
+            }
+            other => {
+                return Err(ClientError::MemoryAmbiguous(format!(
+                    "unexpected memory reply ({other:?}); endpoint {absence}; not replaying"
+                )))
+            }
+        }
     }
 }
 
@@ -1488,6 +1527,14 @@ pub async fn worker_request(
     spawn: impl FnOnce() -> io::Result<Child>,
     request: WorkerCoreRequest,
 ) -> Result<WorkerCoreResponse, ClientError> {
+    let response_timeout = if matches!(
+        request.payload,
+        Some(ipc_contracts::proto::worker_core_request::Payload::TerminateJob(_))
+    ) {
+        ipc_control::USER_PRESENCE_RESPONSE_TIMEOUT
+    } else {
+        BUSINESS_RESPONSE_TIMEOUT
+    };
     let session = connect_or_start_with(spawn, || async {
         let stream = transport_connect(endpoint)
             .await
@@ -1508,7 +1555,7 @@ pub async fn worker_request(
             "WorkerCoreRequest send failed ({error}); endpoint {absence}; not replaying"
         ))
     })?;
-    let frame = tokio::time::timeout(BUSINESS_RESPONSE_TIMEOUT, transport.read_frame())
+    let frame = tokio::time::timeout(response_timeout, transport.read_frame())
         .await
         .map_err(|_| {
             ClientError::WorkerAmbiguous(format!(
@@ -1569,7 +1616,7 @@ where
 pub async fn org_request(
     endpoint: &UnixEndpoint,
     spawn: impl FnOnce() -> io::Result<Child>,
-    request: OrgCoreRequest,
+    mut request: OrgCoreRequest,
 ) -> Result<OrgCoreResponse, ClientError> {
     let session = connect_or_start_with(spawn, || async {
         let stream = transport_connect(endpoint)
@@ -1580,39 +1627,78 @@ pub async fn org_request(
     .await?;
     let absence = absence_note(endpoint);
     let mut transport = session.into_inner();
-    let frame = Bytes::from(
-        ControlRequest {
-            payload: Some(control_request::Payload::OrgCore(request)),
-        }
-        .encode_to_vec(),
-    );
-    transport.write_frame(frame).await.map_err(|error| {
-        ClientError::OrgAmbiguous(format!(
-            "OrgCoreRequest send failed ({error}); endpoint {absence}; not replaying"
-        ))
-    })?;
-    let frame = tokio::time::timeout(BUSINESS_RESPONSE_TIMEOUT, transport.read_frame())
-        .await
-        .map_err(|_| {
+    use ipc_contracts::proto::{
+        org_core_request::Payload as Request, org_core_response::Payload as Response,
+    };
+    let mut collected = Vec::new();
+    loop {
+        let listing = match &request.payload {
+            Some(Request::ListUsage(list)) => Some(list.clone()),
+            _ => None,
+        };
+        let frame = Bytes::from(
+            ControlRequest {
+                payload: Some(control_request::Payload::OrgCore(request)),
+            }
+            .encode_to_vec(),
+        );
+        transport.write_frame(frame).await.map_err(|error| {
             ClientError::OrgAmbiguous(format!(
-                "org response timeout; endpoint {absence}; not replaying"
-            ))
-        })?
-        .map_err(|error| {
-            ClientError::OrgAmbiguous(format!(
-                "org response lost ({error}); endpoint {absence}; not replaying"
+                "OrgCoreRequest send failed ({error}); endpoint {absence}; not replaying"
             ))
         })?;
-    let response = ControlResponse::decode(&frame[..]).map_err(|error| {
-        ClientError::OrgAmbiguous(format!(
-            "org response undecodable ({error}); endpoint {absence}; not replaying"
-        ))
-    })?;
-    match response.payload {
-        Some(control_response::Payload::OrgCore(response)) => Ok(response),
-        other => Err(ClientError::OrgAmbiguous(format!(
-            "unexpected org reply ({other:?}); endpoint {absence}; not replaying"
-        ))),
+        let frame = tokio::time::timeout(BUSINESS_RESPONSE_TIMEOUT, transport.read_frame())
+            .await
+            .map_err(|_| {
+                ClientError::OrgAmbiguous(format!(
+                    "org response timeout; endpoint {absence}; not replaying"
+                ))
+            })?
+            .map_err(|error| {
+                ClientError::OrgAmbiguous(format!(
+                    "org response lost ({error}); endpoint {absence}; not replaying"
+                ))
+            })?;
+        let response = ControlResponse::decode(&frame[..]).map_err(|error| {
+            ClientError::OrgAmbiguous(format!(
+                "org response undecodable ({error}); endpoint {absence}; not replaying"
+            ))
+        })?;
+        match response.payload {
+            Some(control_response::Payload::OrgCore(mut response)) => {
+                if let (Some(mut listing), Some(Response::List(page))) =
+                    (listing, response.payload.as_mut())
+                {
+                    let next = std::mem::take(&mut page.next_cursor);
+                    let is_empty = page.usage.is_empty();
+                    collected.append(&mut page.usage);
+                    if !next.is_empty() {
+                        if is_empty
+                            || listing
+                                .cursor
+                                .as_ref()
+                                .is_some_and(|previous| &next <= previous)
+                        {
+                            return Err(ClientError::OrgAmbiguous(
+                                "org list cursor did not advance".to_owned(),
+                            ));
+                        }
+                        listing.cursor = Some(next);
+                        request = OrgCoreRequest {
+                            payload: Some(Request::ListUsage(listing)),
+                        };
+                        continue;
+                    }
+                    page.usage = collected;
+                }
+                return Ok(response);
+            }
+            other => {
+                return Err(ClientError::OrgAmbiguous(format!(
+                    "unexpected org reply ({other:?}); endpoint {absence}; not replaying"
+                )))
+            }
+        }
     }
 }
 
@@ -2597,6 +2683,7 @@ pub fn parse_memory_args(args: &[String]) -> Result<MemoryCoreRequest, String> {
         }),
         "list" => memory_core_request::Payload::ListEligible(MemoryListEligibleRequest {
             now_millis: now_millis(),
+            after_id: Some(String::new()),
         }),
         _ => return Err(usage()),
     };
@@ -2753,12 +2840,13 @@ pub fn format_routine_response(response: &RoutineCoreResponse) -> Result<String,
     }
 }
 
-pub const WORKER_USAGE: &str = "usage: agentctl worker <enroll|revoke|device|devices|offer|jobs|challenge|claim|complete|keygen|sign> ...\n  enroll --name <n> --public-key <hex64> --by <operator> | revoke <dev_id> | device <dev_id> | devices\n  offer --objective <text> --scope EXECUTION --by <operator> | jobs\n  challenge --device <dev_id> --job <job_id> --nonce <hex64> | claim --job <id> --device <id> --challenge <id> --signature <hex128>\n  complete --job <id> --device <id> --challenge <id> --signature <hex128> --evidence <ref>\n  keygen --secret-out <path> (local, secret never printed) | sign --secret-file <path> (or --secret-stdin) --nonce <hex64> --job <job_id> (local)";
+pub const WORKER_USAGE: &str = "usage: agentctl worker <enroll|revoke|device|devices|offer|jobs|challenge|claim|complete|terminate|keygen|sign> ...\n  enroll --name <n> --public-key <hex64> --by <operator> | revoke <dev_id> | device <dev_id> | devices\n  offer --objective <text> --scope EXECUTION --by <operator> | jobs\n  challenge --device <dev_id> --job <job_id> --nonce <hex64> | claim --job <id> --device <id> --challenge <id> --signature <hex128>\n  complete --job <id> --device <id> --challenge <id> --signature <hex128> --evidence <ref>\n  terminate --job <id> --outcome FAILED|BLOCKED (requires local confirmation)\n  keygen --secret-out <path> (local, secret never printed) | sign --secret-file <path> (or --secret-stdin) --nonce <hex64> --job <job_id> (local)";
 
 pub fn parse_worker_args(args: &[String]) -> Result<WorkerCoreRequest, String> {
     use ipc_contracts::proto::{
         worker_core_request, WorkerChallengeRequest, WorkerClaimRequest, WorkerCompleteRequest,
-        WorkerDeviceIdRequest, WorkerEnrollRequest, WorkerListRequest, WorkerOfferRequest,
+        WorkerDeviceIdRequest, WorkerEnrollRequest, WorkerJobTermination, WorkerListRequest,
+        WorkerOfferRequest, WorkerTerminateJobRequest,
     };
     let usage = || WORKER_USAGE.to_owned();
     let verb = args.first().map(String::as_str).ok_or_else(usage)?;
@@ -2789,6 +2877,14 @@ pub fn parse_worker_args(args: &[String]) -> Result<WorkerCoreRequest, String> {
             now_millis: now_millis(),
         }),
         "jobs" => worker_core_request::Payload::ListJobs(WorkerListRequest {}),
+        "terminate" => worker_core_request::Payload::TerminateJob(WorkerTerminateJobRequest {
+            job_id: flag_value(args, "--job").ok_or_else(usage)?.to_owned(),
+            outcome: match flag_value(args, "--outcome") {
+                Some("FAILED") => WorkerJobTermination::Failed as i32,
+                Some("BLOCKED") => WorkerJobTermination::Blocked as i32,
+                _ => return Err(usage()),
+            },
+        }),
         "challenge" => worker_core_request::Payload::IssueChallenge(WorkerChallengeRequest {
             device_id: flag_value(args, "--device").ok_or_else(usage)?.to_owned(),
             job_id: flag_value(args, "--job").ok_or_else(usage)?.to_owned(),
@@ -3037,9 +3133,12 @@ pub fn parse_org_args(args: &[String]) -> Result<OrgCoreRequest, String> {
                 now_millis: now_millis(),
             })
         }
-        ("usage", Some("list")) => org_core_request::Payload::ListUsage(OrgIdRequest {
-            org_id: flag_value(args, "--org").ok_or_else(usage)?.to_owned(),
-        }),
+        ("usage", Some("list")) => {
+            org_core_request::Payload::ListUsage(ipc_contracts::proto::OrgListUsageRequest {
+                org_id: flag_value(args, "--org").ok_or_else(usage)?.to_owned(),
+                cursor: Some(String::new()),
+            })
+        }
         ("usage", Some("check")) => org_core_request::Payload::CheckQuota(OrgCheckQuotaRequest {
             org_id: flag_value(args, "--org").ok_or_else(usage)?.to_owned(),
             requested_estimate: flag_value(args, "--estimate")

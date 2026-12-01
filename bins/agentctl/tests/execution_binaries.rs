@@ -1891,6 +1891,48 @@ fn memory_capture_validate_list_cycle_through_shipped_binaries() {
         "secret refusal: {}",
         stderr(&secret)
     );
+    let mut expected = vec![id];
+    for index in 0..32 {
+        let captured = sandbox.agentctl(&[
+            "memory",
+            "capture",
+            "--kind",
+            "EPISODIC",
+            "--content",
+            &format!("note {index}"),
+            "--source",
+            "TASK:TASK-1:rev1",
+            "--confidence",
+            "900",
+            "--sensitivity",
+            "PROJECT",
+            "--author",
+            "agent-a",
+        ]);
+        assert!(captured.status.success(), "capture: {}", stderr(&captured));
+        let id = stdout(&captured)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        let validated = sandbox.agentctl(&["memory", "validate", &id, "--validator", "reviewer"]);
+        assert!(
+            validated.status.success(),
+            "validate: {}",
+            stderr(&validated)
+        );
+        expected.push(id);
+    }
+    expected.sort();
+    let listed = sandbox.agentctl(&["memory", "list"]);
+    assert!(listed.status.success(), "list: {}", stderr(&listed));
+    let output = stdout(&listed);
+    let observed: Vec<_> = output
+        .lines()
+        .skip(1)
+        .map(|row| row.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(observed, expected);
 }
 
 #[test]
@@ -2162,6 +2204,76 @@ fn worker_enroll_claim_complete_cycle_through_shipped_binaries() {
         "jobs {}",
         stdout(&jobs)
     );
+    for outcome in ["FAILED", "BLOCKED"] {
+        let offered = sandbox.agentctl(&[
+            "worker",
+            "offer",
+            "--objective",
+            "follow-up work",
+            "--by",
+            "operator",
+        ]);
+        assert!(offered.status.success(), "offer: {}", stderr(&offered));
+        let job = stdout(&offered)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        let challenge = sandbox.agentctl(&[
+            "worker",
+            "challenge",
+            "--device",
+            &device_id,
+            "--job",
+            &job,
+            "--nonce",
+            &nonce1,
+        ]);
+        assert!(
+            challenge.status.success(),
+            "challenge: {}",
+            stderr(&challenge)
+        );
+        let challenge = stdout(&challenge)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        let signature = sandbox.agentctl(&[
+            "worker",
+            "sign",
+            "--secret-file",
+            &secret_arg,
+            "--nonce",
+            &nonce1,
+            "--job",
+            &job,
+        ]);
+        assert!(signature.status.success(), "sign: {}", stderr(&signature));
+        let claimed = sandbox.agentctl(&[
+            "worker",
+            "claim",
+            "--job",
+            &job,
+            "--device",
+            &device_id,
+            "--challenge",
+            &challenge,
+            "--signature",
+            stdout(&signature).trim(),
+        ]);
+        assert!(claimed.status.success(), "claim: {}", stderr(&claimed));
+        let terminated =
+            sandbox.agentctl(&["worker", "terminate", "--job", &job, "--outcome", outcome]);
+        assert!(
+            terminated.status.success(),
+            "terminate: {}",
+            stderr(&terminated)
+        );
+        assert!(stdout(&terminated).contains(outcome));
+        let retry = sandbox.agentctl(&["worker", "terminate", "--job", &job, "--outcome", outcome]);
+        assert!(!retry.status.success(), "terminal state changed twice");
+    }
 }
 
 #[test]
@@ -3011,6 +3123,42 @@ fn org_sync_policy_quota_take_effect_between_two_daemon_stores() {
         stderr(&over).contains("over_quota"),
         "refusal: {}",
         stderr(&over)
+    );
+    for index in 0..32 {
+        let usage = receiver.agentctl(&[
+            "org",
+            "usage",
+            "record",
+            "--org",
+            &fixture.org_id,
+            "--account",
+            &fixture.member_account,
+            "--kind",
+            "EXECUTION",
+            "--units",
+            "1",
+            "--cost",
+            "0",
+            "--key",
+            &format!("extra-{index}"),
+        ]);
+        assert!(usage.status.success(), "record usage: {}", stderr(&usage));
+    }
+    let usage = receiver.agentctl(&["org", "usage", "list", "--org", &fixture.org_id]);
+    assert!(usage.status.success(), "list usage: {}", stderr(&usage));
+    let output = stdout(&usage);
+    let keys: std::collections::BTreeSet<_> = output
+        .lines()
+        .skip(1)
+        .map(|line| line.rsplit_once("key=").unwrap().1.to_owned())
+        .collect();
+    assert_eq!(output.lines().count(), 34);
+    assert_eq!(
+        keys,
+        (0..32)
+            .map(|index| format!("extra-{index}"))
+            .chain(["k1".to_owned()])
+            .collect()
     );
     let args = accept_args(
         &env_id,

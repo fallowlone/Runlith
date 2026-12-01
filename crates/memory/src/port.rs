@@ -60,4 +60,11 @@ pub trait MemoryStorePort {
     /// Lists context-eligible records at `now` (domain predicate),
     /// sorted by id. Ineligible history stays loadable by exact id.
     fn list_eligible(&self, now: u64) -> Result<Vec<MemoryRecord>, MemoryError>;
+    /// Eligible records in ID order, excluding the cursor.
+    fn eligible_page(
+        &self,
+        now: u64,
+        after: Option<&MemoryId>,
+        limit: u32,
+    ) -> Result<Vec<MemoryRecord>, MemoryError>;
 }

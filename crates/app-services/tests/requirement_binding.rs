@@ -287,7 +287,9 @@ fn bind_rejects_test_proof_without_exact_operation() {
         &catalog_rev(),
         &unbound_requirement(),
         &proposal(),
-        &FreshPresenceProof::for_test(),
+        &TestPresenceAuthority::new(1_700_000_000_000)
+            .prove("test-operation", POLICY_FINGERPRINT)
+            .unwrap(),
         POLICY_FINGERPRINT,
         1_700_000_000_000,
     )

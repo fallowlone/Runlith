@@ -190,6 +190,24 @@ impl<C: Clock> RuntimeService<C> {
         outcome: AttemptOutcome,
         detail: impl Into<String>,
     ) -> ServiceResult<AppliedExecution> {
+        let (execution, detail, event) =
+            self.prepare_attempt_conclusion(execution_id, attempt_id, outcome, detail)?;
+        let committed = self
+            .store
+            .conclude_attempt_with_event(attempt_id, outcome, &detail, &event)?;
+        Ok(AppliedExecution {
+            execution,
+            event: committed,
+        })
+    }
+
+    pub(crate) fn prepare_attempt_conclusion(
+        &mut self,
+        execution_id: &ExecutionId,
+        attempt_id: &AttemptId,
+        outcome: AttemptOutcome,
+        detail: impl Into<String>,
+    ) -> ServiceResult<(Execution, String, NewJournalEvent)> {
         let mut execution = self.load_execution(execution_id)?;
         let detail = crate::secret_redaction::redact_text(&detail.into());
         execution.conclude_attempt(attempt_id, outcome, detail)?;
@@ -211,13 +229,7 @@ impl<C: Clock> RuntimeService<C> {
             Some(outcome),
             "conclude_attempt",
         );
-        let committed =
-            self.store
-                .conclude_attempt_with_event(attempt_id, outcome, &stored_detail, &event)?;
-        Ok(AppliedExecution {
-            execution,
-            event: committed,
-        })
+        Ok((execution, stored_detail, event))
     }
 
     /// Reads one execution with its attempt history. Read-only: emits

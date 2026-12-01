@@ -3,7 +3,7 @@
 //! envelopes and usage entries (ADR-0047 §§3, 5).
 use crate::model::{
     AccountId, AccountRecord, EnvelopeId, MembershipId, MembershipRecord, OrgError, OrgPolicy,
-    OrganizationId, OrganizationRecord, SyncEnvelope, TeamId, TeamRecord, UsageEntry,
+    OrganizationId, OrganizationRecord, SyncEnvelope, TeamId, TeamRecord, UsageEntry, UsageId,
 };
 
 pub trait OrgStorePort {
@@ -41,4 +41,11 @@ pub trait OrgStorePort {
     /// payload is a no-op, with a different payload a conflict.
     fn append_usage(&mut self, entry: &UsageEntry) -> Result<(), OrgError>;
     fn list_usage(&self, org_id: &OrganizationId) -> Result<Vec<UsageEntry>, OrgError>;
+    /// Usage ordered by recorded time and ID, excluding the cursor.
+    fn usage_page(
+        &self,
+        org_id: &OrganizationId,
+        after: Option<(u64, &UsageId)>,
+        limit: u32,
+    ) -> Result<Vec<UsageEntry>, OrgError>;
 }

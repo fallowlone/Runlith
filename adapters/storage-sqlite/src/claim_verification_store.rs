@@ -409,12 +409,15 @@ fn verify_admission_snapshot(
             expected: "sealed admission snapshot".to_owned(),
             found: "drift in integrity".to_owned(),
         })?;
-        let base = crate::test_mutation_store::load_base(connection, marker.execution_id.as_str())?
-            .ok_or_else(|| StorageError::Stale {
-                task: task_id.to_string(),
-                expected: "sealed admission snapshot".to_owned(),
-                found: "drift in integrity".to_owned(),
-            })?;
+        let base = crate::test_mutation_store::load_current_base(
+            connection,
+            marker.execution_id.as_str(),
+        )?
+        .ok_or_else(|| StorageError::Stale {
+            task: task_id.to_string(),
+            expected: "sealed admission snapshot".to_owned(),
+            found: "drift in integrity".to_owned(),
+        })?;
         integrity_ids.push((
             ExecutionId::new(marker.execution_id.clone())
                 .map_err(|error| corrupt(&error.to_string()))?,

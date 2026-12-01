@@ -58,7 +58,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 
 [dev-dependencies]
 rusqlite = { version = "0.41.1", features = ["bundled"] }
-app-services = { path = "../../crates/app-services" }
+app-services = { path = "../../crates/app-services", features = ["test-support"] }
 agent-runtime = { path = "../../crates/agent-runtime" }
 bytes = "1"
 fake-evaluator = { path = "../../adapters/fake-evaluator" }

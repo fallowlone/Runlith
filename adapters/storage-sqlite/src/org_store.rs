@@ -761,14 +761,40 @@ impl OrgStorePort for SqliteStore {
     }
 
     fn list_usage(&self, org_id: &OrganizationId) -> Result<Vec<UsageEntry>, OrgError> {
+        self.query_usage(org_id, None, -1)
+    }
+
+    fn usage_page(
+        &self,
+        org_id: &OrganizationId,
+        after: Option<(u64, &UsageId)>,
+        limit: u32,
+    ) -> Result<Vec<UsageEntry>, OrgError> {
+        self.query_usage(org_id, after, i64::from(limit))
+    }
+}
+
+impl SqliteStore {
+    fn query_usage(
+        &self,
+        org_id: &OrganizationId,
+        after: Option<(u64, &UsageId)>,
+        limit: i64,
+    ) -> Result<Vec<UsageEntry>, OrgError> {
+        let (time, id) = match after {
+            None => (0, ""),
+            Some((time, id)) => (u64_to_i64(time, "recorded_at")?, id.as_str()),
+        };
         let mut stmt = self
             .connection()
             .prepare(&format!(
-                "SELECT {USAGE_COLUMNS} FROM org_usage_entries WHERE org_id = ?1 ORDER BY recorded_at, usage_id"
+                "SELECT {USAGE_COLUMNS} FROM org_usage_entries
+             WHERE org_id = ?1 AND (recorded_at, usage_id) > (?2, ?3)
+             ORDER BY recorded_at, usage_id LIMIT ?4"
             ))
             .map_err(backend)?;
         let rows = stmt
-            .query_map(params![org_id.as_str()], |r| {
+            .query_map(params![org_id.as_str(), time, id, limit], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -782,10 +808,6 @@ impl OrgStorePort for SqliteStore {
                 ))
             })
             .map_err(backend)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(usage_from(r.map_err(backend)?)?);
-        }
-        Ok(out)
+        rows.map(|row| usage_from(row.map_err(backend)?)).collect()
     }
 }

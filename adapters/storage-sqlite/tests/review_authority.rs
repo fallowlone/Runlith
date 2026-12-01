@@ -357,6 +357,65 @@ fn review_with_mismatched_proof_operation_refuses() {
 }
 
 #[test]
+fn sqlite_supersession_requires_the_same_reviewer_scope() {
+    let db = TestDb::new("supersession-schema-scope");
+    let mut store = db.open();
+    let task = seed_task(&mut store);
+    seed_attempt(&mut store, &task);
+    seed_setting_and_profile(&mut store, &task);
+    store
+        .record_reviewer_profile(
+            &ReviewerProfile::new("owner-secondary", 1, "key:platform-2").unwrap(),
+        )
+        .unwrap();
+    let parent = sample_record("parent", None);
+    for (record_id, nonce) in [
+        ("parent", parent.reviewer_nonce()),
+        ("child", "nonce-child"),
+    ] {
+        store
+            .record_presence_proof(
+                nonce,
+                &format!("b1-review:record={record_id}"),
+                parent.reviewer_input_digest(),
+                1_700_000_000_000,
+            )
+            .unwrap();
+    }
+    store.record_review(&parent).unwrap();
+    let raw = db.raw();
+    raw.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let result = raw.execute(
+        "INSERT INTO review_records (
+            record_id, task_id, requirement_revision, base_manifest, candidate_manifest,
+            changed_inputs, affected_checks, policy_revision, policy_fingerprint, profile_id,
+            profile_revision, setting_revision, setting_path, reviewer_namespace, reviewer_nonce,
+            reviewer_input_digest, reviewer_verdict, implementer_execution_id,
+            implementer_attempt_id, implementer_admission_ref, rationale, evidence_refs,
+            captured_at_ms, supersedes, fingerprint
+        ) SELECT
+            'child', task_id, requirement_revision, base_manifest, candidate_manifest,
+            changed_inputs, affected_checks, policy_revision, policy_fingerprint, 'owner-secondary',
+            profile_revision, setting_revision, setting_path, reviewer_namespace, 'nonce-child',
+            reviewer_input_digest, reviewer_verdict, implementer_execution_id,
+            implementer_attempt_id, implementer_admission_ref, rationale, evidence_refs,
+            captured_at_ms, record_id, fingerprint
+        FROM review_records WHERE record_id='parent'",
+        [],
+    );
+    assert!(
+        matches!(result, Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+        if message == "review supersession must match the live task, profile and setting")
+    );
+    assert!(store.get_review_record("child").unwrap().is_none());
+    let head = store
+        .live_review_record_head(task.id().as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.fingerprint(), parent.fingerprint());
+}
+
+#[test]
 fn supersession_chains_and_double_supersede_refuses() {
     let db = TestDb::new("supersede");
     let mut store = db.open();

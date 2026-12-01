@@ -394,7 +394,7 @@ fn candidate_result_and_typed_assessment_survive_restart_as_one_commit() {
                 attempt.as_str(),
                 &CandidateFreshnessCheckpoint {
                     phase: CandidateCheckpointPhase::Completion,
-                    observed_at_ms: 21,
+                    observed_at_ms: 5,
                     git_metadata_fingerprint: format!("sha256:{}", "e".repeat(64)),
                     live_worktree_manifest_sha256: format!("sha256:{}", "f".repeat(64)),
                     matched: true,
@@ -455,6 +455,7 @@ fn candidate_result_and_typed_assessment_survive_restart_as_one_commit() {
         evidence.integrity.canonical_invocation_descriptor_digest()
     );
     assert_eq!(evidence.integrity.checkpoints.len(), 5);
+    assert_eq!(evidence.integrity.checkpoints[4].observed_at_ms, 20);
     assert_eq!(
         store
             .candidate_operation_status(execution.as_str(), attempt.as_str())
@@ -490,7 +491,7 @@ fn candidate_result_and_typed_assessment_survive_restart_as_one_commit() {
         .is_err());
     let checkpoint = CandidateFreshnessCheckpoint {
         phase: CandidateCheckpointPhase::RestartReuse,
-        observed_at_ms: 22,
+        observed_at_ms: 7,
         git_metadata_fingerprint: format!("sha256:{}", "7".repeat(64)),
         live_worktree_manifest_sha256: format!("sha256:{}", "8".repeat(64)),
         matched: true,
@@ -524,16 +525,14 @@ fn candidate_result_and_typed_assessment_survive_restart_as_one_commit() {
     store
         .append_candidate_checkpoint(execution.as_str(), attempt.as_str(), &checkpoint)
         .unwrap();
-    assert_eq!(
-        store
-            .get_candidate_evidence(execution.as_str(), attempt.as_str())
-            .unwrap()
-            .unwrap()
-            .integrity
-            .checkpoints
-            .len(),
-        6
-    );
+    let checkpoints = store
+        .get_candidate_evidence(execution.as_str(), attempt.as_str())
+        .unwrap()
+        .unwrap()
+        .integrity
+        .checkpoints;
+    assert_eq!(checkpoints.len(), 6);
+    assert_eq!(checkpoints[5].observed_at_ms, 20);
 }
 
 #[test]
@@ -842,7 +841,7 @@ fn cv_2_schema_18_migrates_to_19_with_closed_capture_authority() {
     }
     let store = db.open();
     assert_eq!(store.schema_version().unwrap(), SUPPORTED_SCHEMA_VERSION);
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 41);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 42);
     let connection = rusqlite::Connection::open(&db.path).unwrap();
     let sql: String = connection
         .query_row(
@@ -1959,7 +1958,8 @@ fn upgrade_backfills_fingerprint_for_quarantined_effect() {
     // Rewind to the pre-0033 shape: fingerprint column gone.
     raw(&db.path)
         .execute_batch(
-            "ALTER TABLE observed_effects DROP COLUMN record_fingerprint;
+            "DROP TRIGGER review_record_supersession_scope;
+             ALTER TABLE observed_effects DROP COLUMN record_fingerprint;
              DROP TABLE IF EXISTS entity_links;
              DROP TABLE IF EXISTS entities;
              DROP TABLE IF EXISTS memory_links;
@@ -1986,7 +1986,7 @@ fn upgrade_backfills_fingerprint_for_quarantined_effect() {
         .unwrap();
     // Upgrade must succeed (not fail with Corrupt 'observed effect vanished').
     let store = db.open();
-    assert_eq!(store.schema_version().unwrap(), 41);
+    assert_eq!(store.schema_version().unwrap(), 42);
     // Fingerprint backfilled although the row stays quarantined.
     let fingerprint: Option<String> = raw(&db.path)
         .query_row(
@@ -2291,7 +2291,7 @@ fn migration_repairs_pretrigger_operations_shape() {
         .unwrap();
     }
     let store = db.open();
-    assert_eq!(store.schema_version().unwrap(), 41);
+    assert_eq!(store.schema_version().unwrap(), 42);
     drop(store);
     let conn = raw(&db.path);
     let tables: i64 = conn

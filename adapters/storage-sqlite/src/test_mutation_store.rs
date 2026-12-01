@@ -108,7 +108,7 @@ impl SqliteStore {
                 base_revision
             ],
         )?;
-        let binding = load_base(&transaction, execution_id)?
+        let binding = load_current_base(&transaction, execution_id)?
             .ok_or_else(|| StorageError::Corrupt("policy base binding vanished".into()))?;
         if binding.task_id != task_id
             || binding.workspace_id != workspace_id
@@ -127,7 +127,16 @@ impl SqliteStore {
         &self,
         execution_id: &str,
     ) -> StorageResult<Option<EvaluatedPolicyBase>> {
-        load_base(self.connection(), execution_id)
+        load_base(self.connection(), execution_id, false)
+    }
+
+    /// Loads a binding for live evaluation or admission. A policy revision
+    /// change makes the binding stale while preserving its historical value.
+    pub fn get_current_evaluated_policy_base(
+        &self,
+        execution_id: &str,
+    ) -> StorageResult<Option<EvaluatedPolicyBase>> {
+        load_current_base(self.connection(), execution_id)
     }
 }
 
@@ -147,9 +156,17 @@ fn load_current_policy(
         .map_err(|error| StorageError::Corrupt(format!("task {task_id} policy: {error}")))
 }
 
-pub(crate) fn load_base(
+pub(crate) fn load_current_base(
     connection: &Connection,
     execution_id: &str,
+) -> StorageResult<Option<EvaluatedPolicyBase>> {
+    load_base(connection, execution_id, true)
+}
+
+fn load_base(
+    connection: &Connection,
+    execution_id: &str,
+    require_current: bool,
 ) -> StorageResult<Option<EvaluatedPolicyBase>> {
     type EvaluatedPolicyBaseRow = (
         String,
@@ -230,10 +247,12 @@ pub(crate) fn load_base(
                     "execution {execution_id} policy base disagrees with its persisted owner or workspace lease"
                 )));
             }
-            if i64::try_from(revision).ok() != Some(latest_revision) {
-                return Err(StorageError::Corrupt(format!(
-                    "execution {execution_id} policy revision is stale"
-                )));
+            if require_current && i64::try_from(revision).ok() != Some(latest_revision) {
+                return Err(StorageError::Stale {
+                    task: task_id,
+                    expected: format!("policy revision {revision} bound to execution {execution_id}"),
+                    found: format!("policy revision {latest_revision}"),
+                });
             }
             Ok(EvaluatedPolicyBase {
                 execution_id: execution_id.into(),

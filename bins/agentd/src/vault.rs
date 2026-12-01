@@ -92,6 +92,27 @@ struct IdleDeadline {
     continuous: Option<Duration>,
 }
 
+#[derive(Clone, Copy)]
+struct RateClock {
+    active: Instant,
+    continuous: Option<Duration>,
+    epoch_ms: u64,
+}
+
+impl RateClock {
+    fn now_ms(self, active: Instant, continuous: Option<Duration>) -> u64 {
+        let active_elapsed = active.saturating_duration_since(self.active);
+        let elapsed = self
+            .continuous
+            .zip(continuous)
+            .map_or(active_elapsed, |(origin, now)| {
+                active_elapsed.max(now.saturating_sub(origin))
+            });
+        self.epoch_ms
+            .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
 impl IdleDeadline {
     fn remaining(self, now: Instant, continuous: Option<Duration>) -> Duration {
         let active = self.active.saturating_duration_since(now);
@@ -123,7 +144,7 @@ pub struct VaultService {
     vault: Option<VaultBackend>,
     idle: Duration,
     idle_deadline: Option<IdleDeadline>,
-    rate_clock: Option<(Instant, u64)>,
+    rate_clock: Option<RateClock>,
     credential_generation: u64,
     /// The current credential remains refused until it is replaced.
     rejected: bool,
@@ -416,12 +437,21 @@ impl VaultService {
         now: Instant,
         check: impl FnOnce(&VaultBackend) -> Result<T, VaultError>,
     ) -> Result<T, WireError> {
-        let (anchor, epoch) = *self
-            .rate_clock
-            .get_or_insert_with(|| (now, unix_millis(SystemTime::now())));
-        let now_ms = epoch.saturating_add(
-            u64::try_from(now.saturating_duration_since(anchor).as_millis()).unwrap_or(u64::MAX),
-        );
+        self.checked_at(now, continuous_now(), check)
+    }
+
+    fn checked_at<T>(
+        &mut self,
+        now: Instant,
+        continuous: Option<Duration>,
+        check: impl FnOnce(&VaultBackend) -> Result<T, VaultError>,
+    ) -> Result<T, WireError> {
+        let clock = *self.rate_clock.get_or_insert_with(|| RateClock {
+            active: now,
+            continuous,
+            epoch_ms: unix_millis(SystemTime::now()),
+        });
+        let now_ms = clock.now_ms(now, continuous);
         let guard = backoff::Guard::open(&self.path)?;
         let mut previous = guard.load()?;
         if previous.retry_at_ms > now_ms {
@@ -863,6 +893,11 @@ mod tests {
         let (dir, mut service) = service();
         send(&mut service, create(PASSWORD), now);
         send(&mut service, lock(), now);
+        service.rate_clock = Some(RateClock {
+            active: now,
+            continuous: None,
+            epoch_ms: unix_millis(SystemTime::now()),
+        });
         (dir, service)
     }
 
@@ -1087,7 +1122,11 @@ mod tests {
         let start = Instant::now();
         let (_dir, mut service) = locked_service(start);
         let epoch = 1_000_000;
-        service.rate_clock = Some((start, epoch));
+        service.rate_clock = Some(RateClock {
+            active: start,
+            continuous: None,
+            epoch_ms: epoch,
+        });
         let guard = backoff::Guard::open(&service.path).unwrap();
         guard
             .save(backoff::State {
@@ -1106,6 +1145,40 @@ mod tests {
             state_of(send(&mut service, unlock(PASSWORD, 0), start + MAX_BACKOFF)).state(),
             VaultState::VaultUnlocked
         );
+    }
+
+    #[test]
+    fn unlock_backoff_counts_suspend_time_in_a_running_daemon() {
+        let active = Instant::now();
+        let (_dir, mut service) = locked_service(active);
+        let continuous = Duration::from_secs(30);
+        let epoch_ms = 1_000_000;
+        service.rate_clock = Some(RateClock {
+            active,
+            continuous: Some(continuous),
+            epoch_ms,
+        });
+        let guard = backoff::Guard::open(&service.path).unwrap();
+        guard
+            .save(backoff::State {
+                failures: FREE_FAILURES,
+                retry_at_ms: epoch_ms + 2_000,
+            })
+            .unwrap();
+        drop(guard);
+        let refuse = service
+            .checked_at::<()>(active, Some(continuous + Duration::from_secs(1)), |_| {
+                panic!("authentication ran while backoff was in effect")
+            })
+            .unwrap_err();
+        assert_eq!(refuse.retry_after_ms, Some(1_000));
+        let password = Password::new(PASSWORD.to_owned()).unwrap();
+        service
+            .checked_at(active, Some(continuous + Duration::from_secs(2)), |vault| {
+                vault.unlock(&password)
+            })
+            .unwrap();
+        assert!(service.backend().unwrap().unwrap().is_unlocked());
     }
 
     #[test]

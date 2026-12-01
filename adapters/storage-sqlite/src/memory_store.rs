@@ -528,25 +528,64 @@ impl MemoryStorePort for SqliteStore {
     }
 
     fn list_eligible(&self, now: u64) -> Result<Vec<MemoryRecord>, MemoryError> {
-        let mut stmt = self
-            .connection()
-            .prepare("SELECT memory_id FROM memories ORDER BY memory_id")
-            .map_err(backend)?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(backend)?;
-        let mut ids = Vec::new();
-        for row in rows {
-            ids.push(row.map_err(backend)?);
-        }
-        let mut out = Vec::new();
+        self.query_eligible(now, None, -1)
+    }
+
+    fn eligible_page(
+        &self,
+        now: u64,
+        after: Option<&MemoryId>,
+        limit: u32,
+    ) -> Result<Vec<MemoryRecord>, MemoryError> {
+        self.query_eligible(now, after, i64::from(limit))
+    }
+}
+
+impl SqliteStore {
+    fn query_eligible(
+        &self,
+        now: u64,
+        after: Option<&MemoryId>,
+        limit: i64,
+    ) -> Result<Vec<MemoryRecord>, MemoryError> {
+        let tx = self.connection().unchecked_transaction().map_err(backend)?;
+        let ids = {
+            let mut query = tx
+                .prepare(
+                    "SELECT memory_id FROM memories
+                 WHERE trust_state='CONFIRMED' AND sensitivity<>'SECRET'
+                   AND (expires_at IS NULL OR expires_at > ?1) AND memory_id > ?2
+                   AND (kind='EPISODIC' OR EXISTS (
+                       SELECT 1 FROM memory_anchors WHERE memory_id = memories.memory_id
+                   ))
+                 ORDER BY memory_id LIMIT ?3",
+                )
+                .map_err(backend)?;
+            let rows = query
+                .query_map(
+                    params![
+                        i64::try_from(now).unwrap_or(i64::MAX),
+                        after.map_or("", MemoryId::as_str),
+                        limit
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(backend)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(backend)?
+        };
+        let mut records = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(record) = decode_record(self.connection(), &id)? {
-                if record.is_context_eligible(now) {
-                    out.push(record);
-                }
+            let record = decode_record(&tx, &id)?.ok_or_else(|| MemoryError::BackendFailure {
+                detail: "eligible memory disappeared from its read snapshot".to_owned(),
+            })?;
+            if !record.is_context_eligible(now) {
+                return Err(MemoryError::BackendFailure {
+                    detail: "stored eligible memory failed domain validation".to_owned(),
+                });
             }
+            records.push(record);
         }
-        Ok(out)
+        tx.commit().map_err(backend)?;
+        Ok(records)
     }
 }

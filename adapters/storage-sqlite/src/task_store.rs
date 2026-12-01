@@ -655,6 +655,22 @@ impl SqliteStore {
         next: &Task,
         event: &NewJournalEvent,
     ) -> StorageResult<JournalEvent> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let committed =
+            Self::write_lifecycle_transition(&transaction, task_id, expected, next, event)?;
+        transaction.commit()?;
+        Ok(committed)
+    }
+
+    pub(crate) fn write_lifecycle_transition(
+        transaction: &Connection,
+        task_id: &TaskId,
+        expected: TaskState,
+        next: &Task,
+        event: &NewJournalEvent,
+    ) -> StorageResult<JournalEvent> {
         if next.id() != task_id {
             return Err(StorageError::ConstraintViolation(format!(
                 "lifecycle write targets task {task_id} but carries task {}",
@@ -685,9 +701,6 @@ impl SqliteStore {
             ));
         }
         require_envelope(event)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Takeover fence (ADR-0027 TASK-0169 amendment): an ACTIVE takeover
         // record holds its task BLOCKED until `complete_takeover_return` or
         // `abandon_takeover` moves it, and those paths write the state
@@ -730,9 +743,7 @@ impl SqliteStore {
                 },
             });
         }
-        let committed = insert_journal_event(&transaction, event)?;
-        transaction.commit()?;
-        Ok(committed)
+        insert_journal_event(transaction, event)
     }
 
     /// Reads one journal record by identity, or `None` when absent.

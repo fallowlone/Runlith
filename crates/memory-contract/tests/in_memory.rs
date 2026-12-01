@@ -167,13 +167,23 @@ impl MemoryStorePort for MemStore {
     }
 
     fn list_eligible(&self, now: u64) -> Result<Vec<MemoryRecord>, MemoryError> {
+        self.eligible_page(now, None, u32::MAX)
+    }
+
+    fn eligible_page(
+        &self,
+        now: u64,
+        after: Option<&MemoryId>,
+        limit: u32,
+    ) -> Result<Vec<MemoryRecord>, MemoryError> {
         Ok(self
             .inner
             .lock()
             .unwrap()
             .records
             .values()
-            .filter(|r| r.is_context_eligible(now))
+            .filter(|r| after.is_none_or(|id| &r.id > id) && r.is_context_eligible(now))
+            .take(limit as usize)
             .cloned()
             .collect())
     }

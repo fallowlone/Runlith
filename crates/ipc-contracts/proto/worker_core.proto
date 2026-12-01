@@ -49,6 +49,17 @@ message WorkerCompleteRequest {
 
 message WorkerListRequest {}
 
+enum WorkerJobTermination {
+  WORKER_JOB_TERMINATION_UNSPECIFIED = 0;
+  WORKER_JOB_TERMINATION_FAILED = 1;
+  WORKER_JOB_TERMINATION_BLOCKED = 2;
+}
+
+message WorkerTerminateJobRequest {
+  string job_id = 1;
+  WorkerJobTermination outcome = 2;
+}
+
 message WorkerCoreRequest {
   oneof payload {
     WorkerEnrollRequest enroll = 1;
@@ -60,6 +71,7 @@ message WorkerCoreRequest {
     WorkerClaimRequest claim = 7;
     WorkerCompleteRequest complete = 8;
     WorkerListRequest list_jobs = 9;
+    WorkerTerminateJobRequest terminate_job = 10;
   }
 }
 

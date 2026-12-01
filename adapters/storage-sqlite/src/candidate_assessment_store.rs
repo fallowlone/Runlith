@@ -597,7 +597,16 @@ impl crate::SqliteStore {
                 "candidate assessment phase transition is invalid".to_owned(),
             ));
         }
-        assessment.checkpoints.push(checkpoint.clone());
+        // Appends record phase order even if the wall clock moved backwards.
+        // Keep the durable floor in the same transaction as the append.
+        let mut checkpoint = checkpoint.clone();
+        let floor = assessment
+            .checkpoints
+            .iter()
+            .map(|point| point.observed_at_ms)
+            .fold(assessment.completed_at_ms, u64::max);
+        checkpoint.observed_at_ms = checkpoint.observed_at_ms.max(floor);
+        assessment.checkpoints.push(checkpoint);
         assessment
             .validate()
             .map_err(|error| StorageError::ConstraintViolation(error.to_string()))?;

@@ -217,6 +217,53 @@ fn is_runtime_event(event_type: EventType) -> bool {
 // -- verified path -----------------------------------------------------------
 
 #[test]
+fn rejected_verification_event_rolls_back_the_successful_submission() {
+    let db = TestDb::new("atomic-submission");
+    let mut service = db.orchestration();
+    let task_id = seed_ready(&mut service, "P-ATOMIC", "T-ATOMIC");
+    let raw = rusqlite::Connection::open(&db.path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER refused_verification_event BEFORE INSERT ON event_journal
+         WHEN NEW.event_type = 'task.verification_began'
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected verification event'); END;",
+    )
+    .unwrap();
+    let executor = FakeExecutor::for_scenario(FakeScenario::Success);
+    let evaluator = FakeEvaluator::new(EvaluatorMode::AlwaysVerified);
+    let error = service
+        .schedule(
+            &task_id,
+            ids("E-ATOMIC", "A-ATOMIC"),
+            &executor,
+            &evaluator,
+            None,
+        )
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("fixture rejected verification event"));
+    assert_eq!(evaluator.call_count(), 0);
+    drop(service);
+
+    let tasks = db.tasks();
+    assert_eq!(
+        tasks.get_task(&task_id).unwrap().unwrap().state(),
+        TaskState::Running
+    );
+    let history = tasks.list_events_for_task(&task_id).unwrap();
+    assert_eq!(
+        history.last().unwrap().fact.event_type,
+        EventType::AttemptCreated
+    );
+    let attempt = db
+        .runtime()
+        .get_attempt(&AttemptId::new("A-ATOMIC").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.outcome(), None);
+}
+
+#[test]
 fn verified_end_to_end_flow_survives_db_reopen() {
     let db = TestDb::new("verified-e2e");
     let mut service = db.orchestration();

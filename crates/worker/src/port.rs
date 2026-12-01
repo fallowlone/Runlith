@@ -1,6 +1,28 @@
 //! Durable worker seam: devices, jobs, challenges behind a port.
 use crate::model::{Challenge, ChallengeId, DeviceId, DeviceRecord, JobId, WorkerError, WorkerJob};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobTermination {
+    Failed,
+    Blocked,
+}
+
+impl JobTermination {
+    pub fn apply(self, job: &mut WorkerJob, now: u64) -> Result<(), WorkerError> {
+        match self {
+            Self::Failed => job.fail(now),
+            Self::Blocked => job.block(now),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Failed => "FAILED",
+            Self::Blocked => "BLOCKED",
+        }
+    }
+}
+
 pub enum JobTransition<'a> {
     Claim,
     Complete { evidence: &'a str, now: u64 },
@@ -42,6 +64,13 @@ pub trait WorkerStorePort {
         transition: JobTransition<'_>,
     ) -> Result<WorkerJob, WorkerError>;
     fn list_jobs(&self) -> Result<Vec<WorkerJob>, WorkerError>;
+    /// Conclude an outstanding claim without manufacturing success evidence.
+    fn terminate_job(
+        &mut self,
+        id: &JobId,
+        outcome: JobTermination,
+        now: u64,
+    ) -> Result<WorkerJob, WorkerError>;
     fn put_challenge(&mut self, challenge: &Challenge) -> Result<(), WorkerError>;
     fn load_challenge(&self, id: &ChallengeId) -> Result<Option<Challenge>, WorkerError>;
     fn consume_challenge(&mut self, id: &ChallengeId) -> Result<(), WorkerError>;

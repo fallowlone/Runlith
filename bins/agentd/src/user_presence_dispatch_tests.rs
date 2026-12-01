@@ -457,6 +457,67 @@ async fn pending_os_confirmation_keeps_other_control_connections_responsive() {
 }
 
 #[tokio::test]
+async fn worker_termination_without_confirmation_preserves_the_claim() {
+    use ::worker::model::{keypair_from_secret, sign_challenge, CapabilityScope, JobStatus};
+    use ipc_contracts::proto::{
+        worker_core_request, worker_core_response, WorkerCoreRequest, WorkerJobTermination,
+        WorkerTerminateJobRequest,
+    };
+
+    let (dir, mut services) = services(|_| Err(user_presence::Error::Denied));
+    let store = storage_sqlite::SqliteStore::open(dir.path().join("data/state.sqlite3")).unwrap();
+    let mut service = app_services::worker_service::WorkerService::new(store);
+    let (secret, public) = keypair_from_secret(&[9; 32]).unwrap();
+    let device = service
+        .enroll("worker", &public, "operator", 1_000)
+        .unwrap();
+    let job = service
+        .offer(
+            app_services::worker_service::OfferRequest {
+                objective: "work".to_owned(),
+                capability_scope: CapabilityScope::ReadOnly,
+                authorized_by: "operator".to_owned(),
+            },
+            1_000,
+        )
+        .unwrap();
+    let challenge = service
+        .issue_challenge(&device.id, &job.id, [9; 32], 1_000)
+        .unwrap();
+    let signature = sign_challenge(&secret, &challenge.nonce, &job.id).unwrap();
+    service
+        .claim(&job.id, &device.id, &challenge.id, &signature, 1_000)
+        .unwrap();
+    let worker = Arc::new(tokio::sync::Mutex::new(service));
+    services.worker = Some(worker.clone());
+    let profile = ClientConfig::worker_default(ipc_control::CLIENT_KIND_AGENTCTL);
+    let (shutdown, _receiver) = tokio::sync::watch::channel(false);
+    let (mut client, server) = connect_with_profile(services, shutdown, profile).await;
+    let response = exchange(
+        &mut client,
+        control_request::Payload::WorkerCore(WorkerCoreRequest {
+            payload: Some(worker_core_request::Payload::TerminateJob(
+                WorkerTerminateJobRequest {
+                    job_id: job.id.to_string(),
+                    outcome: WorkerJobTermination::Blocked as i32,
+                },
+            )),
+        }),
+    )
+    .await;
+    assert!(
+        matches!(response.payload, Some(control_response::Payload::WorkerCore(reply))
+        if matches!(&reply.payload, Some(worker_core_response::Payload::Error(error)) if error.code == "user_presence_required"))
+    );
+    assert_eq!(
+        worker.lock().await.get_job(&job.id).unwrap().status,
+        JobStatus::Claimed
+    );
+    drop(client);
+    assert!(matches!(server.await.unwrap(), ConnectionOutcome::Ended));
+}
+
+#[tokio::test]
 async fn cancel_planning_and_widget_start_are_refused_without_confirmation() {
     use ipc_contracts::proto::{
         planning_core_request, planning_core_response, widget_core_request, widget_core_response,

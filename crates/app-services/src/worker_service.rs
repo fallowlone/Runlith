@@ -8,7 +8,7 @@ use worker::model::{
     verify_challenge, CapabilityScope, Challenge, ChallengeId, DeviceId, DeviceRecord, JobId,
     WorkerError, WorkerJob,
 };
-use worker::port::{JobTransition, WorkerStorePort};
+use worker::port::{JobTermination, JobTransition, WorkerStorePort};
 
 #[derive(Debug)]
 pub struct OfferRequest {
@@ -94,6 +94,15 @@ impl<S: WorkerStorePort> WorkerService<S> {
 
     pub fn list_jobs(&self) -> Result<Vec<WorkerJob>, WorkerError> {
         self.store.list_jobs()
+    }
+
+    pub fn terminate_job(
+        &mut self,
+        id: &JobId,
+        outcome: JobTermination,
+    ) -> Result<WorkerJob, WorkerError> {
+        self.store
+            .terminate_job(id, outcome, SystemClock.now_millis())
     }
 
     /// Issues a single-use challenge for an ENROLLED device (W-2).

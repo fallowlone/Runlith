@@ -767,6 +767,7 @@ enum CandidateG6Operation {
 }
 
 struct CandidateProcessRequest {
+    cancel: Option<provider_claude::CancelFlag>,
     operation: CandidateG6Operation,
     task_id: String,
     execution_id: String,
@@ -1173,6 +1174,7 @@ struct CandidateRunnerReceipt {
 
 #[derive(Clone)]
 struct CandidateInputEvaluator {
+    cancel: Option<provider_claude::CancelFlag>,
     db_path: PathBuf,
     git_executable: PathBuf,
     snapshot_parent: PathBuf,
@@ -1253,7 +1255,7 @@ struct CandidateFreshnessRequest<'a> {
     candidate: &'a evaluation::VerifiedCandidate,
     format: evaluation::GitObjectFormat,
     phase: evaluation::CandidateCheckpointPhase,
-    started_at_ms: u64,
+    not_before_ms: u64,
 }
 
 struct CandidateGitContext<'a> {
@@ -1281,6 +1283,10 @@ impl EvaluationPort for CandidateInputEvaluator {
 }
 
 impl CandidateInputEvaluator {
+    fn check_cancelled(&self) -> Result<(), CheckError> {
+        check_candidate_cancelled(self.cancel.as_ref())
+    }
+
     fn supports_task(task: &task_domain::Task, current_policy: Option<&str>) -> bool {
         let requirements = task.evidence_requirements();
         if task.acceptance().len() != 1 || requirements.len() != 1 {
@@ -1304,6 +1310,9 @@ impl CandidateInputEvaluator {
         code: &'static str,
         result: Result<T, CheckError>,
     ) -> Result<T, CandidateError> {
+        if let Err(error) = self.check_cancelled() {
+            return Err(CandidateError::Other(error.into_message()));
+        }
         match result {
             Ok(value) => Ok(value),
             Err(CheckError::Infrastructure(msg)) => {
@@ -1373,6 +1382,8 @@ impl CandidateInputEvaluator {
         &self,
         request: &EvaluationRequest,
     ) -> Result<EvaluationVerdict, CandidateError> {
+        self.check_cancelled()
+            .map_err(|error| CandidateError::Other(error.into_message()))?;
         let invocation_id = format!(
             "candidate-{}-{}-{}",
             request.execution_id.as_str(),
@@ -1435,7 +1446,7 @@ impl CandidateInputEvaluator {
             );
         }
         let base = store
-            .get_evaluated_policy_base(request.execution_id.as_str())
+            .get_current_evaluated_policy_base(request.execution_id.as_str())
             .map_err(|error| CandidateError::Other(format!("load evaluated policy base: {error}")))?
             .ok_or_else(|| {
                 CandidateError::Other(
@@ -1668,7 +1679,7 @@ impl CandidateInputEvaluator {
                         candidate: &candidate,
                         format: object_format,
                         phase: evaluation::CandidateCheckpointPhase::RestartReuse,
-                        started_at_ms: now_millis().min(stored.completed_at_ms),
+                        not_before_ms: stored.completed_at_ms,
                     }),
                 )?;
                 if !checkpoint.matched {
@@ -1706,7 +1717,7 @@ impl CandidateInputEvaluator {
             };
         }
         let started_at_ms = now_millis();
-        let mut checkpoints = Vec::new();
+        let mut checkpoints: Vec<evaluation::CandidateFreshnessCheckpoint> = Vec::new();
         for phase in [
             evaluation::CandidateCheckpointPhase::Selection,
             evaluation::CandidateCheckpointPhase::BeforeEvaluation,
@@ -1723,7 +1734,9 @@ impl CandidateInputEvaluator {
                     candidate: &candidate,
                     format: object_format,
                     phase,
-                    started_at_ms,
+                    not_before_ms: checkpoints
+                        .last()
+                        .map_or(started_at_ms, |point| point.observed_at_ms),
                 }),
             )?;
             checkpoints.push(checkpoint);
@@ -1771,6 +1784,7 @@ impl CandidateInputEvaluator {
             run_candidate_process(
                 &self.db_path,
                 CandidateProcessRequest {
+                    cancel: None,
                     operation: CandidateG6Operation::SnapshotWrite,
                     task_id: request.task_id.as_str().to_owned(),
                     execution_id: request.execution_id.as_str().to_owned(),
@@ -1795,6 +1809,7 @@ impl CandidateInputEvaluator {
         if let Err(e) = run_candidate_process(
             &self.db_path,
             CandidateProcessRequest {
+                cancel: self.cancel.clone(),
                 operation: CandidateG6Operation::SnapshotWrite,
                 task_id: request.task_id.as_str().to_owned(),
                 execution_id: request.execution_id.as_str().to_owned(),
@@ -1822,6 +1837,7 @@ impl CandidateInputEvaluator {
         let output = run_candidate_process(
             &self.db_path,
             CandidateProcessRequest {
+                cancel: self.cancel.clone(),
                 operation: CandidateG6Operation::EvaluatorReadOnly,
                 task_id: request.task_id.as_str().to_owned(),
                 execution_id: request.execution_id.as_str().to_owned(),
@@ -1905,12 +1921,18 @@ impl CandidateInputEvaluator {
                     candidate: &candidate,
                     format: object_format,
                     phase,
-                    started_at_ms,
+                    not_before_ms: checkpoints
+                        .last()
+                        .map_or(started_at_ms, |point| point.observed_at_ms),
                 }),
             )?;
             checkpoints.push(checkpoint);
         }
-        let completed_at_ms = now_millis();
+        let completed_at_ms = now_millis().max(
+            checkpoints
+                .last()
+                .map_or(started_at_ms, |point| point.observed_at_ms),
+        );
         if checkpoints.iter().any(|checkpoint| !checkpoint.matched) {
             return Err(self
                 .integrity(
@@ -1978,6 +2000,8 @@ impl CandidateInputEvaluator {
         assessment
             .validate()
             .map_err(|error| format!("candidate assessment invalid: {error}"))?;
+        self.check_cancelled()
+            .map_err(|error| CandidateError::Other(error.into_message()))?;
         self.capture
             .observe_candidate_result(
                 request.execution_id.clone(),
@@ -2030,6 +2054,8 @@ impl CandidateInputEvaluator {
         &self,
         request: &EvaluationRequest,
     ) -> Result<(), CandidateError> {
+        self.check_cancelled()
+            .map_err(|error| CandidateError::Other(error.into_message()))?;
         let mut store = storage_sqlite::SqliteStore::open(&self.db_path)
             .map_err(|error| format!("open candidate completion store: {error}"))?;
         let evidence = store
@@ -2082,7 +2108,7 @@ impl CandidateInputEvaluator {
                 .into());
         }
         let base = store
-            .get_evaluated_policy_base(request.execution_id.as_str())
+            .get_current_evaluated_policy_base(request.execution_id.as_str())
             .map_err(|error| {
                 CandidateError::Other(format!("load candidate completion policy: {error}"))
             })?
@@ -2171,7 +2197,7 @@ impl CandidateInputEvaluator {
                 candidate: &candidate,
                 format,
                 phase: evaluation::CandidateCheckpointPhase::Completion,
-                started_at_ms: assessment.started_at_ms,
+                not_before_ms: assessment.completed_at_ms,
             }),
         )?;
         if !checkpoint.matched {
@@ -2266,6 +2292,7 @@ impl CandidateInputEvaluator {
         Ok(run_candidate_process(
             &self.db_path,
             CandidateProcessRequest {
+                cancel: self.cancel.clone(),
                 operation: CandidateG6Operation::GitRead,
                 task_id: request.task_id.as_str().to_owned(),
                 execution_id: request.execution_id.as_str().to_owned(),
@@ -2500,7 +2527,7 @@ impl CandidateInputEvaluator {
             candidate,
             format,
             phase,
-            started_at_ms,
+            not_before_ms,
         } = freshness;
         let pointer_before =
             read_authorized_worktree_pointer(&self.db_path, request, invocation_id, root)?;
@@ -2609,6 +2636,11 @@ impl CandidateInputEvaluator {
         // COMPLETE without invalidation (TASK-0144, owner decision 2026-09-25).
         let scan_detail: RefCell<Option<String>> = RefCell::new(None);
         let mut authorize_descriptor = |relative_path: &[u8], operation| {
+            if self.check_cancelled().is_err() {
+                return Err(evaluation::EffectError::CaptureFailed(
+                    "candidate verification cancelled",
+                ));
+            }
             let relative_path = std::str::from_utf8(relative_path).map_err(|_| {
                 evaluation::EffectError::CaptureFailed(
                     "candidate descriptor scope path is not supported",
@@ -2684,6 +2716,7 @@ impl CandidateInputEvaluator {
             anchor,
         )?;
         let result = effect_capture_local::scan_live_worktree(root, &mut authorize_descriptor);
+        self.check_cancelled()?;
         let scan = match result {
             Ok(s) => s,
             Err(e) => {
@@ -2740,7 +2773,7 @@ impl CandidateInputEvaluator {
             && dirs_match
             && pointer_matches
             && live_manifest.sha256 == candidate.manifest.sha256;
-        let observed_at_ms = now_millis().max(started_at_ms);
+        let observed_at_ms = now_millis().max(not_before_ms);
         Ok(evaluation::CandidateFreshnessCheckpoint {
             phase,
             observed_at_ms,
@@ -2773,13 +2806,24 @@ fn candidate_operation_label(
     }
 }
 
+fn check_candidate_cancelled(
+    cancel: Option<&provider_claude::CancelFlag>,
+) -> Result<(), CheckError> {
+    if cancel.is_some_and(provider_claude::CancelFlag::is_cancelled) {
+        return Err(CheckError::infra("candidate verification cancelled"));
+    }
+    Ok(())
+}
+
 fn run_candidate_process(
     db_path: &Path,
     request: CandidateProcessRequest,
 ) -> Result<CandidateProcessOutput, CheckError> {
     const MAX_STDERR: u64 = 64 * 1024;
     const TIMEOUT: Duration = Duration::from_secs(30);
+    check_candidate_cancelled(request.cancel.as_ref())?;
     let prepared = prepare_candidate_process(db_path, &request)?;
+    let cancel = request.cancel;
     let operation_id = prepared.operation.operation_id.clone();
     let program = request.executable.as_os_str().to_owned();
     let workspace = request.workspace.clone();
@@ -2839,6 +2883,7 @@ fn run_candidate_process(
         let command = launch
             .bind(runner::CommandSpec::new(program, args))
             .map_err(|error| CheckError::infra(format!("Runner refused candidate command: {error}")))?;
+        check_candidate_cancelled(cancel.as_ref())?;
         let mut child = command
             .spawn(|wire| {
                 wire.current_dir(&workspace)
@@ -2900,6 +2945,10 @@ fn run_candidate_process(
         }
         let deadline = std::time::Instant::now() + TIMEOUT;
         let status = loop {
+            if let Err(error) = check_candidate_cancelled(cancel.as_ref()) {
+                runner::kill_process_tree(&mut child);
+                return Err(error);
+            }
             match runner::try_wait_process_tree(&mut child) {
                 Ok(Some(status)) => break status,
                 Ok(None) => {}
@@ -2920,11 +2969,12 @@ fn run_candidate_process(
             std::thread::sleep(remaining.min(Duration::from_millis(10)));
         };
         runner::kill_process_tree(&mut child);
+        check_candidate_cancelled(cancel.as_ref())?;
         let capture_deadline = std::time::Instant::now() + Duration::from_millis(500);
         stdin_rx
             .recv_timeout(capture_deadline.saturating_duration_since(std::time::Instant::now()))
             .map_err(|_| CheckError::infra("candidate process stdin task failed"))?
-            .map_err(|_| CheckError::Content("candidate process input write failed".to_owned()))?;
+            .map_err(|_| CheckError::infra("candidate process input write failed"))?;
         let stdout = stdout_rx
             .recv_timeout(capture_deadline.saturating_duration_since(std::time::Instant::now()))
             .map_err(|_| CheckError::infra("candidate process stdout task failed"))?
@@ -2970,8 +3020,10 @@ fn run_candidate_process(
             let exit_info = status
                 .code()
                 .map_or_else(|| "unknown".to_owned(), |code| format!("exit: {code}"));
-            return Err(CheckError::Content(format!(
-                "candidate {op_label} process returned unsupported output or status ({exit_info}, stdout_bytes: {stdout_bytes}/{max_stdout}, stderr_bytes: {stderr_bytes}/{MAX_STDERR})"
+            // A process exit code cannot distinguish repository drift from
+            // a failed tool invocation. Integrity checks parse successful reads.
+            return Err(CheckError::infra(format!(
+                "candidate {op_label} process exited unsuccessfully ({exit_info}, stdout_bytes: {stdout_bytes}/{max_stdout}, stderr_bytes: {stderr_bytes}/{MAX_STDERR})"
             )));
         }
         Ok(CandidateProcessOutput { stdout, runner })
@@ -4050,6 +4102,7 @@ fn run_background_inner(
             .canonicalize()
             .map_err(|_| "candidate snapshot authority root cannot be resolved".to_owned())?;
         ProductionEvaluator::Candidate(CandidateInputEvaluator {
+            cancel: Some(cancel.clone()),
             db_path: db_path.clone(),
             git_executable: composition
                 .candidate_git_executable
@@ -7593,6 +7646,7 @@ mod tests {
         let output = run_candidate_process(
             &sandbox.db,
             CandidateProcessRequest {
+                cancel: None,
                 operation: CandidateG6Operation::GitRead,
                 task_id: "T-CANDIDATE-GIT".to_owned(),
                 execution_id: "E-CANDIDATE-GIT".to_owned(),
@@ -7630,6 +7684,15 @@ mod tests {
         body: &str,
         max_stdout: u64,
     ) -> Result<CandidateProcessOutput, CheckError> {
+        run_cancellable_candidate_git_stub(suite, body, max_stdout, None)
+    }
+
+    fn run_cancellable_candidate_git_stub(
+        suite: &str,
+        body: &str,
+        max_stdout: u64,
+        cancel: Option<provider_claude::CancelFlag>,
+    ) -> Result<CandidateProcessOutput, CheckError> {
         let sandbox = Sandbox::named(suite);
         seed_ready(&sandbox.db, "P-STUB", "T-STUB");
         let stub = fixture_script(&sandbox.dir, "git-stub.sh", body)
@@ -7638,6 +7701,7 @@ mod tests {
         run_candidate_process(
             &sandbox.db,
             CandidateProcessRequest {
+                cancel,
                 operation: CandidateG6Operation::GitRead,
                 task_id: "T-STUB".to_owned(),
                 execution_id: "E-STUB".to_owned(),
@@ -7653,6 +7717,25 @@ mod tests {
                 max_stdout,
             },
         )
+    }
+
+    #[test]
+    fn candidate_git_read_observes_cancellation_while_waiting() {
+        let cancel = provider_claude::CancelFlag::fresh();
+        let signal = cancel.clone();
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            signal.cancel();
+        });
+        let result = run_cancellable_candidate_git_stub(
+            "candidate-cancel",
+            "while :; do :; done\n",
+            1024,
+            Some(cancel),
+        );
+        stop.join().unwrap();
+        assert!(matches!(result, Err(CheckError::Infrastructure(message))
+            if message == "candidate verification cancelled"));
     }
 
     /// Audit chunk:16@1-3150#1: `CheckError::Content` is for failures
@@ -7687,14 +7770,12 @@ mod tests {
         }
     }
 
-    /// A Git read that exits with a failure code reports repository or
-    /// worktree state (for example a corrupt object store): still content.
     #[test]
-    fn candidate_git_read_with_failure_exit_code_stays_content() {
+    fn candidate_git_read_exit_code_alone_is_not_integrity_evidence() {
         let result = run_candidate_git_stub("candidate-exit", "exit 128\n", 16 * 1024 * 1024);
         assert!(
-            matches!(result, Err(CheckError::Content(_))),
-            "a failing Git exit code reports repository state"
+            matches!(result, Err(CheckError::Infrastructure(message)) if message.contains("exit: 128")),
+            "a failing Git exit code blocks the read without asserting content drift"
         );
     }
 
@@ -7745,6 +7826,7 @@ mod tests {
         run_candidate_process(
             &sandbox.db,
             CandidateProcessRequest {
+                cancel: None,
                 operation: CandidateG6Operation::SnapshotWrite,
                 task_id: "T-CANDIDATE-PERMIT".to_owned(),
                 execution_id: "E-CANDIDATE-PERMIT".to_owned(),
@@ -7785,6 +7867,7 @@ mod tests {
             evidence_ref: "fixture".to_owned(),
         };
         let evaluator = CandidateInputEvaluator {
+            cancel: None,
             db_path: sandbox.db.clone(),
             git_executable,
             snapshot_parent: sandbox.dir.join("snapshots"),
@@ -8260,6 +8343,7 @@ mod tests {
             evidence_ref: "verify".to_owned(),
         };
         let fresh_evaluator = CandidateInputEvaluator {
+            cancel: None,
             db_path: sandbox.db.clone(),
             git_executable: candidate_test_git_executable(),
             snapshot_parent: sandbox.dir.join("candidate-input-snapshots"),
@@ -8589,6 +8673,7 @@ mod tests {
 
     fn candidate_restart_evaluator(fixture: &CandidateRestartFixture) -> CandidateInputEvaluator {
         let evaluator = CandidateInputEvaluator {
+            cancel: None,
             db_path: fixture.sandbox.db.clone(),
             git_executable: candidate_test_git_executable(),
             snapshot_parent: fixture.sandbox.dir.join("candidate-input-snapshots"),
@@ -9654,6 +9739,7 @@ mod tests {
         // Build a second evaluator with a non-existent git executable.
         // Canonicalization of the executable path will fail (Infrastructure).
         let bad_evaluator = CandidateInputEvaluator {
+            cancel: None,
             db_path: fixture.sandbox.db.clone(),
             git_executable: fixture.sandbox.dir.join("no-such-git"),
             snapshot_parent: fixture.sandbox.dir.join("candidate-input-snapshots"),

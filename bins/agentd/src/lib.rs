@@ -47,6 +47,7 @@ pub mod dispatch;
 pub mod execution;
 pub mod finder;
 pub mod human_decision;
+mod list_page;
 pub mod memory;
 pub mod org;
 pub mod planning;
@@ -985,6 +986,23 @@ where
                 }
             }
             Ok(ReadyRequest::Worker(request)) => {
+                if services.worker.is_some() {
+                    let confirmation = match worker::confirmation_reason(&request) {
+                        Ok(Some(reason)) => {
+                            confirm_operation(services.user_presence.clone(), reason)
+                                .await
+                                .map_err(|error| worker::presence_refusal(error.cause()))
+                        }
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(worker::map_error(&error)),
+                    };
+                    if let Err(response) = confirmation {
+                        if session.respond_worker(response).await.is_err() {
+                            return ConnectionOutcome::Ended;
+                        }
+                        continue;
+                    }
+                }
                 let response = match &services.worker {
                     Some(handle) => {
                         let Ok(response) = blocking_service(handle, move |service| {

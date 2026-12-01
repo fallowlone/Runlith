@@ -9,6 +9,9 @@ publish = false
 name = "app_services"
 path = "src/lib.rs"
 
+[features]
+test-support = []
+
 [dependencies]
 continuity = { path = "../continuity" }
 memory = { path = "../memory" }
@@ -33,6 +36,7 @@ getrandom = "0.4.3"
 repo-finder = { path = "../repo-finder" }
 
 [dev-dependencies]
+app-services = { path = ".", features = ["test-support"] }
 storage-sqlite = { path = "../../adapters/storage-sqlite", features = ["test-support"] }
 background-contract = { path = "../background-contract" }
 worker-contract = { path = "../worker-contract" }

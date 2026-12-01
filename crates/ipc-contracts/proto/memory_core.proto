@@ -67,6 +67,8 @@ message MemoryRetireRequest {
 
 message MemoryListEligibleRequest {
   uint64 now_millis = 1;
+  // Present (empty to start) when the client supports multiple replies.
+  optional string after_id = 2;
 }
 
 message MemoryCoreRequest {
@@ -98,6 +100,7 @@ message MemoryRecordResponse {
 
 message MemoryListResponse {
   repeated MemoryRecordResponse records = 1;
+  string next_after_id = 2;
 }
 
 // Typed memory failure. Codes: "invalid_input", "unknown_kind",

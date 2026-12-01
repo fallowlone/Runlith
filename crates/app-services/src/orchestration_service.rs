@@ -939,17 +939,19 @@ impl<C: Clock> OrchestrationService<C> {
                 evidence_ref,
             } => {
                 let summary = crate::secret_redaction::redact_text(&summary);
-                self.runtime.conclude_attempt(
+                let (_, detail, event) = self.runtime.prepare_attempt_conclusion(
                     execution_id,
                     attempt_id,
                     agent_runtime::AttemptOutcome::Succeeded,
                     detail,
                 )?;
-                // Attempt Succeeded is evidence, never completion: the Task
-                // is still RUNNING here by construction.
-                self.tasks.submit_result(task_id, summary.clone())?;
-                self.tasks.route_to_review(task_id)?;
-                self.tasks.begin_verification(task_id)?;
+                self.tasks.submit_attempt_for_verification(
+                    task_id,
+                    attempt_id,
+                    &detail,
+                    &event,
+                    summary.clone(),
+                )?;
 
                 // -- independent verdict (the executor never judges) ---------
                 let evaluation_request = EvaluationRequest {

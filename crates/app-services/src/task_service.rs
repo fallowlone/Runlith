@@ -389,6 +389,35 @@ impl<C: Clock> TaskService<C> {
         self.mutate(task_id, TransitionCommand::BeginVerification)
     }
 
+    pub(crate) fn submit_attempt_for_verification(
+        &mut self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+        detail: &str,
+        event: &NewJournalEvent,
+        summary: String,
+    ) -> ServiceResult<()> {
+        let task = self
+            .store
+            .get_task(task_id)?
+            .ok_or_else(|| StorageError::NotFound(format!("task {task_id} does not exist")))?;
+        let submitted = self.plan_on(&task, TransitionCommand::SubmitResult { summary })?;
+        let review = self.plan_on(&submitted.task, TransitionCommand::RouteToReview)?;
+        let verifying = self.plan_on(&review.task, TransitionCommand::BeginVerification)?;
+        self.store.conclude_attempt_and_begin_verification(
+            task_id,
+            attempt_id,
+            detail,
+            event,
+            [
+                (&submitted.task, &submitted.event),
+                (&review.task, &review.event),
+                (&verifying.task, &verifying.event),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// `VERIFYING → RETRY_READY`: trusted REJECTED verdict. Evaluation
     /// path only.
     pub fn verification_failed(
@@ -689,7 +718,7 @@ impl<C: Clock> TaskService<C> {
                 .get_candidate_integrity_assessment(execution_id.as_str(), attempt_id.as_str())?;
             let base = self
                 .store
-                .get_evaluated_policy_base(execution_id.as_str())?;
+                .get_current_evaluated_policy_base(execution_id.as_str())?;
             if let (Some(assessment), Some(base)) = (assessment, base) {
                 return Ok(Some((
                     execution_id.clone(),
@@ -776,6 +805,21 @@ impl<C: Clock> TaskService<C> {
                         open_attempts = rest;
                         if !mine.is_empty() {
                             self.interrupt_open_attempts(&task, &mine, &mut report)?;
+                        } else if self.store.latest_execution_has_succeeded(task.id())? {
+                            let mut planned = self.plan_on(&task, TransitionCommand::Block {
+                                reason: "successful attempt has no durable submission; inspect the saved workspace before resuming".to_owned(),
+                            })?;
+                            planned.event.provenance =
+                                format!("{PROVENANCE_SERVICE}/reconcile/unsubmitted_success");
+                            self.store.apply_lifecycle_transition(
+                                task.id(),
+                                TaskState::Running,
+                                &planned.task,
+                                &planned.event,
+                            )?;
+                            report
+                                .needs_operator
+                                .push((task.id().clone(), TaskState::Blocked));
                         }
                     }
                     _ => {}

@@ -11,10 +11,20 @@ use ipc_contracts::proto::{
 use org::model::{
     AccountId, AccountRecord, CapabilityCeiling, CipherSuite, EnvelopeId, EnvelopeKind,
     MembershipId, MembershipRecord, OrgError, OrgPolicy, OrganizationId, OrganizationRecord, Role,
-    Sensitivity, SyncEnvelope, TeamId, TeamRecord, UsageEntry, UsageKind,
+    Sensitivity, SyncEnvelope, TeamId, TeamRecord, UsageEntry, UsageId, UsageKind,
 };
 use org::port::OrgStorePort;
 use zeroize::Zeroizing;
+
+fn parse_usage_cursor(cursor: &str) -> Result<(u64, UsageId), OrgError> {
+    let invalid = || OrgError::InvalidInput("invalid usage list cursor".to_owned());
+    let (time, id) = cursor.split_once(':').ok_or_else(invalid)?;
+    if time.len() != 20 || !time.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let time = time.parse::<u64>().map_err(|_| invalid())?;
+    Ok((time, UsageId::new(id)?))
+}
 
 fn error_response(code: &str, detail: &str) -> OrgCoreResponse {
     OrgCoreResponse {
@@ -240,8 +250,7 @@ pub fn dispatch<S: OrgStorePort>(
                 Ok(teams) => OrgCoreResponse {
                     payload: Some(org_core_response::Payload::List(OrgListResponse {
                         teams: teams.iter().map(team_response).collect(),
-                        memberships: Vec::new(),
-                        usage: Vec::new(),
+                        ..Default::default()
                     })),
                 },
                 Err(e) => map_error(&e),
@@ -302,9 +311,8 @@ pub fn dispatch<S: OrgStorePort>(
             match service.list_memberships(&org_id) {
                 Ok(memberships) => OrgCoreResponse {
                     payload: Some(org_core_response::Payload::List(OrgListResponse {
-                        teams: Vec::new(),
                         memberships: memberships.iter().map(membership_response).collect(),
-                        usage: Vec::new(),
+                        ..Default::default()
                     })),
                 },
                 Err(e) => map_error(&e),
@@ -378,12 +386,34 @@ pub fn dispatch<S: OrgStorePort>(
         }
         Some(org_core_request::Payload::ListUsage(req)) => {
             let org_id = id_or_err!(req.org_id, OrganizationId);
-            match service.list_usage(&org_id) {
-                Ok(usage) => OrgCoreResponse {
+            let after = match req
+                .cursor
+                .as_deref()
+                .filter(|cursor| !cursor.is_empty())
+                .map(parse_usage_cursor)
+                .transpose()
+            {
+                Ok(after) => after,
+                Err(error) => return map_error(&error),
+            };
+            let page = crate::list_page::build(
+                req.cursor.is_some(),
+                after,
+                3,
+                |after, limit| {
+                    service.usage_page(&org_id, after.map(|(time, id)| (*time, id)), limit)
+                },
+                usage_response,
+                |entry| (entry.recorded_at, entry.id.clone()),
+                || OrgError::InvalidInput("usage list exceeds one IPC frame".to_owned()),
+            );
+            match page {
+                Ok((usage, after)) => OrgCoreResponse {
                     payload: Some(org_core_response::Payload::List(OrgListResponse {
-                        teams: Vec::new(),
-                        memberships: Vec::new(),
-                        usage: usage.iter().map(usage_response).collect(),
+                        usage,
+                        next_cursor: after
+                            .map_or_else(String::new, |(time, id)| format!("{time:020}:{id}")),
+                        ..Default::default()
                     })),
                 },
                 Err(e) => map_error(&e),
@@ -466,6 +496,69 @@ fn build_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_pages_preserve_order_across_equal_timestamps() {
+        use prost::Message as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut service = OrgService::new(
+            storage_sqlite::SqliteStore::open(directory.path().join("usage.sqlite3")).unwrap(),
+        );
+        let (_, public) = org::model::keypair_from_secret(&[9; 32]).unwrap();
+        let account = service.register_account("operator", &public, 10).unwrap();
+        let (org, _) = service
+            .create_organization(&account.id, "fixture", 10)
+            .unwrap();
+        let mut expected = Vec::new();
+        for index in 0..280 {
+            let entry = service
+                .record_usage(
+                    &org.id,
+                    UsageRequest {
+                        account_id: account.id.clone(),
+                        project_ref: Some("🌳".repeat(1_000)),
+                        kind: UsageKind::Execution,
+                        units: 1,
+                        cost_microusd: 1,
+                        idempotency_key: format!("{index}:{}", "🌳".repeat(1_000)),
+                    },
+                    20,
+                )
+                .unwrap();
+            expected.push(entry.id.to_string());
+        }
+        expected.sort();
+        let request = |cursor| OrgCoreRequest {
+            payload: Some(org_core_request::Payload::ListUsage(
+                ipc_contracts::proto::OrgListUsageRequest {
+                    org_id: org.id.to_string(),
+                    cursor,
+                },
+            )),
+        };
+        assert!(matches!(
+            dispatch(&mut service, request(None)).payload,
+            Some(org_core_response::Payload::Error(error)) if error.code == "invalid_input"
+        ));
+        let mut cursor = String::new();
+        let mut observed = Vec::new();
+        for _ in 0..280 {
+            let response = dispatch(&mut service, request(Some(cursor.clone())));
+            assert!(response.encoded_len() < ipc_transport::MAX_FRAME_BYTES);
+            let Some(org_core_response::Payload::List(page)) = response.payload else {
+                panic!("usage page refused");
+            };
+            observed.extend(page.usage.into_iter().map(|record| record.usage_id));
+            if page.next_cursor.is_empty() {
+                assert_eq!(observed, expected);
+                return;
+            }
+            assert!(page.next_cursor > cursor);
+            cursor = page.next_cursor;
+        }
+        panic!("usage pagination did not end");
+    }
 
     #[test]
     fn account_registration_uses_daemon_time() {

@@ -84,9 +84,10 @@ pub use planning_service::{
 pub use preflight_service::{
     check_prerequisites, PreflightFinding, PreflightReport, PrerequisiteStatus,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use presence::TestPresenceAuthority;
 pub use presence::{
-    DenyPresence, FreshPresenceProof, PresenceAuthority, PresenceError, TestPresenceAuthority,
-    PRESENCE_FRESHNESS_MS,
+    DenyPresence, FreshPresenceProof, PresenceAuthority, PresenceError, PRESENCE_FRESHNESS_MS,
 };
 pub use requirement_binding::{
     bind_candidate_input_params, binding_input_digest, binding_operation, BindingProvenance,
